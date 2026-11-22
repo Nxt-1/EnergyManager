@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 from hashlib import sha256
@@ -14,7 +15,7 @@ from .configuration import configured_application, create_configuration_if_missi
 from .forecasts import demo_snapshot
 from .planner import Planner
 from .service import Application
-from .store import Store
+from .store import StorageUnavailable, Store
 from .web import create_web
 from .settings import ConfigurationFile
 
@@ -86,7 +87,17 @@ def main() -> None:
             flush=True,
         )
     args.data.parent.mkdir(parents=True, exist_ok=True)
-    store = Store(args.data)
+    dsn = os.environ.get("ENERGYMANAGER_POSTGRES_DSN")
+    store: Store
+    if dsn:
+        from .postgres import PostgresStore
+
+        try:
+            store = PostgresStore(dsn, args.data)
+        except (StorageUnavailable, TimeoutError) as exc:
+            parser.error(str(exc))
+    else:
+        store = Store(args.data)
     application = (
         configured_application(args.config, store, addon=args.addon)
         if args.config

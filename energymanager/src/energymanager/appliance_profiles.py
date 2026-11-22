@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import json
 import re
 import unicodedata
 from datetime import datetime
@@ -18,6 +17,7 @@ from .domain import instant, encode
 from .appliance_average import average_recordings
 from .appliance_migration import consolidate_captures
 from .bosch import BoschDishwasher, FIELDS
+from .store import StorageUnavailable
 
 if TYPE_CHECKING:
     from .service import Application
@@ -125,13 +125,11 @@ class ApplianceProfiles:
             row.update(status="review", interrupted=True, error="Service stopped during recording")
             self._save(row)
 
-    def _rows(self, where: str = "1", parameters: tuple[Any, ...] = (), limit: int = 1000000) -> list[dict[str, Any]]:
-        rows = self.store.connection.execute(
-            f"SELECT body FROM appliance_recordings WHERE mode=? AND ({where}) ORDER BY rowid DESC LIMIT ?",
-            (self.mode, *parameters, limit))
-        return [json.loads(row[0]) for row in rows]
+    def _rows(self, where: str = "TRUE", parameters: tuple[Any, ...] = (), limit: int = 1000000) -> list[dict[str, Any]]:
+        return self.store.recordings(self.mode, where, parameters, limit)
 
-    def _save(self, recording: dict[str, Any], *, select: bool = False, edit: bool = False) -> None:
+    def _save(self, recording: dict[str, Any], *, select: bool = False, edit: bool = False,
+              sample: tuple[float, float | None, str | None] | None = None) -> None:
         settings = None
         if select:
             key = f"{recording['machine']}/{recording['program']}"
@@ -141,14 +139,7 @@ class ApplianceProfiles:
                         "members": {**self.settings.get("members", {}), key: members}}
         if edit:
             settings = {**self.settings, "revision": self.settings["revision"] + 1}
-        with self.store.connection:
-            if settings is not None:
-                self.store.connection.execute("INSERT OR REPLACE INTO state VALUES (?,?)",
-                                              (self.key, json.dumps(settings, allow_nan=False)))
-            self.store.connection.execute(
-                "INSERT INTO appliance_recordings(id,mode,status,body) VALUES (?,?,?,?) "
-                "ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body",
-                (recording["id"], self.mode, recording["status"], json.dumps(recording, allow_nan=False)))
+        self.store.save_recording(self.mode, recording, (self.key, settings) if settings is not None else None, sample)
         if settings is not None:
             self.settings = settings
 
@@ -220,7 +211,7 @@ class ApplianceProfiles:
             raise ValueError("No reviewed recordings are included in this profile")
         revision = self.settings["revision"]
         # The read-only worker has its own SQLite connection; large curves cannot block control.
-        detail = await asyncio.to_thread(average_recordings, self.store.path, self.mode,
+        detail = await asyncio.to_thread(average_recordings, self.store, self.mode,
                                          machine, program, identities)
         if revision != self.settings["revision"]:
             raise ValueError("Profiles changed while loading; inspect the profile again")
@@ -327,11 +318,7 @@ class ApplianceProfiles:
                     "selected": selected, "members": membership,
                     "recording_aliases": {old: target for old, target in self.settings.get("recording_aliases", {}).items()
                                           if target != identity}}
-        with self.store.connection:
-            self.store.connection.execute("DELETE FROM appliance_samples WHERE recording_id=?", (identity,))
-            self.store.connection.execute("DELETE FROM appliance_recordings WHERE id=? AND mode=?", (identity, self.mode))
-            self.store.connection.execute("INSERT OR REPLACE INTO state VALUES (?,?)",
-                                          (self.key, json.dumps(settings, allow_nan=False)))
+        self.store.delete_recording(identity, self.mode, (self.key, settings))
         self.settings = settings
 
     def get(self, identity: str) -> dict[str, Any]:
@@ -405,14 +392,13 @@ class ApplianceProfiles:
                 recording["idle_seen"] = True
             elif power_w is not None and recording["idle_seen"]:
                 recording.update(status="recording", started_at=at.isoformat())
+        sample = None
         if recording["status"] == "recording":
-            self.store.connection.execute(
-                "INSERT INTO appliance_samples(recording_id,at,power_w,error) VALUES (?,?,?,?)",
-                (identity, at.timestamp(), power_w, error))
+            sample = (at.timestamp(), power_w, error)
             recording["sample_count"] += 1
             recording["invalid_samples"] += int(power_w is None)
             if recording.get("source") == "bosch":
-                self._save(recording)
+                self._save(recording, sample=sample)
                 return  # Bosch completion is feedback-driven, including quiet drying phases.
             if power_w is None or power_w > recording["start_threshold_w"]:
                 recording["idle_since"] = None
@@ -422,7 +408,7 @@ class ApplianceProfiles:
                 if (at - idle_since).total_seconds() >= recording["idle_timeout_minutes"] * 60:
                     recording.update(status="review", finished_at=at.isoformat(),
                                      suggested_end_seconds=(idle_since - instant(recording["started_at"])).total_seconds())
-        self._save(recording)
+        self._save(recording, sample=sample)
 
     def finish(self, identity: str) -> dict[str, Any]:
         recording = self.get(identity)
@@ -444,8 +430,7 @@ class ApplianceProfiles:
     def detail(self, identity: str) -> dict[str, Any]:
         recording = self.get(identity)
         identity = recording["id"]
-        samples = self.store.connection.execute(
-            "SELECT at,power_w,error FROM appliance_samples WHERE recording_id=? ORDER BY at", (identity,))
+        samples = self.store.recording_samples(identity)
         origin = instant(recording["started_at"]).timestamp() if recording["started_at"] else 0
         points = [{"seconds": at - origin, "power_w": power, "error": error} for at, power, error in samples]
         return {**recording, "points": points}
@@ -547,7 +532,10 @@ class ApplianceProfiles:
 
     async def _loop(self) -> None:
         while True:
-            await asyncio.gather(self.bosch.poll(), *(self._sample(recording) for recording in
-                                   self._rows("status IN ('armed','recording')")
-                                   if recording.get("source") != "bosch"))
+            try:
+                await asyncio.gather(self.bosch.poll(), *(self._sample(recording) for recording in
+                                       self._rows("status IN ('armed','recording')")
+                                       if recording.get("source") != "bosch"))
+            except StorageUnavailable as exc:
+                self.app.error = str(exc)
             await asyncio.sleep(SAMPLE_SECONDS)

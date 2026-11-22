@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from collections.abc import Callable
 from importlib.resources import files
 from typing import Any
 from urllib.parse import urlsplit
@@ -24,6 +25,7 @@ from .journeys import Journeys
 from .ev_faults import incident_report
 from .google_calendar import CalendarError
 from .diagnostics import Diagnostics
+from .store import StorageUnavailable
 
 
 def create_web(application: Application, *, configuration: ConfigurationFile | None = None) -> web.Application:
@@ -71,12 +73,18 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             return await handler(request)
         except (ValueError, TypeError, KeyError, StopIteration) as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        except CalendarError as exc:
+        except (CalendarError, StorageUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
     app = web.Application(middlewares=[boundary], client_max_size=64 * 1024)
     archive_readers = asyncio.Semaphore(2)
-    diagnostics = Diagnostics(application.store.path, application.policy.timezone)
+
+    async def postgres_archive_read(reader: Callable[..., Any], *args: Any) -> Any:
+        if not application.store.postgres:
+            return reader(*args)
+        async with archive_readers:
+            return await asyncio.to_thread(reader, *args)
+    diagnostics = Diagnostics(application.store, application.policy.timezone)
     diagnostics_cleanup: asyncio.Task[None] | None = None
 
     async def diagnostics_status(request: web.Request) -> web.Response:
@@ -307,11 +315,11 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         async with archive_readers:
             try:
                 result = await asyncio.to_thread(
-                    graph_history, application.store.path, start, end, application.now(), points,
+                    graph_history, application.store, start, end, application.now(), points,
                     application.policy.measurement_max_age_seconds,
                     application.snapshot.capabilities.ev_capacity_kwh,
                     application.snapshot.capabilities.ess_capacity_kwh, application.demo)
-            except (TimeoutError, sqlite3.OperationalError) as exc:
+            except (TimeoutError, sqlite3.OperationalError, StorageUnavailable) as exc:
                 return web.json_response({"error": f"Archive history unavailable: {exc}"}, status=503)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
@@ -379,10 +387,10 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(application.request_plan("manual", restart=True), status=202)
 
     async def decisions(request: web.Request) -> web.Response:
-        return web.json_response(application.store.decisions())
+        return web.json_response(await postgres_archive_read(application.store.decisions))
 
     async def decision(request: web.Request) -> web.Response:
-        value = application.store.decision(request.match_info["id"])
+        value = await postgres_archive_read(application.store.decision, request.match_info["id"])
         if value is None:
             raise web.HTTPNotFound()
         headers = {"Cache-Control": "no-store"}
@@ -391,19 +399,20 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(value, headers=headers)
 
     async def events(request: web.Request) -> web.Response:
-        return web.json_response(application.store.events())
+        return web.json_response(await postgres_archive_read(application.store.events))
 
     async def ev_incidents(request: web.Request) -> web.Response:
-        return web.json_response(application.store.ev_incidents(), headers={"Cache-Control": "no-store"})
+        return web.json_response(await postgres_archive_read(application.store.ev_incidents),
+                                 headers={"Cache-Control": "no-store"})
 
     async def ev_report(request: web.Request) -> web.Response:
-        incident = application.store.ev_incident(request.match_info["id"])
+        incident = await postgres_archive_read(application.store.ev_incident, request.match_info["id"])
         if incident is None:
             raise web.HTTPNotFound()
         try:
             async with archive_readers:
-                report = await asyncio.to_thread(incident_report, application.store.path, incident, application.now())
-        except (TimeoutError, sqlite3.Error) as exc:
+                report = await asyncio.to_thread(incident_report, application.store, incident, application.now())
+        except (TimeoutError, sqlite3.Error, StorageUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=503)
         return web.json_response(report, headers={"Cache-Control": "no-store"})
 

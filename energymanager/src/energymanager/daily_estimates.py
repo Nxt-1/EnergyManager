@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from .energy import daily_energy, end_of_day_energy
 from .grid_energy import GridEnergy
+from .store import StorageUnavailable
 
 if TYPE_CHECKING:
     from .service import Application
@@ -55,9 +56,9 @@ class DailyEstimates:
                 return dict(self.actual)
             app = self.application
             try:
-                result = await asyncio.to_thread(daily_energy, app.store.path, at, app.policy.timezone,
+                result = await asyncio.to_thread(daily_energy, app.store, at, app.policy.timezone,
                                                  app.policy.measurement_max_age_seconds, app.demo)
-            except (TimeoutError, sqlite3.OperationalError) as exc:
+            except (TimeoutError, sqlite3.OperationalError, StorageUnavailable) as exc:
                 # Meter totals must remain readable if the separate power archive is unavailable.
                 result = {"date": at.astimezone(ZoneInfo(app.policy.timezone)).date().isoformat(),
                           "timezone": app.policy.timezone, "demo": app.demo, "as_of": at.isoformat(),
@@ -120,7 +121,7 @@ class DailyEstimates:
                 await self.grid.refresh(self.application.now())
                 await self.capture()
                 self.error = None
-            except (OSError, sqlite3.Error, TimeoutError, ValueError, KeyError) as exc:
+            except (OSError, sqlite3.Error, StorageUnavailable, TimeoutError, ValueError, KeyError) as exc:
                 message = f"Daily estimate unavailable: {type(exc).__name__}: {exc}"
                 if message != self.error:
                     self.application.store.event("daily_estimate_error", {"reason": message})

@@ -223,6 +223,61 @@ changes, chat activity and unique ignored evidence. Retain branches when retirin
 checkout. The 13 November migration inventory maps historical repository paths to
 their new locations under `checkpoints/storage-migration-2026-11-13/`.
 
+## Shared PostgreSQL fixture (ARCH-029)
+
+Use a dedicated synthetic database and a local Recorder instance for acceptance.
+Create three distinct logins and set their credentials outside the installation JSON.
+The following example assumes logins `em_recorder`, `em_app` and `em_reader` and
+a database named `em_fixture`. Run the schema setup as its administrator.
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA ha_recorder AUTHORIZATION em_recorder;
+CREATE SCHEMA energy_manager AUTHORIZATION em_app;
+CREATE SCHEMA energy_analysis AUTHORIZATION em_app;
+ALTER ROLE em_recorder IN DATABASE em_fixture SET search_path = ha_recorder, pg_catalog;
+ALTER ROLE em_reader IN DATABASE em_fixture SET default_transaction_read_only = on;
+GRANT USAGE ON SCHEMA ha_recorder TO em_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE em_recorder IN SCHEMA ha_recorder GRANT SELECT ON TABLES TO em_app;
+```
+
+Start Recorder first with its own PostgreSQL URL. For the lab fixture, include the
+selected synthetic entity IDs and turn off Recorder's automatic global purge. Use
+`recorder.purge_entities` on a separate unrelated fixture entity for the cleanup
+check. The global Recorder purge includes selected entities and would remove their
+raw history. Installation-specific retention policy belongs to the cutover.
+
+Set `ENERGYMANAGER_POSTGRES_DSN` to the app login's connection string and start
+EnergyManager with the usual command. Keep using an explicit external `--data` path
+for standalone lab runs because its parent holds the generated configuration and
+Diagnostics artifacts. The app creates version 1 of its schema transactionally.
+Unset the environment variable for an existing SQLite run. Schema bootstrap
+expects Recorder's tables to be present.
+
+After the first app start, populate the analysis allowlist and grant access through
+the analysis schema only. The reader needs neither app-state access nor direct
+Recorder table access.
+
+```sql
+INSERT INTO energy_manager.analysis_series VALUES ('sensor.synthetic_meter') ON CONFLICT DO NOTHING;
+GRANT USAGE ON SCHEMA energy_analysis TO em_reader;
+GRANT EXECUTE ON FUNCTION energy_analysis.measurements_v1(text,timestamptz,timestamptz) TO em_reader;
+GRANT SELECT ON energy_analysis.forecasts_v1, energy_analysis.decisions_v1,
+    energy_analysis.execution_v1 TO em_reader;
+```
+
+For a joined read, select the decision ID and entity explicitly. Join the decision
+to the forecast by `forecast_id`, select the forecast interval that contains
+`observed_at`, and join execution by `decision_id`. Compare measured, forecast,
+planned and commanded values using their own units and time bases. An execution
+intent or service event does not establish physical delivery.
+
+Exercise backup and restore on the fixture with matching-major `pg_dump -Fc` and
+`pg_restore --exit-on-error`. Create the distinct roles on the destination first and
+reapply database-specific login settings when restoring into a differently named
+database. Compare source rows and the accepted decision against the archive before
+considering any installation procedure.
+
 ## Planning dataset through Diagnostics (4.7.1 / ARCH-030)
 
 Open **Diagnostics** in either the standalone or managed native HA dashboard. Select

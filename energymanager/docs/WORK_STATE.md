@@ -59,6 +59,27 @@ or the referenced external checkpoint. Historical wording is not new authorizati
   historical rather than rewrite it. No recovery-policy retirement or cleanup approval
   has been inferred from accepting the actuator constraints.
 
+## V5 shared PostgreSQL foundation (ARCH-029)
+
+- Implementation - V5 PostgreSQL foundation, `01a20548-b2f4-7d80-918d-884e887e628c`,
+  host `local`. Architecture counterpart is Planning architecture,
+  `01a1cc3a-ed08-7f50-9aba-20552446bce1`, host `local`.
+- Arne authorized the first V5 delivery package from published 4.7.4
+  (`51fe8c683d0ddb1157cfc5614f7361401b984506`): isolated real Recorder acceptance,
+  then shared PostgreSQL application storage and offline acceptance. Pushed inputs,
+  joint planner/ESS changes, live access, installation migration, retirement and
+  release are separate work.
+- Managed checkout `4718/EnergyManager` is on
+  `codex/arch-029-shared-postgresql` at the verified 4.7.4 baseline.
+- Implemented opt-in shared PostgreSQL storage. Native Recorder upgrade, scoped
+  retention, analysis joins, app history/export, control contention and recovery,
+  and synthetic backup/restore passed. See
+  [verification](VERIFICATION.md#v5-shared-postgresql-storage-acceptance-arch-029)
+  and external `research/arch-029-recorder/REPORT.md`.
+- The verified storage changes are checkpointed on the task branch. Reconcile
+  this entry with Planning architecture's current primary design notes when
+  integrating the package.
+
 ## Registered chats
 
 Ongoing architecture chats coordinate fresh implementation chats per authorized task;

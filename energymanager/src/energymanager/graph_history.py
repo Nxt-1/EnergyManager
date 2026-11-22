@@ -9,6 +9,7 @@ from typing import Any
 
 from .domain import instant
 from .energy import measurements, power_components
+from .store import Store
 
 
 SERIES = ("grid", "ess", "solar", "house", "ev", "ess_soc", "ev_soc", "monthly_peak")
@@ -94,7 +95,7 @@ class StepBucket:
         return points
 
 
-def graph_history(path: Path, start: datetime, end: datetime, now: datetime, points: int,
+def graph_history(path: Path | Store, start: datetime, end: datetime, now: datetime, points: int,
                   max_age_seconds: float, ev_capacity: float, ess_capacity: float,
                   demo: bool) -> dict[str, Any]:
     start, end, now = instant(start), instant(end), instant(now)

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from .control import GuardedActuator
 from .domain import Snapshot, encode, json_data
 from .execution import execution_protocol
+from .store import StorageUnavailable
 
 if TYPE_CHECKING:
     from .service import Application
@@ -52,12 +53,14 @@ class PlanRecovery:
         return self.digest(requirements)
 
     def stamp(self, result: dict[str, Any]) -> None:
-        """Persist identity with the accepted result in the existing adoption transaction."""
+        """Attach recovery identity before the result is committed."""
         identity = self.configuration_identity()
         if not self.app.demo and identity:
             result["execution_context"] = {"format": self.FORMAT, "configuration": identity,
                                            "requirements": self.requirements_identity(),
                                            "result_digest": self.digest({k: v for k, v in result.items() if k != "execution_context"})}
+
+    def accepted(self, result: dict[str, Any]) -> None:
         self.plan, self.source = result, None
         self.pending = False
         self.state, self.reason = "new_plan", "A new calculation was accepted"
@@ -149,6 +152,9 @@ class PlanRecovery:
                     raise ValueError("Dishwasher execution or profile changed; a new shared plan is required")
             # Restore runtime context, never the archived calculation or its original flows.
             runtime = replace(source, observation=o, revision=app.revision, policy=app.policy)
+        except StorageUnavailable as exc:
+            self.reason = str(exc)
+            return False
         except (ValueError, TypeError, KeyError, IndexError, sqlite3.Error, zlib.error) as exc:
             self.cancel(str(exc))
             return False

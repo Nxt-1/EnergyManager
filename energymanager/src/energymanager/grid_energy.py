@@ -12,6 +12,7 @@ import aiohttp
 
 from .domain import instant
 from .live_inputs import Reading
+from .store import StorageUnavailable
 
 if TYPE_CHECKING:
     from .service import Application
@@ -65,13 +66,16 @@ class GridEnergy:
             identity = f"grid_energy:{app.policy.timezone}:{midnight.isoformat()}:{entity}"
             baseline = app.store.get(identity)
             if baseline is None:
-                history = await app.ha.entity_history(entity, midnight, midnight + timedelta(seconds=1))
-                candidates = [item for group in history for item in group
-                              if isinstance(item, dict) and item.get("entity_id") == entity
-                              and instant(item["last_changed"]) <= midnight]
-                if not candidates:
+                if app.store.postgres:
+                    initial = await asyncio.to_thread(app.store.recorder_state_at, entity, midnight)
+                else:
+                    history = await app.ha.entity_history(entity, midnight, midnight + timedelta(seconds=1))
+                    candidates = [item for group in history for item in group
+                                  if isinstance(item, dict) and item.get("entity_id") == entity
+                                  and instant(item["last_changed"]) <= midnight]
+                    initial = max(candidates, key=lambda item: instant(item["last_changed"]), default=None)
+                if initial is None:
                     raise ValueError("Midnight P1 reading unavailable in HA history; no power fallback")
-                initial = max(candidates, key=lambda item: instant(item["last_changed"]))
                 start = float(Reading.parse(entity, initial, at, "kWh",
                               app.policy.measurement_max_age_seconds, nonnegative=True).require(at))
                 baseline = {"kwh": start, "last_kwh": start, "invalid": False,
@@ -85,6 +89,7 @@ class GridEnergy:
             if baseline["invalid"]:
                 raise ValueError("P1 counter reset or decreased; today's total is unavailable")
             result.update(kwh=current - baseline["kwh"], baseline_at=midnight.isoformat())
-        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError,
+                StorageUnavailable) as exc:
             result["error"] = f"{entity}: {type(exc).__name__}: {exc}"
         return result

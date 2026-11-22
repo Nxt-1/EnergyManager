@@ -49,6 +49,40 @@ implemented and verified. DHW, general appliance recognition (ARCH-006), learned
 advanced forecasting and a standing ESS reserve for unforeseen peaks remain deferred.
 ARCH-009 is implemented as a dedicated visual EV schedule page.
 
+### Shared PostgreSQL storage (ARCH-029, V5 foundation)
+
+In the PostgreSQL topology, Home Assistant Recorder and EnergyManager have separate
+write owners and schemas in one database. Recorder retains the selected original
+entity states, their source timestamps and units. The application archives its
+validated observations, derived household and appliance capture data, and execution
+events. A repeat read of the same validated observation does not create a second
+measurement record. Decision evidence retains the exact frozen inputs and result
+with digest, format and producer versions. Accepting a decision and assigning the
+recoverable accepted-decision reference are one transaction. Recovery still requires
+fresh inputs and compatible authorization.
+
+The versioned `energy_analysis` interface exposes selected Recorder entities and
+separate forecast, decision and execution records. An allowlist selects Recorder
+series. The query function resolves Recorder tables at execution, allowing Recorder
+to migrate its own schema without dependent application views. It returns the
+original source ID, time, state and unit, including unavailable states. Forecast and
+decision IDs and explicit time intervals support analysis joins. See the
+[isolated setup and verification procedure](RUNBOOK.md#shared-postgresql-fixture-arch-029).
+
+History, energy estimates, forecast learning, appliance capture, incident history,
+plan recovery and Diagnostics use the selected storage backend. Graphs and export
+read on independent connections. In PostgreSQL mode, daily grid totals use the
+original cumulative counter state at local midnight from Recorder. Diagnostics scans a repeatable-read
+snapshot in its worker and exports the application planning dataset. The separate
+SQL analysis interface provides the selected original Recorder series. Control
+event writes use a bounded, retrying worker. The runtime reports rejected writes and
+archive backlog failures. A database outage with an exhausted in-memory backlog or
+an interrupted process can leave a gap in application event history.
+
+Existing SQLite remains the default until a separate cutover. Installation
+retention configuration, existing history migration and the V5 release remain
+deployment and integration work.
+
 ### Appliance profiles (ARCH-005;4.5.0)
 
 The standalone and managed native HA dashboards have an Appliances page. Supported

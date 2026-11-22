@@ -1,5 +1,40 @@
 # EnergyManager 4 verification
 
+## V5 shared PostgreSQL storage acceptance (ARCH-029)
+
+22 November 2026. Home Assistant Core loaded the unmodified Recorder integration
+in a loopback-only Windows fixture with native PostgreSQL 18.7 and synthetic inputs.
+
+- Recorder 2025.9.0 created schema 50. Recorder 2026.11.1 migrated it through
+  schema 53 with the application analysis interface present, including the
+  `statistics_meta.unit_class` schema change. The query survived an additional
+  type change on `states.state`. Recorder cleanup removed the unrelated entity
+  and retained all three selected readings, including an unavailable state.
+  The read-only join used the same raw IDs, values and units. Recorder and the
+  application had separate write owners.
+- PostgreSQL application checks covered history, daily energy integration and a
+  direct Recorder midnight counter, forecast samples, appliance samples, incident
+  state, immutable decisions and Diagnostics export. A configured-app restart
+  recovered the plan and reached a guarded fake 6 A command with the optimizer
+  blocked. The CLI selected PostgreSQL through its environment and served state
+  and decision history locally.
+- The fake controller continued during a blocked archive insert, delayed graph
+  and Diagnostics reads, and a database interruption. The queued event appeared
+  once after reconnect, and the failed transaction left no partial state. The
+  largest tick gap was 66 ms in the last 50 ms-period fixture run. Native backup
+  and restore matched ordered hashes across eight inspected tables and reloaded
+  the accepted decision.
+- Recorder stored 4,096 changes for one synthetic sensor at about 296 bytes per
+  change with indexes. This extrapolates to 1.87 GB per year at a change every five
+  seconds, excluding WAL and backups. A separate app fixture measured about
+  630 bytes per derived observation and 224 kB per synthetic seven-day
+  forecast/decision pair. Installation sizing requires actual source rates.
+
+The final focused run passed 249 existing tests. An earlier full run passed 932
+tests and hit a Windows `tasklist` process-detection failure also reproduced on
+published 4.7.4. Ruff, mypy and the local wheel check passed. The fixture scripts,
+logs and backup evidence are in the external `research/arch-029-recorder/` workspace.
+
 ## 4.7.3 — EV switch acknowledgement
 
 Native synthetic HA-contract timeout test exposed a successful save followed by a

@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 from collections import defaultdict
-from contextlib import closing
 from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from .domain import instant
+from .store import Store, read_history
 
 
-def average_recordings(path: Path, mode: str, machine: str, program: str,
+def average_recordings(path: Path | Store, mode: str, machine: str, program: str,
                        identities: list[str]) -> dict[str, Any]:
     """Average real-time sample holds; completed cycles contribute zero in the tail."""
     changes: dict[float, float] = defaultdict(float)
@@ -22,9 +21,7 @@ def average_recordings(path: Path, mode: str, machine: str, program: str,
     durations: list[float] = []
     energies: list[float] = []
     deadline = monotonic() + 10
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
-        connection.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
-        connection.execute("BEGIN")
+    with read_history(path, 10) as connection:
         for identity in identities:
             row = connection.execute("SELECT body FROM appliance_recordings WHERE id=? AND mode=?",
                                      (identity, mode)).fetchone()

@@ -21,7 +21,7 @@ from .ev_progress import EVProgress, progress_warning
 from .execution import freeze_execution
 from .demo_plant import DemoPlant
 from .forecasts import demo_snapshot
-from .store import Store, encode
+from .store import StorageUnavailable, Store, encode
 from .notifications import Notifications
 from .measured_peaks import MeasuredPeaks
 from .deadline_warnings import DeadlineWarnings, retain_checked_fallback
@@ -191,7 +191,8 @@ class Application:
             await self.forecast.close()
         if self.ha:
             await self.ha.__aexit__()
-        self.store.put("observed", self.observed)
+        if not self.store.postgres:
+            self.store.put("observed", self.observed)
         if self.worker:
             await self.worker.close()
 
@@ -206,17 +207,21 @@ class Application:
         if kind not in ("hardware_control_enabled", "inputs_ready", "goe_current_limits") and (ev or ess):
             self.plan_recovery.cancel("Startup instructions revoked: " + kind)
         self.revision += 1
-        self.store.put("revision", self.revision)
         self.invalidate(kind, ev=ev, ess=ess)
         self.request_plan(kind)
         if ev or ess:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
-                return  # Synchronous goal editing before the service is started.
-            task = loop.create_task(self.protect(kind))
-            self.protective_tasks.add(task)
-            task.add_done_callback(self.protective_tasks.discard)
+                pass  # Synchronous goal editing before the service is started.
+            else:
+                task = loop.create_task(self.protect(kind))
+                self.protective_tasks.add(task)
+                task.add_done_callback(self.protective_tasks.discard)
+        try:
+            self.store.put("revision", self.revision)
+        except StorageUnavailable as exc:
+            self.error = str(exc)
 
     async def protect(self, reason: str) -> None:
         at = self.now()
@@ -359,6 +364,8 @@ class Application:
                     self.store.event("forecast_error", {"reason": self.error})
                     await asyncio.sleep(5)
                     continue
+                if data["revision"] != last_forecast:
+                    await asyncio.to_thread(self.store.record_forecast, data)
                 self.forecast_data = data
                 correction_observation = observation
                 if isinstance(self.forecast, InstallationForecast) and self.forecast.background.meter:
@@ -379,6 +386,8 @@ class Application:
                     # Availability recovery is a planning event. New forecast values and
                     # measured bias otherwise belong to the next periodic snapshot.
                     self.changed("inputs_ready" if initial else "forecast_recovered", ess=not initial)
+            except StorageUnavailable as exc:
+                self.error = str(exc)
             except (ValueError, KeyError, OSError, RuntimeError, aiohttp.ClientError, TimeoutError) as exc:
                 if isinstance(exc, HousePowerMismatch) and self.settling_house_power(exc):
                     await asyncio.sleep(5)
@@ -486,6 +495,12 @@ class Application:
                 continue
             try:
                 snapshot = self.build_snapshot()
+            except StorageUnavailable as exc:
+                self.status, self.error = "storage_unavailable", str(exc)
+                self.finish_planning("error")
+                self.requested.set()
+                await asyncio.sleep(5)
+                continue
             except (ValueError, KeyError) as exc:
                 self.status, self.error = "inputs_unavailable", str(exc)
                 self.finish_planning("error")
@@ -515,11 +530,11 @@ class Application:
             self.planning_activity.update(state="checking", stage="validation")
             # Structural revisions supersede work; ordinary measurement drift does not.
             if self.house_mismatch_since is not None:
-                self.store.record(snapshot, result, "rejected_unsettled_power")
+                await self.record_decision(snapshot, result, "rejected_unsettled_power")
                 self.request_plan("power_balance_settling")
                 continue
             if snapshot.revision != self.revision:
-                self.store.record(snapshot, result, "rejected_stale")
+                await self.record_decision(snapshot, result, "rejected_stale")
                 self.status = "superseded"
                 self.request_plan("superseded")
                 continue
@@ -538,7 +553,8 @@ class Application:
                 if result.get("appliance_conflict"):
                     self.appliance_runs.accepted(result)
                 result["publication_errors"] = errors
-                self.store.record(snapshot, result, "rejected")
+                if not await self.record_decision(snapshot, result, "rejected"):
+                    continue
                 self.finish_planning("error")
                 self.status, self.error = (
                     "publication_rejected" if result.get("valid") else result["status"],
@@ -547,7 +563,9 @@ class Application:
                 await self.reject_plan(result, errors)
                 continue
             self.plan_recovery.stamp(result)
-            self.store.record(snapshot, result, "accepted")
+            if not await self.record_decision(snapshot, result, "accepted"):
+                continue
+            self.plan_recovery.accepted(result)
             self.accepted, self.snapshot = result, snapshot
             # Acceptance transfers target ownership, even within the same revision.
             # Preserve acknowledgement/transition clocks; the next control event
@@ -581,6 +599,17 @@ class Application:
                             "day": result["intervals"][0]["start"][:10],
                         },
                     )
+
+    async def record_decision(self, snapshot: Snapshot, result: dict[str, Any], disposition: str) -> bool:
+        try:
+            self.store.record(snapshot, result, disposition)
+        except StorageUnavailable as exc:
+            self.status, self.error = "storage_unavailable", str(exc)
+            self.finish_planning("error")
+            self.requested.set()
+            await asyncio.sleep(5)
+            return False
+        return True
 
     def resolve_planning_issue(self, decision_id: str) -> None:
         if self.store.get("planning_issue"):
@@ -738,7 +767,10 @@ class Application:
                     self.observe(observation)
                 else:
                     self.observation = observation
-            self.archive_finished_goals(at)
+            try:
+                self.archive_finished_goals(at)
+            except StorageUnavailable as exc:
+                self.error = str(exc)
             self.plan_recovery.attempt()
             self.controller.appliance_peak_limit = self.appliance_runs.peak_limit()
             command = self.controller.tick(
@@ -781,10 +813,6 @@ class Application:
                     self.control_replan_key = key
             self.last_command = json_data(command)
             self.current_command = command
-            self.store.event(
-                "command_intent" if getattr(self.actuator, "enabled", False) else "commanded_dry_run",
-                {**self.last_command, "peak_protection": self.controller.peak_evidence},
-            )
             self.response_seconds.append(monotonic() - before)
             if len(self.response_seconds) > 10000:
                 self.response_seconds = self.response_seconds[-10000:]
@@ -792,7 +820,10 @@ class Application:
                            "ev_capacity_kwh": self.snapshot.capabilities.ev_capacity_kwh,
                            "ess_capacity_kwh": self.snapshot.capabilities.ess_capacity_kwh}
             self.observed.append(measurement)
-            self.store.event("measurement", measurement)
+            self.store.archive_control(
+                "command_intent" if getattr(self.actuator, "enabled", False) else "commanded_dry_run",
+                {**self.last_command, "peak_protection": self.controller.peak_evidence}, measurement,
+            )
             # No retention policy: records remain in events. This is only a bounded GUI projection.
             if len(self.observed) > 2000:
                 self.observed = self.observed[-2000:]
@@ -801,8 +832,13 @@ class Application:
     def save_ev_task(self) -> None:
         task = json_data(self.controller.ev_task)
         if task != self.saved_ev_task:
-            self.store.put("ev_task", task)
-            self.saved_ev_task = task
+            try:
+                saved = self.store.save_ev_task(task)
+            except StorageUnavailable as exc:
+                self.error = str(exc)
+            else:
+                if saved:
+                    self.saved_ev_task = task
 
     def goal_is_current(self, goal: Goal, at: datetime) -> bool:
         """Past departures remain relevant only while their away/unknown state continues."""
@@ -1134,7 +1170,7 @@ class Application:
             "power_balance_settling_since": json_data(self.house_mismatch_since),
             "status": self.status,
             "planning_activity": json_data(activity),
-            "error": self.error,
+            "error": self.error or self.store.archive_error,
             "revision": self.revision,
             "now": now.isoformat(),
             "demo": self.demo,

@@ -2,19 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import bisect
 import math
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 from .domain import Observation, instant
+from .store import Store, read_history
 
 if TYPE_CHECKING:
     from .bosch import BoschDishwasher
-    from .store import Store
 
 MODEL = "measured-constant-7d-v1"
 MAX_SAMPLE_GAP = 315  # Five-minute persistence cadence plus one 15-second observation-match tolerance.
@@ -49,36 +48,38 @@ class MeasuredBackground:
             return None
         return observation.house_kw - power / 1000
 
-    def record(self, observation: Observation) -> None:
+    async def record(self, observation: Observation) -> None:
         if self.last_at and (observation.at - self.last_at).total_seconds() < 300:
             return
         background = self.matched(observation)
         meter = (observation.house_kw - background) * 1000 if background is not None and self.meter else None
-        with self.store.connection:
-            self.store.connection.execute(
-                "INSERT OR IGNORE INTO background_samples VALUES (?,?,?,?,?,?)",
-                (observation.at.timestamp(), observation.house_kw * 1000, meter,
-                 background * 1000 if background is not None else None,
-                 self.meter or "unseparated", "matched successful reads" if background is not None else "meter missing/mismatched"))
+        sample = (observation.at.timestamp(), observation.house_kw * 1000, meter,
+                  background * 1000 if background is not None else None, self.meter or "unseparated",
+                  "matched successful reads" if background is not None else "meter missing/mismatched")
+        if self.store.postgres:
+            await asyncio.to_thread(self.store.record_background, sample)
+        else:
+            self.store.record_background(sample)
         self.last_at = observation.at
 
 
-def constant_estimate(path: Path, at: datetime, meter: str | None) -> dict[str, Any]:
-    """Use retained measured points only; run on a bounded read-only SQLite worker."""
+def constant_estimate(path: Path | Store, at: datetime, meter: str | None) -> dict[str, Any]:
+    """Use retained measured points from a consistent history read."""
     end = at.timestamp()
     start = end - timedelta(days=7).total_seconds()
-    deadline = monotonic() + 10
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
-        connection.set_progress_handler(lambda: int(monotonic() > deadline), 5000)
+    with read_history(path, 10) as connection:
         rows = connection.execute("SELECT at,house_w,meter_w,background_w,source FROM background_samples WHERE at>=? AND at<=? ORDER BY at", (start, end)).fetchall()
         eligible = {time: background for time, _, _, background, source in rows
                     if source == (meter or "unseparated") and background is not None}
         historical = connection.execute("SELECT at,power_w FROM load_samples WHERE at>=? AND at<=? ORDER BY at", (start, end)).fetchall()
         if meter:
+            postgres = isinstance(path, Store) and path.postgres
+            machine = "r.body::jsonb ->> 'machine'" if postgres else "json_extract(r.body,'$.machine')"
+            entity = "r.body::jsonb ->> 'entity_id'" if postgres else "json_extract(r.body,'$.entity_id')"
             readings = connection.execute(
                 "SELECT DISTINCT s.at,s.power_w,s.error FROM appliance_samples s JOIN appliance_recordings r ON r.id=s.recording_id "
-                "WHERE r.mode='configured' AND json_extract(r.body,'$.machine')='dishwasher' "
-                "AND json_extract(r.body,'$.entity_id')=? AND s.at>=? AND s.at<=? ORDER BY s.at", (meter, start-15, end+15)).fetchall()
+                f"WHERE r.mode='configured' AND ({machine})='dishwasher' "
+                f"AND ({entity})=? AND s.at>=? AND s.at<=? ORDER BY s.at", (meter, start-15, end+15)).fetchall()
             grouped: dict[float,list[tuple[Any,...]]] = {}
             for row in readings:
                 grouped.setdefault(row[0],[]).append(row)

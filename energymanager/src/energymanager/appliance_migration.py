@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 from .domain import instant
+from .store import STATE_UPSERT
 
 if TYPE_CHECKING:
     from .store import Store
@@ -15,7 +16,8 @@ if TYPE_CHECKING:
 
 def consolidate_captures(store: Store, mode: str, key: str, settings: dict[str, Any]) -> dict[str, Any]:
     rows = [(sequence, json.loads(body)) for sequence, body in store.connection.execute(
-        "SELECT rowid,body FROM appliance_recordings WHERE mode=? AND status='saved' ORDER BY rowid", (mode,))]
+        f"SELECT {store.recording_order},body FROM appliance_recordings WHERE mode=? AND status='saved' "
+        f"ORDER BY {store.recording_order}", (mode,))]
     by_id = {row["id"]: row for _, row in rows}
 
     def capture(row: dict[str, Any]) -> str:
@@ -73,15 +75,17 @@ def consolidate_captures(store: Store, mode: str, key: str, settings: dict[str, 
                 conflict = store.connection.execute(
                     "SELECT 1 FROM appliance_samples a JOIN appliance_samples b ON a.at=b.at "
                     "WHERE a.recording_id=? AND b.recording_id=? "
-                    "AND (a.power_w IS NOT b.power_w OR a.error IS NOT b.error) LIMIT 1", (canonical, old)).fetchone()
+                    "AND (a.power_w IS DISTINCT FROM b.power_w OR a.error IS DISTINCT FROM b.error) LIMIT 1",
+                    (canonical, old)).fetchone()
                 if conflict:
                     raise ValueError("Conflicting raw capture evidence; consolidation was not applied")
                 store.connection.execute(
-                    "INSERT OR IGNORE INTO appliance_samples SELECT ?,at,power_w,error FROM appliance_samples WHERE recording_id=?",
+                    "INSERT INTO appliance_samples SELECT ?,at,power_w,error FROM appliance_samples "
+                    "WHERE recording_id=? ON CONFLICT DO NOTHING",
                     (canonical, old))
                 store.connection.execute("DELETE FROM appliance_samples WHERE recording_id=?", (old,))
                 store.connection.execute("DELETE FROM appliance_recordings WHERE id=? AND mode=?", (old, mode))
             store.connection.execute("UPDATE appliance_recordings SET body=? WHERE id=? AND mode=?",
                                      (json.dumps(row, allow_nan=False), canonical, mode))
-        store.connection.execute("INSERT OR REPLACE INTO state VALUES (?,?)", (key, json.dumps(updated, allow_nan=False)))
+        store.connection.execute(STATE_UPSERT, (key, json.dumps(updated, allow_nan=False)))
     return updated

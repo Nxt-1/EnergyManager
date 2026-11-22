@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
+from .store import StorageUnavailable
 
 from .control import GuardedActuator
 from .settings import ConfigurationFile, SETTING_FIELDS
@@ -136,7 +137,7 @@ class HardwareControl:
             persistence_error = None
             try:
                 app.store.put("hardware_control_enabled", False)
-            except (OSError, sqlite3.Error) as exc:
+            except (OSError, sqlite3.Error, StorageUnavailable) as exc:
                 persistence_error = exc
             async with self.lock:
                 self.error = None

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import sqlite3
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -17,6 +16,7 @@ import aiohttp
 
 from .control import Command, GuardedActuator
 from .domain import Observation, instant, json_data
+from .store import StorageUnavailable, Store, read_history, recorded_at
 
 if TYPE_CHECKING:
     from .service import Application
@@ -31,6 +31,7 @@ class EVFaults:
         self.reboot_entity = reboot_entity or ""
         self.diagnostics = diagnostics or {}
         self.current: dict[str, Any] | None = application.store.get("ev_incident")
+        self.pending_save = False
         self.tasks: list[asyncio.Task[None]] = []
         self.next_notification: datetime | None = None
         self.power_since: datetime | None = None
@@ -55,7 +56,12 @@ class EVFaults:
 
     def save(self) -> None:
         assert self.current is not None
-        self.app.store.save_ev_incident(self.current)
+        try:
+            self.app.store.save_ev_incident(self.current)
+        except StorageUnavailable:
+            self.pending_save = True
+            raise
+        self.pending_save = False
 
     def capture(self, command: Command, observation: Observation, since: datetime) -> None:
         if self.current and self.current["status"] not in CLOSED:
@@ -95,10 +101,17 @@ class EVFaults:
     async def loop(self) -> None:
         while not self.app.shutdown:
             try:
+                if self.pending_save:
+                    self.save()
                 await self.step()
+            except StorageUnavailable as exc:
+                self.app.error = str(exc)
             except (RuntimeError, OSError, ValueError, aiohttp.ClientError, TimeoutError) as exc:
                 if self.current and self.current["status"] not in CLOSED:
-                    self.unresolved(f"Recovery could not complete ({type(exc).__name__})")
+                    try:
+                        self.unresolved(f"Recovery could not complete ({type(exc).__name__})")
+                    except StorageUnavailable as storage_error:
+                        self.app.error = str(storage_error)
             await asyncio.sleep(1)
 
     async def step(self) -> None:
@@ -146,8 +159,12 @@ class EVFaults:
                     attempted_at = self.app.now().isoformat()
                     incident.update(status="rebooting", reboot_attempts=1, attempted_at=attempted_at,
                                     reason="One reboot requested; waiting for fresh charger inputs")
-                    self.save()  # A crash or HTTP timeout must never replay the reboot.
-                    self.app.store.put("ev_last_reboot", attempted_at)
+                    try:
+                        self.save()  # Commit incident and cooldown before dispatching the reboot.
+                    except StorageUnavailable:
+                        incident.update(status="unresolved", reboot_attempts=0, attempted_at=None,
+                                        reason="Could not persist the reboot request; no reboot was dispatched")
+                        raise
 
                 await self.actuator.reboot_ev(self.reboot_entity, self.permitted, before_press)
                 return
@@ -233,9 +250,14 @@ class EVFaults:
             raise ValueError("Fresh vehicle charging status is required to confirm the reported fault has cleared")
         if self.actuator.charger and self.actuator.charger.vehicle.fault(self.app.now()):
             raise ValueError("The reported vehicle charging fault must clear before acknowledging recovery")
-        self.current.update(status="acknowledged", resolved_at=self.app.now().isoformat(),
-                            reason="Acknowledged by user; normal planning and input guards still apply")
-        self.save()
+        previous = self.current
+        self.current = {**previous, "status": "acknowledged", "resolved_at": self.app.now().isoformat(),
+                        "reason": "Acknowledged by user; normal planning and input guards still apply"}
+        try:
+            self.save()
+        except StorageUnavailable:
+            self.current = previous
+            raise
         self.actuator.delivery_fault = False
         self.actuator.delivery_fault_at = self.actuator.charging_since = None
         self.actuator.last = None
@@ -299,25 +321,27 @@ class EVFaults:
             self.app.changed("goe_current_limits", ev=True)
 
 
-def incident_report(path: Path, incident: dict[str, Any], now: datetime) -> dict[str, Any]:
+def incident_report(path: Path | Store, incident: dict[str, Any], now: datetime) -> dict[str, Any]:
     """Read from five minutes before onset through ten minutes after detection, if recorded."""
     detected = instant(incident["detected_at"])
     started = instant(incident.get("started_at") or incident["detected_at"])
     start = min(started, detected) - timedelta(minutes=5)
     end = min(now, detected + timedelta(minutes=10))
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
     deadline = monotonic() + 5
-    connection.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
-    try:
-        rows = connection.execute("SELECT at,kind,body FROM events WHERE julianday(at) BETWEEN julianday(?) "
-            "AND julianday(?) AND kind IN ('measurement','command_intent','commanded_dry_run',"
-            "'actuator_service','actuator_error','ev_diagnostics','ev_incident') ORDER BY julianday(at),sequence LIMIT 10001",
+    postgres = isinstance(path, Store) and path.postgres
+    order = "at" if postgres else "julianday(at)"
+    instant_param = "?" if postgres else "julianday(?)"
+    with read_history(path) as connection:
+        rows = connection.execute(
+            f"SELECT at,kind,body FROM events WHERE {order} BETWEEN {instant_param} AND {instant_param} "
+            "AND kind IN ('measurement','command_intent','commanded_dry_run',"
+            f"'actuator_service','actuator_error','ev_diagnostics','ev_incident') ORDER BY {order},sequence LIMIT 10001",
             (start.isoformat(), end.isoformat()))
         events = []
         for at, kind, body in rows:
             if monotonic() > deadline:
                 raise TimeoutError("EV incident archive read exceeded five seconds")
-            events.append({"at": at, "kind": kind, "body": json.loads(body)})
+            events.append({"at": recorded_at(at), "kind": kind, "body": json.loads(body)})
         truncated = len(events) > 10000
         note = ("Only actually recorded data is included. Additional go-e states are available only after "
                 "diagnostic collection was installed/configured.")
@@ -326,9 +350,3 @@ def incident_report(path: Path, incident: dict[str, Any], now: datetime) -> dict
                      "later events in the requested window are omitted.")
         return {"incident": incident, "window_start": start.isoformat(), "window_end": end.isoformat(),
                 "events": events[:10000], "truncated": truncated, "note": note}
-    except sqlite3.OperationalError as exc:
-        if monotonic() > deadline:
-            raise TimeoutError("EV incident archive read exceeded five seconds") from exc
-        raise
-    finally:
-        connection.close()

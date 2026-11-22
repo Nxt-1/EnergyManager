@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator
@@ -12,16 +11,25 @@ from zoneinfo import ZoneInfo
 from time import monotonic
 
 from .domain import instant
+from .store import Store, read_history
 
 
-def measurements(path: Path, start: datetime, end: datetime, *,
+def measurements(path: Path | Store, start: datetime, end: datetime, *,
                  timeout_seconds: float | None = None) -> Iterator[dict[str, Any]]:
-    """Stream timestamp-ordered records using a separate, read-only SQLite connection."""
-    connection = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-    deadline = monotonic() + timeout_seconds if timeout_seconds else None
-    if deadline is not None:
-        connection.set_progress_handler(lambda: int(monotonic() > deadline), 1000)
-    try:
+    """Stream archived observations in observation-time order."""
+    timeout = timeout_seconds or 5
+    deadline = monotonic() + timeout
+    with read_history(path, timeout) as connection:
+        if isinstance(path, Store) and path.postgres:
+            with connection.stream(
+                "SELECT body FROM events WHERE kind='measurement' AND observed_at BETWEEN ? AND ? "
+                "ORDER BY observed_at, sequence", (start, end),
+            ) as rows:
+                for (body,) in rows:
+                    if monotonic() > deadline:
+                        raise TimeoutError("Archive query exceeded its time budget; choose a shorter range")
+                    yield json.loads(body)
+            return
         rows = connection.execute(
             "SELECT body FROM events WHERE kind='measurement' "
             "AND julianday(json_extract(body,'$.at')) BETWEEN julianday(?) AND julianday(?) "
@@ -30,7 +38,7 @@ def measurements(path: Path, start: datetime, end: datetime, *,
         )
         previous: dict[str, Any] | None = None
         for (body,) in rows:
-            if deadline is not None and monotonic() > deadline:
+            if monotonic() > deadline:
                 raise TimeoutError("Archive query exceeded its time budget; choose a shorter range")
             sample = json.loads(body)
             # The loop archives cached snapshots too. Count a validated read only once.
@@ -43,12 +51,6 @@ def measurements(path: Path, start: datetime, end: datetime, *,
             previous = sample
         if previous is not None:
             yield previous
-    except sqlite3.OperationalError as exc:
-        if deadline is not None and monotonic() > deadline:
-            raise TimeoutError("Archive query exceeded its time budget; choose a shorter range") from exc
-        raise
-    finally:
-        connection.close()
 
 
 def power_components(sample: dict[str, Any]) -> dict[str, float] | None:
@@ -67,7 +69,7 @@ def power_components(sample: dict[str, Any]) -> dict[str, float] | None:
             "ess_charge": max(0, -ess), "ess_discharge": max(0, ess)}
 
 
-def daily_energy(path: Path, now: datetime, timezone: str, max_age_seconds: float,
+def daily_energy(path: Path | Store, now: datetime, timezone: str, max_age_seconds: float,
                  demo: bool) -> dict[str, Any]:
     """Integrate sample-held power only while its validated read is still fresh."""
     now = instant(now)

@@ -87,9 +87,12 @@ class InstallationForecast:
             raise ValueError("Household forecast requires validated inputs from a recent HA read")
         if not self.last_sample or (observation.at - self.last_sample[0].observed_at_utc).total_seconds() >= 300:
             sample = LoadSample(observation.at.astimezone(UTC), observation.house_kw * 1000)
-            self.store.record_load(sample)
+            if self.store.postgres:
+                await asyncio.to_thread(self.store.record_load, sample)
+            else:
+                self.store.record_load(sample)
             self.last_sample = (sample,)
-        self.background.record(observation)
+        await self.background.record(observation)
         due = self.pv is None or (at - self.pv.generated_at_utc).total_seconds() >= 1800
         retry = self.last_attempt is None or (at - self.last_attempt).total_seconds() >= 60
         if due and retry and (self.weather_task is None or self.weather_task.done()):
@@ -101,7 +104,9 @@ class InstallationForecast:
             raise ValueError("Cached weather is stale; awaiting a successful refresh")
         if (self.data is None or self.data.get("background_meter") != self.background.meter
                 or (at - datetime.fromisoformat(self.data["load_generated_at"])).total_seconds() >= 1800):
-            samples = self.store.load_samples(at - timedelta(days=35))
+            since = at - timedelta(days=35)
+            samples = (await asyncio.to_thread(self.store.load_samples, since)
+                       if self.store.postgres else self.store.load_samples(since))
             while True:
                 pv = self.pv
                 try:
@@ -113,14 +118,14 @@ class InstallationForecast:
                     self.data = data
                     break  # A weather refresh may have completed while the load model was building.
             self.status.update(self.data["forecast_status"])
-            self.store.put("forecast", self.data)
-            self.store.put("background_estimate", self.data["forecast_status"]["background"])
+            self.store.put_states({"forecast": self.data,
+                                   "background_estimate": self.data["forecast_status"]["background"]})
         return self.data
 
     def build_data(self, pv: PvForecast, samples: tuple[LoadSample, ...], at: datetime) -> dict[str, Any]:
         start = datetime.fromtimestamp(int(at.timestamp()) // 900 * 900, UTC)
         # A single measured level covers the complete horizon, including the current partial quarter.
-        estimate = constant_estimate(self.store.path, at, self.background.meter)
+        estimate = constant_estimate(self.store, at, self.background.meter)
         solar = {point.period_end_local.astimezone(UTC): point for point in pv.points}
         intervals = []
         for index in range(7*96+4):
