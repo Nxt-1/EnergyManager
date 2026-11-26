@@ -10,7 +10,7 @@ from collections.abc import Callable
 import asyncio
 
 from .domain import Capabilities, Observation, Policy, instant
-from .live_peak import LivePeak
+from .live_peak import DirectPeak, LivePeak
 from .deadline_execution import DeadlineExecution, required_energy
 from .goe import GoEReadings, GoEControl, RESUME_DELAY_SECONDS
 from .execution import requested_mode
@@ -59,6 +59,9 @@ class FastControl:
         ev_valid: bool = True,
         ess_valid: bool = True,
         conditional_valid: bool = True,
+        *,
+        direct: DirectPeak | None = None,
+        require_direct: bool = False,
     ) -> Command:
         c, p, o = self.c, self.p, observation
         ev_valid = ev_valid and self.ev_enabled
@@ -72,11 +75,32 @@ class FastControl:
             and o.ev_progress.get("valid_until") is not None and at <= instant(o.ev_progress["valid_until"]))
         baseline = max(o.monthly_peak_kw, p.billing_floor_kw)
         limit = baseline
-        fresh = (at - o.at).total_seconds() <= p.measurement_max_age_seconds and o.quality not in (
+        fresh = -5 <= (at - o.at).total_seconds() <= p.measurement_max_age_seconds and o.quality not in (
             "unknown",
             "stale",
             "settling",
         )
+        if require_direct and (direct is None or not fresh):
+            self.last_ev_kw = 0.0
+            if direct is None:
+                self.peak = LivePeak(c, p)
+                self.peak_evidence = {"at": at.isoformat(), "unavailable": "Direct peak inputs unavailable"}
+                return Command(generation, None, at, 0, 0, o.ev_phases, 0, baseline, "Peak inputs unavailable")
+            baseline = max(direct.monthly_peak_kw, p.billing_floor_kw)
+            quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+            elapsed = (at - quarter).total_seconds()
+            remaining_h = (900 - elapsed) / 3600
+            prefix = self.peak.update_prefix(at, quarter, direct.import_kw, direct.prefix_kwh)
+            headroom = max(0.0, (baseline * .25 - prefix) / remaining_h)
+            dc = min(c.ac_discharge_kw, direct.pv_dc_kw * c.ac_discharge_efficiency)
+            support = min(c.ac_discharge_kw, dc + c.battery_discharge_kw * c.ac_discharge_efficiency,
+                          dc + max(0, direct.ess_kwh - c.ess_min_kwh) * c.ac_discharge_efficiency
+                          / (max(p.control_period_seconds, 1) / 3600))
+            discharge = min(support, max(0, direct.ess_kw + direct.import_kw - headroom))
+            self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": prefix,
+                                  "import_kw": direct.import_kw, "import_limit_kw": headroom}
+            return Command(generation, None, at, 0, discharge, o.ev_phases, 0, baseline,
+                           "Direct P1 peak protection while household inputs are uncertain")
         if not fresh:
             self.peak_evidence = {"at": at.isoformat(), "unavailable": "Measurements stale or settling"}
             return Command(
@@ -266,6 +290,12 @@ class FastControl:
             direct_dc_ac + c.battery_discharge_kw * c.ac_discharge_efficiency,
             direct_dc_ac + max(0.0, o.ess_kwh - floor) * c.ac_discharge_efficiency / period_h,
         )
+        emergency_dc = min(c.ac_discharge_kw, o.pv_dc_kw * c.ac_discharge_efficiency)
+        physical_discharge = min(
+            c.ac_discharge_kw,
+            emergency_dc + c.battery_discharge_kw * c.ac_discharge_efficiency,
+            emergency_dc + max(0.0, o.ess_kwh - c.ess_min_kwh) * c.ac_discharge_efficiency / period_h,
+        )
         net_house = o.house_kw - o.pv_ac_kw
         if not self.ev_enabled:
             net_house += o.ev_power_kw
@@ -318,7 +348,7 @@ class FastControl:
                         ev, min(residual_pv, (task["target_ev_kwh"] - o.ev_kwh) / c.ev_efficiency / period_h)
                     )
                     conditional = True
-        projection = self.peak.project(o, at, plan, position, limit, ev, self.ev_enabled)
+        projection = self.peak.project(o, at, plan, position, limit, ev, self.ev_enabled, direct)
         headroom = projection.import_kw
         self.estimated_quarter_kwh = projection.prefix_kwh
         self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": projection.prefix_kwh,
@@ -360,10 +390,6 @@ class FastControl:
             ev = max(0, ev - max(0, predicted_import - headroom))
             # Use the physical reserve for residual current-quarter risk, including
             # observed EV power that has not yet responded to a reduction.
-            emergency_dc = min(c.ac_discharge_kw, o.pv_dc_kw * c.ac_discharge_efficiency)
-            physical_discharge = min(
-                c.ac_discharge_kw, emergency_dc + c.battery_discharge_kw * c.ac_discharge_efficiency,
-                emergency_dc + max(0.0, o.ess_kwh - c.ess_min_kwh) * c.ac_discharge_efficiency / period_h)
             external = max(ev, o.ev_power_kw) if self.ev_enabled else 0
             ess = min(max(0, net_house + external - headroom), physical_discharge)
         elif ev > 0 and abs(ev - self.last_ev_kw) > 0.5 and self.last_ev_kw > 0:
@@ -373,6 +399,16 @@ class FastControl:
                 ev = min(self.last_ev_kw, max(0, headroom - net_house + ess))
         else:
             self.deviation_since = None
+        if direct:
+            # A command or inverter readback alone cannot free measured grid headroom.
+            measured_ev = max(0., o.ev_power_kw)
+            extra = max(0., headroom - direct.import_kw) if direct.response_confirmed else 0.
+            ev = min(ev, measured_ev + extra)
+            self.peak_evidence["import_kw"] = direct.import_kw
+            remaining_h = (900 - at.minute % 15 * 60 - at.second - at.microsecond / 1e6) / 3600
+            immediate_limit = max(0., (limit * .25 - projection.prefix_kwh) / remaining_h)
+            if direct.import_kw > immediate_limit + .03:
+                emergency = True
         # An optional task cannot purchase direct grid energy during a sustained source loss.
         if (plan and position is not None and plan["flows"]["grid_ev"][position] < 1e-5
                 and not carried_grid and not grid_requested):
@@ -418,6 +454,9 @@ class FastControl:
             ess = min(ess, max(0, net_house + (o.ev_power_kw if self.ev_enabled else 0)))
         if not ess_valid and not emergency:
             ess = basic_ess
+        if direct:
+            if direct.import_kw > immediate_limit + .03:
+                ess = max(0., min(physical_discharge, direct.ess_kw + direct.import_kw - immediate_limit))
         self.last_ev_kw = ev
         self.last_tick = at
         self.last_import_kw = max(0, net_house + ev - ess)
@@ -486,10 +525,13 @@ class GuardedActuator:
         charger: GoEReadings | None = None,
         clock: Callable[[], datetime] | None = None,
         ev_guard: Callable[[Command], bool] | None = None,
+        connection_epoch: Callable[[], int | None] | None = None,
     ) -> None:
         self.client, self.entities, self.c, self.enabled = client, entities, capabilities, enabled
         self.clock, self.ev_guard = clock, ev_guard
+        self.connection_epoch = connection_epoch
         self.active_command: Command | None = None
+        self.active_observation: Observation | None = None
         self.command_valid_until: datetime | None = None
         self.ev_enabled = True
         self.ev_epoch = 0
@@ -500,6 +542,10 @@ class GuardedActuator:
         self.command_generation = 0
         self.command_plan: str | None = None
         self.lock = asyncio.Lock()
+        self.ess_lock = asyncio.Lock()
+        self.ess_ack: tuple[int, int] | None = None
+        self.ess_sent_at: datetime | None = None
+        self.ev_sent_at: datetime | None = None
         self.phase: int | None = None
         self.target_phase: int | None = None
         self.awaiting_phase: int | None = None
@@ -552,6 +598,9 @@ class GuardedActuator:
         if key != "ess_setpoint" and (not self.ev_enabled or self.dispatch_ev_epoch != self.ev_epoch
                 or self.dispatch_target_epoch != self.target_epoch):
             raise StaleDispatch("EV control or target was revoked")
+        if (self.active_observation and self.active_observation.ev_power_kw >= .1
+                and (key == "current" or key == "force" and str(value) == "1")):
+            self.ev_sent_at = self.clock() if self.clock else datetime.now(UTC)
         await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
         self.write_dispatched = True
         if self.on_write:
@@ -579,35 +628,73 @@ class GuardedActuator:
         if self.goe_control:
             self.goe_control.reset()
             self.goe_control.disabled_stop_at = (at or datetime.now(UTC)) if self.ev_enabled else None
-        errors = []
-        async with self.lock:
-            for domain, service, key, value_key, value in (
-                ("select", "select_option", "force", "option", "1"),
-                ("number", "set_value", "ess_setpoint", "value", 0),
-            ):
+        async def clear(lock: asyncio.Lock, domain: str, service: str,
+                        key: str, value_key: str, value: str | int) -> None:
+            async with lock:
                 if key != "ess_setpoint" and (not self.ev_enabled or epoch != self.ev_epoch):
-                    continue
-                try:
-                    await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
-                    if self.on_write:
-                        self.on_write({"generation": generation, "reason": "Hardware control disabled",
-                                       "entity_id": self.entities[key], value_key: value})
-                except (OSError, RuntimeError, KeyError) as exc:
-                    errors.append(str(exc))
-            self.last = None
-            self.target_phase = self.awaiting_phase = None
-            self.stopped_at = self.zero_since = None
-            self.resume_after = None
+                    return
+                await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+                if self.on_write:
+                    self.on_write({"generation": generation, "reason": "Hardware control disabled",
+                                   "entity_id": self.entities[key], value_key: value})
+
+        results = await asyncio.gather(
+            clear(self.lock, "select", "select_option", "force", "option", "1"),
+            clear(self.ess_lock, "number", "set_value", "ess_setpoint", "value", 0),
+            return_exceptions=True,
+        )
+        self.ess_ack = None
+        self.last = None
+        self.target_phase = self.awaiting_phase = None
+        self.stopped_at = self.zero_since = None
+        self.resume_after = None
+        errors = [str(result) for result in results if isinstance(result, (OSError, RuntimeError, KeyError))]
         if errors:
             raise RuntimeError("Hardware control is off, but a stop command failed: " + "; ".join(errors))
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
 
     async def apply(self, command: Command, generation: int, observation: Observation) -> None:
-        if not self.enabled:
+        results = await asyncio.gather(self.apply_ess(command, generation),
+                                       self.apply_ev(command, generation, observation),
+                                       return_exceptions=True)
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+
+    async def apply_ess(self, command: Command, generation: int) -> None:
+        epoch = self.connection_epoch() if self.connection_epoch else 0
+        if epoch is None:
+            return
+        value = round(-command.ess_kw * 1000 / 10) * 10
+        async with self.ess_lock:
+            if (not self.enabled or command.generation != generation
+                    or self.generation and self.generation() != generation
+                    or self.connection_epoch and self.connection_epoch() != epoch):
+                return
+            entity = self.entities.get("ess_setpoint")
+            if not entity:
+                raise ValueError("Incomplete ESS actuator mapping")
+            if epoch and self.ess_ack == (epoch, value):
+                return
+            if value < (self.ess_ack[1] if self.ess_ack else 0):
+                self.ess_sent_at = self.clock() if self.clock else datetime.now(UTC)
+            self.ess_ack = None
+            await self.client.service("number", "set_value", {"entity_id": entity, "value": value})
+            self.ess_ack = (epoch, value)
+            if self.on_write:
+                self.on_write({"generation": generation, "plan_id": command.plan_id, "domain": "number",
+                               "service": "set_value", "entity_id": entity, "value": value})
+
+    async def apply_ev(self, command: Command, generation: int, observation: Observation) -> None:
+        connection = self.connection_epoch() if self.connection_epoch else 0
+        if not self.enabled or connection is None:
             return  # Disabled control ticks must not wait behind the final hardware stop.
         self.target_epoch += 1
         epoch = self.target_epoch
         async with self.lock:
-            if epoch != self.target_epoch:
+            if epoch != self.target_epoch or self.connection_epoch and self.connection_epoch() != connection:
                 return
             self.dispatch_target_epoch = epoch
             await self.apply_serial(command, generation, observation)
@@ -618,18 +705,17 @@ class GuardedActuator:
         self.command_generation, self.command_plan = command.generation, command.plan_id
         self.command_valid_until = command.valid_until
         self.active_command = command
+        self.active_observation = observation
         self.dispatch_ev_epoch = self.ev_epoch
-        if not all(self.entities.get(name) for name in ("force", "phase", "current", "ess_setpoint")):
-            raise ValueError("Incomplete actuator mapping")
+        if not self.ev_enabled:
+            return
+        if not all(self.entities.get(name) for name in ("force", "phase", "current")):
+            raise ValueError("Incomplete EV actuator mapping")
         if not observation.ev_phase_known:
             self.phase = None
         elif self.phase is None:
             self.phase = observation.ev_phases
         try:
-            # ESS remains responsive while EV phase changes or a delivery fault block charging.
-            await self.write(
-                "number", "set_value", "ess_setpoint", "value", round(-command.ess_kw * 1000 / 10) * 10
-            )
             if not self.ev_enabled or self.dispatch_ev_epoch != self.ev_epoch:
                 return
             if self.fault_until and command.at < self.fault_until and (command.current_a or command.prepare_phase):
@@ -699,7 +785,7 @@ class GuardedActuator:
                 return
             self.target_phase = None
             self.stopped_at = self.zero_since = None
-            target = (command.current_a, command.phases, round(-command.ess_kw * 100))
+            target = (command.current_a, command.phases, 0)
             if target == self.last:
                 return
             if command.current_a and observation.connected:

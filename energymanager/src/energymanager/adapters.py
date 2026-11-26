@@ -13,8 +13,10 @@ import aiohttp
 
 from .domain import Capabilities, Goal, Interval, Observation, Policy, Snapshot, instant, time_grid
 from .forecasts import apply_requirements, daily_goals
+from .ha_subscription import HASubscription
 from .measurements import HousePowerMismatch, MeasurementOptions
 from .live_inputs import LiveInputs
+from .live_peak import DirectPeak
 
 
 def checked_url(url: str, allow_remote: bool = False) -> str:
@@ -31,6 +33,7 @@ class HomeAssistantAdapter:
         self, base_url: str, entities: dict[str, str], token: str = "", *, allow_remote: bool = False,
         measurement_options: MeasurementOptions | None = None, phase_entity: str | None = None,
         measurement_max_age_seconds: float = 30,
+        websocket_url: str | None = None,
     ) -> None:
         self.url = checked_url(base_url, allow_remote)
         self.entities = dict(entities)
@@ -44,6 +47,15 @@ class HomeAssistantAdapter:
         self.session: aiohttp.ClientSession | None = None
         self.last_observation: Observation | None = None
         self.inputs = LiveInputs(self.entities, self.options, measurement_max_age_seconds)
+        self.subscription = HASubscription(
+            checked_url(websocket_url, allow_remote) if websocket_url else self.url + "/websocket",
+            self.token, measurement_max_age_seconds,
+        )
+        self.subscribed = False
+        self.power_transitions: dict[str, datetime] = {}
+        self.skewed_power: set[str] = set()
+        self.ess_at_meter_kw: float | None = None
+        self.p1_change_at: datetime | None = None
 
     async def __aenter__(self) -> HomeAssistantAdapter:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
@@ -96,6 +108,23 @@ class HomeAssistantAdapter:
             raise RuntimeError(f"HA service failed: {type(exc).__name__}") from exc
 
     async def observe(self, c: Capabilities, *, at: datetime | None = None) -> Observation:
+        """Perform an explicit read for verification and callers outside the live service."""
+        keys = self.observation_keys()
+
+        async def read(key: str) -> dict[str, Any] | Exception:
+            try:
+                return await self.state(key)
+            except (aiohttp.ClientError, TimeoutError, KeyError, ValueError) as exc:
+                return exc
+
+        responses = dict(zip(keys, await asyncio.gather(*(read(key) for key in keys))))
+        read_at = at or datetime.now(UTC)
+        self.inputs.options = self.options
+        self.inputs.update(responses, read_at)
+        row = responses["ev_soc"]
+        return self.observation(c, read_at, row if isinstance(row, dict) else {})
+
+    def observation_keys(self) -> tuple[str, ...]:
         required = (
             "ev_soc",
             "ess_soc",
@@ -115,28 +144,127 @@ class HomeAssistantAdapter:
         keys = (*shared, "ev_soc", "ev_phases")
         if self.entities.get("ev_total_kwh"):
             keys += ("ev_total_kwh",)
+        return keys
 
-        async def read(key: str) -> dict[str, Any] | Exception:
-            try:
-                return await self.state(key)
-            except (aiohttp.ClientError, TimeoutError, KeyError, ValueError) as exc:
-                return exc
+    def update_inputs(self, entities: set[str], at: datetime) -> None:
+        if not self.subscription.ready:
+            self.last_observation = None
+            self.power_transitions.clear()
+            self.skewed_power.clear()
+            self.ess_at_meter_kw = None
+            self.p1_change_at = None
+        previous_import = self.inputs.readings.get("grid_import_kw")
+        values: dict[str, Any] = {}
+        for key, entity in self.entities.items():
+            if entity not in entities and self.subscription.ready and key in self.inputs.readings:
+                continue
+            row = self.subscription.rows.get(entity)
+            values[key] = row if row is not None else {"state": "unavailable"}
+        for key in ("ev_kw", "ess_kw", "pv_ac_kw", "grid_import_kw", "grid_export_kw"):
+            previous = self.inputs.readings.get(key)
+            row = values.get(key)
+            if row and previous and self.last_observation is not None and previous.raw_state != str(row["state"]):
+                reported = row.get("last_updated")
+                if reported is not None and not -5 <= (at - reported).total_seconds() <= self.measurement_max_age_seconds:
+                    self.skewed_power.add(key)
+                else:
+                    self.skewed_power.discard(key)
+                    if key in ("ev_kw", "ess_kw", "pv_ac_kw"):
+                        self.power_transitions[key] = reported or at
+        self.inputs.update(values, at, pushed=True)
+        if "grid_import_kw" in values and "grid_import_kw" not in self.skewed_power:
+            meter = self.inputs.readings["grid_import_kw"]
+            meter_at = meter.reported_at or at
+            if meter.error is None and (self.p1_change_at is None
+                    or previous_import is None or meter.value != previous_import.value):
+                self.p1_change_at = meter_at
+            if self.p1_change_at == meter_at and meter_at >= self.power_transitions.get(
+                "ess_kw", datetime.min.replace(tzinfo=UTC)
+            ):
+                try:
+                    self.ess_at_meter_kw = self.inputs.number("ess_kw", at)
+                except (KeyError, ValueError):
+                    self.ess_at_meter_kw = None
 
-        responses = await asyncio.gather(*(read(key) for key in keys))
-        polled_at = at or datetime.now(UTC)
-        # Publish each read before validating the collection used by planning/control.
-        self.inputs.options = self.options
-        self.inputs.update(dict(zip(keys, responses)), polled_at)
+    async def current_state(self, entity: str) -> dict[str, Any]:
+        """Read a live consumer's state from the shared cache."""
+        if self.subscribed:
+            return self.subscription.state(entity)
+        return await self.entity_state(entity)
 
+    def cached_observation(self, c: Capabilities, at: datetime) -> Observation:
+        if not self.subscription.ready:
+            raise ValueError(self.subscription.error)
+        entity = self.entities.get("ev_soc", "")
+        return self.observation(c, at, self.subscription.rows.get(entity, {}))
+
+    def balance_timing_issue(self) -> str | None:
+        if not self.subscribed or self.options.house_source != "separate_grid":
+            return None
+        if self.skewed_power:
+            return "Delayed or future-dated power change: " + ", ".join(sorted(self.skewed_power))
+        if self.power_transitions:
+            meter_at = max(self.inputs.readings[key].reported_at or self.inputs.readings[key].received_at
+                           for key in ("grid_import_kw", "grid_export_kw") if key in self.inputs.readings)
+            if meter_at < max(self.power_transitions.values()):
+                return "P1 has not corroborated the latest EV, PV or ESS power transition"
+        return None
+
+    def live_view(self, at: datetime, capabilities: Capabilities) -> dict[str, Any]:
+        view = self.inputs.view(at, capabilities)
+        if self.subscribed:
+            view["connection"] = {"ready": self.subscription.ready, "issue": self.subscription.error or None}
+            if issue := self.balance_timing_issue():
+                view["cards"]["house"]["value"] = None
+                view["cards"]["house"]["issues"].append(issue)
+        return view
+
+    def peak_measurements(self, at: datetime) -> dict[str, float | bool | None]:
+        values: dict[str, float | bool | None] = {}
+        for key in ("grid_import_kw", "grid_export_kw", "monthly_peak_kw"):
+            reading = self.inputs.readings.get(key)
+            values[key] = (reading.value if self.subscription.ready and reading and reading.issue(at) is None
+                           and isinstance(reading.value, float) else None)
+        values["monthly_peak_valid"] = values["monthly_peak_kw"] is not None
+        return values
+
+    def direct_peak(self, c: Capabilities, at: datetime, sent_at: datetime | None = None) -> DirectPeak | None:
+        if not self.subscription.ready or self.options.house_source != "separate_grid":
+            return None
+        keys = ("grid_import_kw", "quarter_import_kwh", "monthly_peak_kw", "ess_kw", "ess_soc", "pv_dc_kw")
+        try:
+            imported, quarter, monthly, ess, soc, dc = (self.inputs.number(key, at) for key in keys)
+        except (KeyError, ValueError):
+            return None
+        counter = self.inputs.readings["quarter_import_kwh"]
+        quarter_at = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+        prefix = self.options.quarter_energy(quarter, at)
+        prefix_known = not quarter or (counter.reported_at or counter.received_at) >= quarter_at
+        if not prefix_known:
+            # A carried nonzero counter cannot be attributed to this quarter.
+            prefix = 0.0
+        meter = self.inputs.readings["grid_import_kw"]
+        confirmed = not self.skewed_power and prefix_known and (meter.reported_at or meter.received_at) >= max(
+            self.power_transitions.values(), default=datetime.min.replace(tzinfo=UTC)
+        )
+        confirmed = confirmed and (sent_at is None or (
+            meter.received_at > sent_at and self.p1_change_at is not None and self.p1_change_at > sent_at
+        ))
+        reference = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
+        return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed)
+
+    def observation(self, c: Capabilities, at: datetime, ev_row: dict[str, Any]) -> Observation:
         def number(key: str) -> float:
-            return self.inputs.number(key, polled_at)
+            return self.inputs.number(key, at)
 
-        connected = str(self.inputs.readings["connected"].require(polled_at)).lower()
-        if connected not in ("on", "off", "true", "false", "connected", "disconnected"):
-            raise ValueError(f"{self.entities['connected']}: unknown EV connection state {connected!r} "
-                             f"({self.inputs.readings['connected'].context()})")
-        # This is a validated view of HA's current available states, not their last change time.
-        at = polled_at
+        try:
+            connected = str(self.inputs.readings["connected"].require(at)).lower()
+            if connected not in ("on", "off", "true", "false", "connected", "disconnected"):
+                raise ValueError(f"{self.entities['connected']}: unknown EV connection state {connected!r}")
+        except (ValueError, KeyError):
+            if not self.subscribed:
+                raise
+            connected = None
         ev_kw, ess_kw = number("ev_kw"), number("ess_kw")
         pv_ac_kw = number("pv_ac_kw")
         house_keys: tuple[str, ...]
@@ -144,6 +272,8 @@ class HomeAssistantAdapter:
             imported, exported = number("grid_import_kw"), number("grid_export_kw")
             house_input_kw = imported - exported
             house_keys = ("grid_import_kw", "grid_export_kw")
+            if issue := self.balance_timing_issue():
+                raise HousePowerMismatch(issue)
         else:
             house_input_kw = number("house_kw")
             house_keys = ("house_kw",)
@@ -160,10 +290,10 @@ class HomeAssistantAdapter:
             if isinstance(exc, HousePowerMismatch):
                 raise HousePowerMismatch(message) from exc
             raise ValueError(message) from exc
-        quarter_kwh = self.options.quarter_energy(number("quarter_import_kwh"), polled_at)
+        quarter_kwh = self.options.quarter_energy(number("quarter_import_kwh"), at)
         try:
-            phases = self.options.phase_count(str(self.inputs.readings["ev_phases"].require(polled_at)))
-        except ValueError:
+            phases = self.options.phase_count(str(self.inputs.readings["ev_phases"].require(at)))
+        except (ValueError, KeyError):
             phases = None
         ev_known = True
         ev_at = None
@@ -171,8 +301,7 @@ class HomeAssistantAdapter:
             ev_kwh = number("ev_soc") / 100 * c.ev_capacity_kwh
             # HA report/change metadata is not the vehicle's measurement time.
             # A source can explicitly supply that time; absent evidence stays unknown.
-            row = responses[keys.index("ev_soc")]
-            attributes = row.get("attributes", {}) if isinstance(row, dict) else {}
+            attributes = ev_row.get("attributes", {})
             if isinstance(attributes, dict) and attributes.get("vehicle_observed_at"):
                 try:
                     ev_at = instant(attributes["vehicle_observed_at"])
@@ -212,7 +341,7 @@ class HomeAssistantAdapter:
             number("monthly_peak_kw"),
             phases or (self.last_observation.ev_phases if self.last_observation else c.phases[0]),
             ess_grid_kwh=restricted,
-            ev_state_known=ev_known,
+            ev_state_known=ev_known and connected is not None,
             ev_observed_at=ev_at,
             ev_phase_known=phases is not None,
             ev_phase_source=self.options.phase_source,

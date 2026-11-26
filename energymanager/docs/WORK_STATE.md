@@ -80,6 +80,20 @@ or the referenced external checkpoint. Historical wording is not new authorizati
   this entry with Planning architecture's current primary design notes when
   integrating the package.
 
+## V5 pushed Home Assistant inputs
+
+- Implementation - V5 pushed HA updates, `01a217e0-3fd1-7ca3-8eb4-b6b54be98ade`
+  on host `local`, owns the authorized second stage. Counterpart: Planning architecture,
+  `01a1cc3a-ed08-7f50-9aba-20552446bce1`.
+- The isolated `codex/v5-pushed-ha-inputs` branch starts at the reviewed PostgreSQL
+  checkpoint `42b2ea5fa669fe9096208a7d415a6e77a8bd03e4`. The
+  [HA availability contract](ARCHITECTURE.md#ha-availability-and-input-read-watchdog)
+  records the shared subscription, scoped control authority and recovery rules.
+- Synthetic fixture results and the handoff checkpoint are under
+  `checkpoints/v5-pushed-ha-inputs` in the external project workspace. V5 joint planning
+  and ESS policy belong to stage 3. The installation's ESS mapping, fallback, rollout
+  and database cutover require separate live authorization.
+
 ## Registered chats
 
 Ongoing architecture chats coordinate fresh implementation chats per authorized task;

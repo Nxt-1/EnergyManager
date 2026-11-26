@@ -34,6 +34,7 @@ from .ev_faults import EVFaults
 from .daily_estimates import DailyEstimates
 from .plan_recovery import PlanRecovery
 from .measurements import HousePowerMismatch
+from .live_peak import DirectPeak
 from .replanning import ReplanningEvidence
 from .appliance_profiles import ApplianceProfiles
 from .appliance_runs import ApplianceRuns
@@ -55,6 +56,14 @@ class Application:
         self.ha, self.forecast = ha, forecast
         self.forecast_data: dict[str, Any] | None = None
         self.input_task: asyncio.Task[None] | None = None
+        self.forecast_task: asyncio.Task[None] | None = None
+        self.learning_task: asyncio.Task[None] | None = None
+        self.control_changed = asyncio.Event()
+        self.control_inputs_pending = False
+        self.forecast_inputs_ready = asyncio.Event()
+        self.dispatch_tasks: dict[str, asyncio.Task[None]] = {}
+        self.dispatch_pending: dict[str, tuple[Command, Observation]] = {}
+        self.dispatch_active: dict[str, tuple[Command, Observation]] = {}
         self.feedback_notifications: asyncio.Task[None] | None = None
         self.policy = policy or Policy()
         self.revision = int(store.get("revision", 1))
@@ -110,6 +119,11 @@ class Application:
         self.ev_faults: EVFaults | None = None
         self.daily_estimates = DailyEstimates(self)
         self.house_mismatch_since: datetime | None = None
+        self.last_live_sample: datetime | None = None
+        self.last_live_quality: str | None = None
+        self.last_ev_sample: datetime | None = None
+        self.ev_inputs_changed = True
+        self.input_appliance_revision: int | None = None
         self.plan_recovery = PlanRecovery(self)
         self.appliance_profiles = ApplianceProfiles(self)
         self.appliance_runs = ApplianceRuns(self)
@@ -123,6 +137,10 @@ class Application:
             else datetime.now(UTC)
         )
 
+    @property
+    def live_ha(self) -> HomeAssistantAdapter | None:
+        return self.ha if isinstance(self.ha, HomeAssistantAdapter) and self.ha.subscribed else None
+
     async def start(self) -> None:
         self.trips.start()
         self.daily_estimates.start()
@@ -134,10 +152,17 @@ class Application:
         self.control_task = asyncio.create_task(self.control_loop())
         self.feedback_notifications = asyncio.create_task(self.feedback_notification_loop())
         self.planning = asyncio.create_task(self.planning_loop())
-        if self.ha and self.forecast:
+        if isinstance(self.ha, HomeAssistantAdapter):
             await self.ha.__aenter__()
+            self.ha.subscribed = True
             self.observation = replace(self.observation, quality="unknown")
+            self.configure_input_entities()
+            self.plan_recovery.start_archive_read()
             self.input_task = asyncio.create_task(self.input_loop())
+            if self.forecast:
+                self.forecast_task = asyncio.create_task(self.forecast_loop())
+            if isinstance(self.forecast, InstallationForecast):
+                self.learning_task = asyncio.create_task(self.learning_loop(self.forecast))
         elif not self.configuration_error:
             self.request_plan("startup")
         if self.journeys:
@@ -165,26 +190,31 @@ class Application:
             await self.hardware.close()
         self.revision += 1
         at = self.now()
-        await self.actuator.apply(
-            Command(
-                self.revision,
-                None,
-                at,
-                0,
-                0,
-                self.observation.ev_phases,
-                0,
-                self.policy.billing_floor_kw,
-                "Application shutdown",
-            ),
-            self.revision,
-            self.observation,
-        )
-        for task in (self.control_task, self.planning, self.input_task, self.feedback_notifications, *self.protective_tasks):
+        live_tasks = (self.control_task, self.input_task, self.forecast_task,
+                      self.learning_task, self.plan_recovery.archive_task, *self.dispatch_tasks.values())
+        for task in live_tasks:
             if task:
                 task.cancel()
         await asyncio.gather(
-            *(t for t in (self.control_task, self.planning, self.input_task, self.feedback_notifications, *self.protective_tasks) if t),
+            *(t for t in live_tasks if t),
+            return_exceptions=True,
+        )
+        if isinstance(self.actuator, GuardedActuator) and self.actuator.enabled and self.live_ha:
+            try:
+                await self.actuator.stop(self.revision, at=at)
+            except (OSError, RuntimeError) as exc:
+                self.store.event("shutdown_dispatch_error", {"reason": str(exc)})
+        else:
+            await self.actuator.apply(
+                Command(self.revision, None, at, 0, 0, self.observation.ev_phases, 0,
+                        self.policy.billing_floor_kw, "Application shutdown"),
+                self.revision, self.observation,
+            )
+        for task in (self.planning, self.feedback_notifications, *self.protective_tasks):
+            if task:
+                task.cancel()
+        await asyncio.gather(
+            *(t for t in (self.planning, self.feedback_notifications, *self.protective_tasks) if t),
             return_exceptions=True,
         )
         if self.forecast:
@@ -209,7 +239,8 @@ class Application:
         self.revision += 1
         self.invalidate(kind, ev=ev, ess=ess)
         self.request_plan(kind)
-        if ev or ess:
+        self.control_changed.set()
+        if (ev or ess) and not self.live_ha:
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -248,6 +279,11 @@ class Application:
     def build_snapshot(self) -> Snapshot:
         if self.configuration_error:
             raise ValueError("Complete the highlighted settings")
+        ha = self.live_ha
+        if ha and (
+            not ha.subscription.ready or self.observation.quality != "measured"
+        ):
+            raise ValueError("Waiting for validated Home Assistant planning inputs")
         if not self.demo and self.forecast and self.forecast_data is None:
             raise ValueError("Configured forecasts are not ready")
         if self.forecast_data is not None:
@@ -313,24 +349,107 @@ class Application:
             old = self.controller.deadline_execution.select(old, self.observation, at, self.ev_valid)
         return freeze_execution(prepared, old, charger, conditional_valid=self.conditional_valid)
 
+    def configure_input_entities(self) -> None:
+        ha = self.live_ha
+        if not ha:
+            return
+        entities = {*ha.entities.values(), "zone.home"}
+        if isinstance(self.actuator, GuardedActuator):
+            entities.update(self.actuator.entities.values())
+            if self.actuator.charger:
+                entities.update(self.actuator.charger.entities.values())
+        if self.ev_faults:
+            entities.update(self.ev_faults.diagnostics.values())
+        settings = self.appliance_profiles.settings
+        self.input_appliance_revision = settings["revision"]
+        entities.update(machine["entity_id"] for machine in settings["machines"].values())
+        entities.update(settings.get("bosch", {}).values())
+        ha.subscription.configure(entities)
+
     async def input_loop(self) -> None:
-        assert self.ha and self.forecast
+        assert self.ha and self.ha.session
+        await self.ha.subscription.run(self.ha.session, self.inputs_changed)
+
+    def inputs_changed(self, entities: set[str], received_at: datetime) -> None:
+        if self.shutdown or not self.ha:
+            return
+        self.ha.update_inputs(entities, received_at)
+        if not self.ha.subscription.ready:
+            if self.observation.quality in ("measured", "settling"):
+                self.ev_valid = self.ess_valid = self.conditional_valid = False
+            self.observation = replace(self.observation, quality="unknown")
+            self.dispatch_pending.clear()
+            if isinstance(self.actuator, GuardedActuator):
+                self.actuator.ev_epoch += 1
+                self.actuator.ess_ack = None
+                self.actuator.ess_sent_at = self.actuator.ev_sent_at = None
+                if self.actuator.goe_control:
+                    self.actuator.zero_since = self.actuator.goe_control.stop_observed_at = None
+                if self.actuator.charger:
+                    self.actuator.charger.update({}, received_at, {})
+        if entities.intersection(self.ha.entities.get(key, "") for key in
+                                 ("connected", "ev_kw", "ev_soc", "ev_total_kwh", "ev_phases")):
+            self.ev_inputs_changed = True
+        appliance = {*self.appliance_profiles.bosch.config.values(),
+                     *(m["entity_id"] for m in self.appliance_profiles.settings["machines"].values())}
+        if entities.intersection(appliance) or not self.ha.subscription.ready:
+            rows = {entity: self.ha.subscription.rows[entity] for entity in appliance
+                    if entity in self.ha.subscription.rows}
+            self.appliance_profiles.push_inputs(received_at, rows)
+        if self.ev_faults:
+            self.ev_faults.inputs_changed(entities)
+        if entities.intersection(self.ha.entities.values()) or not self.ha.subscription.ready:
+            self.control_inputs_pending = True
+            self.control_changed.set()
+
+    def refresh_live_observation(self, at: datetime) -> None:
+        assert self.ha
+        previous = self.observation
+        try:
+            observation = self.ha.cached_observation(self.snapshot.capabilities, at)
+        except (ValueError, KeyError) as exc:
+            if isinstance(exc, HousePowerMismatch) and self.settling_house_power(exc):
+                return
+            self.house_mismatch_since = None
+            self.observation = replace(previous, quality="unknown")
+            reason = f"Inputs unavailable: {exc}"
+            if self.status != "inputs_unavailable" or self.error != reason:
+                self.status, self.error = "inputs_unavailable", reason
+                self.store.event("input_error", {"reason": reason})
+            if previous.quality != "unknown" and self.ha.subscription.ready:
+                # The independent P1 path remains eligible during mixed or partial data loss.
+                self.ev_valid = False
+                self.conditional_valid = False
+            return
+        if self.house_mismatch_since is not None:
+            self.store.event("power_balance_recovered", {"at": at, "since": self.house_mismatch_since})
+            self.house_mismatch_since = None
+        if (self.ev_inputs_changed or self.last_ev_sample is None or
+                (at - self.last_ev_sample).total_seconds() >= 5):
+            self.observe(observation, live=True)
+            self.ev_inputs_changed = False
+            self.last_ev_sample = at
+        else:
+            self.observation = replace(observation, ev_kwh=previous.ev_kwh,
+                                       ev_state_known=previous.ev_state_known, ev_progress=previous.ev_progress)
+        if self.status == "inputs_unavailable":
+            self.status, self.error = "inputs_ready", None
+        if previous.quality != "measured":
+            self.forecast_inputs_ready.set()
+        if previous.quality == "unknown" and self.forecast_data is not None:
+            self.request_plan("inputs_recovered")
+
+    async def forecast_loop(self) -> None:
+        assert self.forecast
         last_forecast = None
         while not self.shutdown:
+            observation = self.observation
+            if observation.quality != "measured":
+                self.forecast_inputs_ready.clear()
+                await self.forecast_inputs_ready.wait()
+                continue
             try:
-                try:
-                    observation = await self.ha.observe(self.snapshot.capabilities)
-                finally:
-                    self.measured_peaks.sample()
-                initial = self.forecast_data is None or (self.observation.quality == "unknown"
-                                                        and self.house_mismatch_since is None)
-                if self.house_mismatch_since is not None:
-                    self.store.event("power_balance_recovered", {"at": self.now(), "since": self.house_mismatch_since})
-                    self.house_mismatch_since = None
-                self.observe(observation)
-                if self.status == "inputs_unavailable":
-                    self.error = None
-                    self.status = "inputs_ready"
+                initial = self.forecast_data is None
                 try:
                     data = await self.forecast.read(observation, self.now())
                 except (
@@ -388,18 +507,16 @@ class Application:
                     self.changed("inputs_ready" if initial else "forecast_recovered", ess=not initial)
             except StorageUnavailable as exc:
                 self.error = str(exc)
-            except (ValueError, KeyError, OSError, RuntimeError, aiohttp.ClientError, TimeoutError) as exc:
-                if isinstance(exc, HousePowerMismatch) and self.settling_house_power(exc):
-                    await asyncio.sleep(5)
-                    continue
-                self.house_mismatch_since = None
-                self.error = f"Inputs unavailable: {type(exc).__name__}: {exc}"
-                self.status = "inputs_unavailable"
-                was_unknown = self.observation.quality == "unknown"
-                self.observation = replace(self.observation, quality="unknown")
-                if not was_unknown:
-                    self.changed("critical_input_unavailable", ev=True, ess=True)
-                self.store.event("input_error", {"reason": self.error})
+            await asyncio.sleep(5)
+
+    async def learning_loop(self, forecast: InstallationForecast) -> None:
+        while not self.shutdown:
+            observation = self.observation
+            if observation.quality == "measured":
+                try:
+                    await forecast.record_live(observation)
+                except StorageUnavailable as exc:
+                    self.error = str(exc)
             await asyncio.sleep(5)
 
     def settling_house_power(self, error: HousePowerMismatch) -> bool:
@@ -488,6 +605,8 @@ class Application:
             self.requested.clear()
             await asyncio.sleep(0.05)  # Coalesce event bursts, never queue independent full solves.
             self.requested.clear()  # Start with the latest request from the burst.
+            ha = self.live_ha
+            input_epoch = ha.subscription.epoch if ha else None
             if self.house_mismatch_since is not None:
                 self.planning_activity.update(state="waiting", stage="inputs")
                 self.requested.set()
@@ -533,7 +652,7 @@ class Application:
                 await self.record_decision(snapshot, result, "rejected_unsettled_power")
                 self.request_plan("power_balance_settling")
                 continue
-            if snapshot.revision != self.revision:
+            if snapshot.revision != self.revision or (ha and input_epoch != ha.subscription.epoch):
                 await self.record_decision(snapshot, result, "rejected_stale")
                 self.status = "superseded"
                 self.request_plan("superseded")
@@ -565,6 +684,11 @@ class Application:
             self.plan_recovery.stamp(result)
             if not await self.record_decision(snapshot, result, "accepted"):
                 continue
+            if self.revision != snapshot.revision or (ha and
+                    (not ha.subscription.ready or ha.subscription.epoch != input_epoch
+                     or self.observation.quality != "measured")):
+                self.request_plan("acceptance_authority_changed")
+                continue
             self.plan_recovery.accepted(result)
             self.accepted, self.snapshot = result, snapshot
             # Acceptance transfers target ownership, even within the same revision.
@@ -579,6 +703,7 @@ class Application:
             self.ev_valid = self.observation.connected and self.observation.ev_state_known
             self.ess_valid = True
             self.conditional_valid = True
+            self.control_changed.set()
             self.status, self.error = "ready", None
             self.finish_planning("ready")
             self.resolve_planning_issue(result["id"])
@@ -711,6 +836,11 @@ class Application:
     def ev_command_usable(self, command: Command) -> bool:
         """Recheck freshly observed cancellation/quantity boundaries around each awaited EV write."""
         observation, at = self.observation, self.now()
+        ha = getattr(self, "ha", None)
+        if isinstance(ha, HomeAssistantAdapter) and ha.subscribed and (
+            not ha.subscription.ready or self.control_inputs_pending
+        ):
+            return False
         if (not observation.connected or observation.quality != "measured"
                 or not -5 <= (at - observation.at).total_seconds() <= self.policy.measurement_max_age_seconds):
             return False
@@ -746,17 +876,75 @@ class Application:
             raise ValueError("EV hardware control is unavailable")
         if not isinstance(self.actuator, GuardedActuator) or self.actuator.goe_control is None:
             raise ValueError("EV hardware adapter is unavailable")
+        at = self.now()
+        direct, require_direct = self.live_peak_inputs(at)
+        if require_direct and direct is None:
+            raise ValueError("EV hardware control is waiting for direct P1 inputs")
         self.ev_phase_request = (phase, self.revision, self.actuator.ev_epoch)
-        command = self.controller.tick(self.observation, self.now(), self.accepted, self.revision,
-                                       self.ev_valid, self.ess_valid, self.conditional_valid)
+        command = self.controller.tick(self.observation, at, self.accepted, self.revision,
+                                       self.ev_valid, self.ess_valid, self.conditional_valid,
+                                       direct=direct, require_direct=require_direct)
         command = self.phase_target(command, phase)
-        await self.actuator.apply(command, self.revision, self.observation)
+        await self.actuator.apply_ev(command, self.revision, self.observation)
         self.current_command = command
+
+    def queue_dispatch(self, command: Command) -> None:
+        if not isinstance(self.actuator, GuardedActuator):
+            return
+        for scope in ("ess", "ev"):
+            active = self.dispatch_active.get(scope)
+            if scope == "ev" and active:
+                running = active[0]
+                fields = ("generation", "plan_id", "current_a", "phases", "prepare_phase", "target_kwh")
+                if any(getattr(command, field) != getattr(running, field) for field in fields):
+                    if self.actuator.dispatch_target_epoch == self.actuator.target_epoch:
+                        self.actuator.target_epoch += 1
+            self.dispatch_pending[scope] = (command, self.observation)
+            if scope not in self.dispatch_tasks:
+                self.dispatch_tasks[scope] = asyncio.create_task(self.dispatch(scope, self.actuator))
+
+    async def dispatch(self, scope: str, actuator: GuardedActuator) -> None:
+        try:
+            while scope in self.dispatch_pending:
+                command, observation = self.dispatch_pending.pop(scope)
+                self.dispatch_active[scope] = (command, observation)
+                try:
+                    if scope == "ess":
+                        await actuator.apply_ess(command, self.revision)
+                    else:
+                        await actuator.apply_ev(command, self.revision, observation)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.error = f"{scope.upper()} actuator unavailable: {type(exc).__name__}: {exc}"
+                    self.store.event("actuator_error", {"scope": scope, "reason": str(exc),
+                                                        "generation": command.generation})
+        finally:
+            self.dispatch_active.pop(scope, None)
+            self.dispatch_tasks.pop(scope, None)
+
+    def live_peak_inputs(self, at: datetime) -> tuple[DirectPeak | None, bool]:
+        ha = self.live_ha
+        if not ha or ha.options.house_source != "separate_grid":
+            return None, False
+        sent_at = None
+        if isinstance(self.actuator, GuardedActuator):
+            sent_at = max((sent for sent in (self.actuator.ev_sent_at, self.actuator.ess_sent_at)
+                           if sent is not None), default=None)
+        return ha.direct_peak(self.snapshot.capabilities, at, sent_at), True
 
     async def control_loop(self) -> None:
         while not self.shutdown:
+            self.control_changed.clear()
             before = monotonic()
             at = self.now()
+            pushed = self.live_ha is not None
+            if self.ha and pushed:
+                if self.input_appliance_revision != self.appliance_profiles.settings["revision"]:
+                    self.configure_input_entities()
+                try:
+                    self.refresh_live_observation(at)
+                except StorageUnavailable as exc:
+                    self.error = str(exc)
+            direct, require_direct = self.live_peak_inputs(at)
             if self.demo:
                 # Explicitly synthetic device feed; never presented as measured installation history.
                 observation = self.demo_plant.step(at, self.current_command)
@@ -781,7 +969,10 @@ class Application:
                 self.ev_valid,
                 self.ess_valid,
                 self.conditional_valid,
+                direct=direct,
+                require_direct=require_direct,
             )
+            self.control_inputs_pending = False
             phase_request = getattr(self, "ev_phase_request", None)
             if phase_request is not None and isinstance(self.actuator, GuardedActuator):
                 phase, revision, epoch = phase_request
@@ -795,11 +986,14 @@ class Application:
                 else:
                     command = self.phase_target(command, phase)
             self.save_ev_task()
-            try:
-                await self.actuator.apply(command, self.revision, self.observation)
-            except (OSError, RuntimeError) as exc:
-                self.error = f"Actuator unavailable: {type(exc).__name__}: {exc}"
-                self.store.event("actuator_error", {"reason": self.error, "generation": self.revision})
+            if pushed and isinstance(self.actuator, GuardedActuator):
+                self.queue_dispatch(command)
+            else:
+                try:
+                    await self.actuator.apply(command, self.revision, self.observation)
+                except (OSError, RuntimeError) as exc:
+                    self.error = f"Actuator unavailable: {type(exc).__name__}: {exc}"
+                    self.store.event("actuator_error", {"reason": self.error, "generation": self.revision})
             activation = self.controller.deadline_execution.activation_key
             if activation is not None and activation != self.deadline_activation_key:
                 self.deadline_activation_key = activation
@@ -816,18 +1010,34 @@ class Application:
             self.response_seconds.append(monotonic() - before)
             if len(self.response_seconds) > 10000:
                 self.response_seconds = self.response_seconds[-10000:]
-            measurement = {**json_data(self.observation), "provenance": self.snapshot.provenance,
-                           "ev_capacity_kwh": self.snapshot.capabilities.ev_capacity_kwh,
-                           "ess_capacity_kwh": self.snapshot.capabilities.ess_capacity_kwh}
-            self.observed.append(measurement)
-            self.store.archive_control(
-                "command_intent" if getattr(self.actuator, "enabled", False) else "commanded_dry_run",
-                {**self.last_command, "peak_protection": self.controller.peak_evidence}, measurement,
-            )
-            # No retention policy: records remain in events. This is only a bounded GUI projection.
-            if len(self.observed) > 2000:
-                self.observed = self.observed[-2000:]
-            await asyncio.sleep(self.policy.control_period_seconds)
+            kind = "command_intent" if getattr(self.actuator, "enabled", False) else "commanded_dry_run"
+            evidence = {**self.last_command, "peak_protection": self.controller.peak_evidence}
+            if (not pushed or self.last_live_sample is None or self.last_live_quality != self.observation.quality
+                    or (at - self.last_live_sample).total_seconds() >= 5):
+                self.last_live_sample = at
+                self.last_live_quality = self.observation.quality
+                measurement = {**json_data(self.observation), "at": at.isoformat() if pushed else
+                               self.observation.at.isoformat(), "provenance": self.snapshot.provenance,
+                               "ev_capacity_kwh": self.snapshot.capabilities.ev_capacity_kwh,
+                               "ess_capacity_kwh": self.snapshot.capabilities.ess_capacity_kwh}
+                if pushed and self.ha and self.ha.options.house_source == "separate_grid":
+                    measurement.update(self.ha.peak_measurements(at))
+                self.observed.append(measurement)
+                self.store.archive_control(kind, evidence, measurement)
+                if len(self.observed) > 2000:
+                    self.observed = self.observed[-2000:]
+            elif pushed:
+                self.store.archive_intent(kind, evidence)
+            if not pushed:
+                await asyncio.sleep(self.policy.control_period_seconds)
+                continue
+            try:
+                elapsed = (self.now() - at).total_seconds()
+                quarter_left = 900 - at.minute % 15 * 60 - at.second - at.microsecond / 1e6
+                delay = max(0, min(self.policy.control_period_seconds, quarter_left) - elapsed)
+                await asyncio.wait_for(self.control_changed.wait(), delay)
+            except TimeoutError:
+                pass
 
     def save_ev_task(self) -> None:
         task = json_data(self.controller.ev_task)
@@ -997,9 +1207,14 @@ class Application:
         self.changed("approval_changed", ev=state == "rejected")
         return new
 
-    def observe(self, observation: Observation) -> None:
+    def observe(self, observation: Observation, *, live: bool = False) -> None:
         previous = self.observation
-        if not self.demo and self.ha:
+        connection = self.ha.inputs.readings.get("connected") if self.ha else None
+        connection_known = not live or (connection is not None and connection.error is None and
+            str(connection.value).lower() in ("on", "off", "true", "false", "connected", "disconnected"))
+        if not connection_known:
+            observation = replace(observation, connected=previous.connected, ev_state_known=False)
+        elif not self.demo and self.ha:
             observation = self.ev_progress.update(observation, self.ha.inputs.readings.get("ev_total_kwh"),
                 self.ha.entities.get("ev_total_kwh", ""), self.snapshot.capabilities, self.policy,
                 self.ev_requirements(observation.at))
@@ -1008,7 +1223,8 @@ class Application:
             self.demo_plant.observation = observation
             if observation.connected and not previous.connected:
                 self.demo_plant.unknown_return = False
-        self.store.event("observed", observation)
+        if not live:
+            self.store.event("observed", observation)
         if previous.connected != observation.connected:
             self.changed(
                 "reconnected" if observation.connected else "disconnected",
@@ -1136,6 +1352,9 @@ class Application:
 
     def state(self) -> dict[str, Any]:
         now = self.now()
+        ha = self.live_ha
+        live_inputs = (ha.live_view(now, self.snapshot.capabilities) if ha
+                       else self.ha.inputs.view(now, self.snapshot.capabilities) if self.ha else None)
         activity = dict(self.planning_activity)
         started = activity.get("started_at")
         finished = activity.get("finished_at") or now
@@ -1195,7 +1414,7 @@ class Application:
             "forecast_status": getattr(self.forecast, "status", {}),
             "appliance_run": self.appliance_runs.view(),
             "observation": json_data(self.observation),
-            "live_inputs": self.ha.inputs.view(self.now(), self.snapshot.capabilities) if self.ha else None,
+            "live_inputs": live_inputs,
             "capabilities": json_data(self.snapshot.capabilities),
             "policy": json_data(self.policy),
             "goals": [{**json_data(goal), **({"calendar": self.calendar_items[goal.id]}

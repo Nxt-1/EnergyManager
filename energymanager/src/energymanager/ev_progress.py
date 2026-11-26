@@ -185,7 +185,7 @@ class EVProgress:
                 "uncertain": s.get("uncertain", False), "segments": s.get("segments", 0),
                 "baseline_revision": s.get("baseline_revision", 0),
                 "reconciliation_basis": s.get("reconciliation_basis")}
-        self.store.put("ev_progress", s)
+        self.store.save_ev_progress(s)
         known = usable and (("estimated_kwh" in s and not s.get("unknown_return")) or fresh_soc)
         self.automatic_observation = replace(o, ev_kwh=energy, ev_state_known=known, ev_progress=view)
         return self.feedback.update(o, self.automatic_observation, counter, source, c, policy, goals)

@@ -33,8 +33,12 @@ class GridEnergy:
         local = at.astimezone(ZoneInfo(app.policy.timezone))
         midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
         entities = app.ha.entities if app.ha and not app.demo else {}
-        key = (app.demo, app.policy.timezone, local.date().isoformat(),
-               entities.get("grid_import_kwh"), entities.get("grid_export_kwh"))
+        key: tuple[Any, ...] = (app.demo, app.policy.timezone, local.date().isoformat(),
+                               entities.get("grid_import_kwh"), entities.get("grid_export_kwh"))
+        if app.ha and app.ha.subscribed:
+            subscription = app.ha.subscription
+            key += (subscription.epoch, *(subscription.received.get(entities.get(f"grid_{direction}_kwh", ""))
+                                          for direction in ("import", "export")))
         async with self.lock:
             if key == self.cache_key and monotonic() - self.read_at < 30:
                 return self.channels
@@ -58,7 +62,7 @@ class GridEnergy:
             result["error"] = "Home Assistant input connection is not open"
             return result
         try:
-            row = await app.ha.entity_state(entity)
+            row = await app.ha.current_state(entity)
             # Available unchanged counters are valid; HA metadata is not an input freshness gate.
             reading = Reading.parse(entity, row, at, "kWh", app.policy.measurement_max_age_seconds,
                                     nonnegative=True)
@@ -80,6 +84,9 @@ class GridEnergy:
                               app.policy.measurement_max_age_seconds, nonnegative=True).require(at))
                 baseline = {"kwh": start, "last_kwh": start, "invalid": False,
                             "last_reset": initial.get("attributes", {}).get("last_reset")}
+                if app.ha.subscribed:
+                    row = await app.ha.current_state(entity)
+                    current = float(Reading.parse(entity, row, at, "kWh", None, nonnegative=True).require(at))
             reset = row.get("attributes", {}).get("last_reset")
             reset_changed = reset != baseline.get("last_reset") and reset is not None
             if current < baseline["last_kwh"] or reset_changed:

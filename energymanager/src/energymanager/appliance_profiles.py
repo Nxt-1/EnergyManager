@@ -6,6 +6,7 @@ import asyncio
 import math
 import re
 import unicodedata
+from collections import deque
 from datetime import datetime
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
@@ -63,6 +64,8 @@ class ApplianceProfiles:
         self.mode = "demo" if application.demo else "configured"
         self.key = f"appliance_profiles_{self.mode}"
         self.task: asyncio.Task[None] | None = None
+        self.input_changed = asyncio.Event()
+        self.input_frames: deque[tuple[datetime, dict[str, dict[str, Any]]]] = deque()
         self.settings: dict[str, Any] = self.store.get(self.key, {
             "revision": 1,
             "machines": {machine: {"entity_id": "", "start_threshold_w": 10.0, "idle_timeout_minutes": 15.0} for machine in PROGRAMS},
@@ -270,11 +273,12 @@ class ApplianceProfiles:
         self.bosch.seen_run = False
         return self.library()
 
-    def begin_automatic(self, program: str, observed_start: bool) -> str:
+    def begin_automatic(self, program: str, observed_start: bool, *, at: datetime | None = None) -> str:
         recording = self._arm({"machine": "dishwasher", "program": program,
                                "notes": "Automatic Bosch capture; review modifiers and cycle before inclusion"}, automatic=True)
         modifiers = {key: self.bosch.value(key) for key in ("extra_dry", "half_load", "vario_speed")}
-        recording.update(status="recording", source="bosch", started_at=self.app.now().isoformat(),
+        started_at = (at or self.app.now()).isoformat()
+        recording.update(status="recording", source="bosch", started_at=started_at, armed_at=started_at,
                          modifiers=modifiers, start_observed=observed_start, interrupted=not observed_start,
                          error=None if observed_start else "Cycle already running when observation began; start not observed")
         self._save(recording)
@@ -520,22 +524,45 @@ class ApplianceProfiles:
                     "members": {**self.settings.get("members", {}), key: members}}
         self._persist_settings(settings)
 
-    async def _sample(self, recording: dict[str, Any]) -> None:
+    def push_inputs(self, at: datetime, rows: dict[str, dict[str, Any]]) -> None:
+        if len(self.input_frames) >= 256:
+            gap_at = self.input_frames[0][0]
+            self.input_frames.clear()
+            self.input_frames.append((gap_at, {}))
+        self.input_frames.append((at, rows))
+        self.input_changed.set()
+
+    async def _sample(self, recording: dict[str, Any], at: datetime | None = None,
+                      rows: dict[str, dict[str, Any]] | None = None) -> None:
         if self.app.demo or self.app.ha is None:
             return
         try:
-            reading = await self.app.ha.entity_state(recording["entity_id"])
+            entity = recording["entity_id"]
+            reading = rows.get(entity, {}) if rows is not None else await self.app.ha.current_state(entity)
             power, error = power_reading(reading), None
         except (aiohttp.ClientError, TimeoutError, ValueError, RuntimeError) as exc:
             power, error = None, f"Power read failed: {type(exc).__name__}: {str(exc)[:160]}"
-        self.ingest(recording["id"], self.app.now(), power, error)
+        self.ingest(recording["id"], at or self.app.now(), power, error)
+
+    async def capture_frame(self, at: datetime, rows: dict[str, dict[str, Any]] | None = None) -> None:
+        await asyncio.gather(self.bosch.poll(at, rows), *(self._sample(recording, at, rows) for recording in
+                             self._rows("status IN ('armed','recording')")
+                             if recording.get("source") != "bosch"))
 
     async def _loop(self) -> None:
         while True:
+            self.input_changed.clear()
             try:
-                await asyncio.gather(self.bosch.poll(), *(self._sample(recording) for recording in
-                                       self._rows("status IN ('armed','recording')")
-                                       if recording.get("source") != "bosch"))
+                if self.input_frames:
+                    for _ in range(len(self.input_frames)):
+                        if not self.input_frames:
+                            break
+                        await self.capture_frame(*self.input_frames.popleft())
+                else:
+                    await self.capture_frame(self.app.now())
             except StorageUnavailable as exc:
                 self.app.error = str(exc)
-            await asyncio.sleep(SAMPLE_SECONDS)
+            try:
+                await asyncio.wait_for(self.input_changed.wait(), SAMPLE_SECONDS)
+            except TimeoutError:
+                pass

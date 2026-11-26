@@ -19,7 +19,7 @@ class Reading:
     unit: str | None
     reported_at: datetime | None
     received_at: datetime
-    maximum_read_age: float
+    maximum_read_age: float | None
     timestamp_source: str | None
     error: str | None = None
     raw_state: str | None = None
@@ -27,7 +27,7 @@ class Reading:
 
     @classmethod
     def parse(cls, entity: str, row: dict[str, Any] | BaseException, received_at: datetime,
-              unit: str | None, maximum_read_age: float, *, nonnegative: bool = False) -> Reading:
+              unit: str | None, maximum_read_age: float | None, *, nonnegative: bool = False) -> Reading:
         value: float | str | None = None
         reported_at = None
         source = None
@@ -85,7 +85,7 @@ class Reading:
             age = (at - self.received_at).total_seconds()
             if age < -5:
                 reason = "HA input-read clock moved backwards"
-            elif age > self.maximum_read_age:
+            elif self.maximum_read_age is not None and age > self.maximum_read_age:
                 reason = f"last read from HA {age:.1f} s ago; watchdog limit {self.maximum_read_age:g} s"
         return f"{self.entity_id}: {reason} ({self.context()})" if reason else None
 
@@ -104,17 +104,19 @@ class LiveInputs:
         self.maximum_read_age = maximum_read_age
         self.readings: dict[str, Reading] = {}
 
-    def update(self, values: dict[str, Any], received_at: datetime) -> None:
+    def update(self, values: dict[str, Any], received_at: datetime, *, pushed: bool = False) -> None:
         units = {key: "kW" for key in (
             "house_kw", "pv_ac_kw", "pv_dc_kw", "ev_kw", "ess_kw", "grid_import_kw",
             "grid_export_kw", "monthly_peak_kw")}
-        units.update(ev_soc="%", ess_soc="%", ev_total_kwh="kWh",
+        units.update(ev_soc="%", ess_soc="%", ev_total_kwh="kWh", grid_import_kwh="kWh", grid_export_kwh="kWh",
                      quarter_import_kwh="kWh" if self.options.quarter_source == "energy" else "kW")
-        self.readings = {}
+        if not pushed:
+            self.readings = {}
         for key, row in values.items():
             self.readings[key] = Reading.parse(self.entities[key], row, received_at, units.get(key),
-                self.maximum_read_age, nonnegative=key in ("pv_ac_kw", "pv_dc_kw", "grid_import_kw",
-                    "grid_export_kw", "quarter_import_kwh", "monthly_peak_kw", "ev_total_kwh"))
+                None if pushed else self.maximum_read_age, nonnegative=key in (
+                    "pv_ac_kw", "pv_dc_kw", "grid_import_kw", "grid_export_kw", "quarter_import_kwh",
+                    "monthly_peak_kw", "ev_total_kwh", "grid_import_kwh", "grid_export_kwh"))
 
     def number(self, key: str, at: datetime) -> float:
         return float(self.readings[key].require(at))
@@ -167,7 +169,9 @@ class LiveInputs:
         quarter_kwh = None
         if isinstance(quarter.value, float):
             try:
-                quarter_kwh = self.options.quarter_energy(quarter.value, quarter.received_at)
+                quarter_kwh = self.options.quarter_energy(
+                    quarter.value, at if quarter.maximum_read_age is None else quarter.received_at
+                )
             except ValueError as exc:
                 grid["issues"].append(f"{quarter.entity_id}: {exc}")
         if issue := quarter.issue(at):

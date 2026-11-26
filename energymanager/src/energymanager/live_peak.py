@@ -18,6 +18,17 @@ class PeakProjection:
     prefix_kwh: float
 
 
+@dataclass(frozen=True)
+class DirectPeak:
+    import_kw: float
+    prefix_kwh: float
+    monthly_peak_kw: float
+    ess_kw: float
+    ess_kwh: float
+    pv_dc_kw: float
+    response_confirmed: bool
+
+
 class LivePeak:
     def __init__(self, capabilities: Capabilities, policy: Policy) -> None:
         self.c, self.p = capabilities, policy
@@ -26,29 +37,36 @@ class LivePeak:
         self.import_kw = 0.0
         self.prefix_kwh = 0.0
 
+    def update_prefix(self, at: datetime, quarter: datetime, import_kw: float, meter_kwh: float) -> float:
+        if quarter != self.quarter:
+            self.prefix_kwh = 0.0
+            self.quarter = quarter
+        if self.at is not None:
+            elapsed = max(0.0, (at - max(self.at, quarter)).total_seconds()) / 3600
+            # A newer low meter prefix cannot erase conservative import already accounted for.
+            self.prefix_kwh += max(self.import_kw, import_kw) * elapsed
+        self.prefix_kwh = max(self.prefix_kwh, meter_kwh)
+        self.at, self.import_kw = at, import_kw
+        return self.prefix_kwh
+
     def project(self, o: Observation, at: datetime, plan: dict[str, Any] | None,
                 position: int | None, limit: float, requested_ev: float,
-                ev_controllable: bool = True) -> PeakProjection:
+                ev_controllable: bool = True, direct: DirectPeak | None = None) -> PeakProjection:
         if not ev_controllable:
             # External charging is demand throughout the projection, not curtailment capacity.
             o = replace(o, house_kw=o.house_kw + o.ev_power_kw, ev_power_kw=0)
             requested_ev = 0
         quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         end = quarter + timedelta(minutes=15)
-        measured_import = max(0.0, o.house_kw + o.ev_power_kw - o.pv_ac_kw - o.ess_power_kw)
-        if quarter != self.quarter:
-            self.prefix_kwh = 0.0
-            self.quarter = quarter
-        if self.at is not None:
-            elapsed = max(0.0, (at - max(self.at, quarter)).total_seconds()) / 3600
-            # A newer low meter prefix cannot erase energy already observed between reads.
-            self.prefix_kwh += max(self.import_kw, measured_import) * elapsed
-        if o.at >= quarter:
+        measured_import = (direct.import_kw if direct else
+                           max(0.0, o.house_kw + o.ev_power_kw - o.pv_ac_kw - o.ess_power_kw))
+        meter_kwh = direct.prefix_kwh if direct else 0.0
+        if direct is None and o.at >= quarter:
             # Reject a previous-quarter carryover that cannot physically belong to this quarter.
             maximum = self.c.grid_connection_kw * max(0.0, (at - quarter).total_seconds()) / 3600
             if o.quarter_import_kwh <= maximum + 1e-5:
-                self.prefix_kwh = max(self.prefix_kwh, o.quarter_import_kwh)
-        self.at, self.import_kw = at, measured_import
+                meter_kwh = o.quarter_import_kwh
+        self.update_prefix(at, quarter, measured_import, meter_kwh)
         hours = max(1e-9, (end - at).total_seconds() / 3600)
         budget = limit * .25 - self.prefix_kwh
         # This is a conservative allowance from the existing read watchdog, not a
@@ -58,6 +76,8 @@ class LivePeak:
             max(0.0, o.ess_power_kw), self.c.ac_discharge_kw,
             max(0.0, o.ess_kwh - self.c.ess_min_kwh) * self.c.ac_discharge_efficiency / hours,
         )
+        if direct and not direct.response_confirmed:
+            confirmed_discharge = 0.0
         shape: list[tuple[float, float, float]] = []
         household_energy = 0.0
         if plan is not None and position is not None:

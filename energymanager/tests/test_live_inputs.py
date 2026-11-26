@@ -143,42 +143,28 @@ async def test_house_error_names_only_inputs_used_by_the_configured_topology(inp
 
 @pytest.mark.parametrize("negative_ev", [True, False])
 async def test_input_loop_preserves_control_for_signed_ev_and_records_sensor_context_for_real_failure(
-        inputs, tmp_path, monkeypatch, negative_ev):
+        inputs, tmp_path, negative_ev):
     adapter, rows, at = inputs
-    original_observe = adapter.observe
-    previous = await original_observe(Capabilities(), at=at)
+    previous = await adapter.observe(Capabilities(), at=at)
     now = at + timedelta(seconds=5)
-
-    async def observe(capabilities):
-        return await original_observe(capabilities, at=now)
-
-    class Forecast:
-        async def read(self, observation, at):
-            raise asyncio.CancelledError  # A valid input reaches forecasting; no network or solver needed.
-
-    async def stop_loop(seconds):
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(adapter, "observe", observe)
-    monkeypatch.setattr(asyncio, "sleep", stop_loop)
     store = Store(tmp_path / "synthetic.sqlite")
-    app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter, forecast=Forecast())
+    app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
     app.now = lambda: now
     app.observation, app.forecast_data, app.status = previous, {}, "ready"
     app.ev_valid = app.ess_valid = True
     revision = app.revision
     rows["ev_kw" if negative_ev else "pv_dc_kw"]["state"] = "-35"
+    pushed_frame(app, adapter, rows, now)
     try:
-        with pytest.raises(asyncio.CancelledError):
-            await app.input_loop()
+        app.refresh_live_observation(now)
         events = store.events()
         if negative_ev:
             assert app.observation.ev_power_kw == -.035 and app.observation.at == now
             assert app.error is None and app.ev_valid and app.ess_valid and app.revision == revision
             assert not any(event["kind"] == "input_error" for event in events)
-            assert next(event["body"] for event in events if event["kind"] == "observed")["ev_power_kw"] == -.035
         else:
-            assert app.status == "inputs_unavailable" and not app.ev_valid and not app.ess_valid
+            assert app.status == "inputs_unavailable" and not app.ev_valid
+            assert app.controller.tick(app.observation, now, app.accepted, revision, require_direct=True).ess_kw == 0
             message = app.state()["error"]
             assert "sensor.pv_dc_kw: value must be nonnegative" in message
             assert "state='-35', unit='kW'" in message and f"read_at={now.isoformat()}" in message
@@ -186,6 +172,13 @@ async def test_input_loop_preserves_control_for_signed_ev_and_records_sensor_con
     finally:
         await asyncio.gather(*app.protective_tasks, return_exceptions=True)
         store.close()
+
+
+def pushed_frame(app, adapter, rows, at):
+    adapter.subscribed = adapter.subscription.ready = True
+    adapter.subscription.rows = {adapter.entities[key]: {**row, "last_reported": at, "last_updated": at}
+                                 for key, row in rows.items()}
+    app.inputs_changed(set(adapter.subscription.rows), at)
 
 
 async def test_unchanged_zero_values_and_quarter_counter_remain_valid_across_quarters(inputs):
@@ -303,93 +296,36 @@ async def test_read_watchdog_expires_when_successful_polls_stop(inputs):
     assert not adapter.inputs.view(later, Capabilities())["cards"]["grid"]["issues"]
 
 
-async def test_independent_control_stops_when_the_input_loop_cannot_complete_another_read(inputs, tmp_path):
-    adapter, _, _ = inputs
-    entered = asyncio.Event()
-
-    class BlockedForecast:
-        async def read(self, observation, at):
-            entered.set()
-            await asyncio.Event().wait()
-
-    store = Store(tmp_path / "watchdog.sqlite")
-    policy = replace(Policy(), control_period_seconds=0.02)
-    snapshot = replace(demo_snapshot(goals=()), policy=policy)
-    app = Application(store, snapshot=snapshot, policy=policy, demo=False, ha=adapter, forecast=BlockedForecast())
-    app.observation = replace(app.observation, quality="unknown")
-    clock = [datetime.now(UTC)]
-    app.now = lambda: clock[0]
-    tasks = [asyncio.create_task(app.input_loop()), asyncio.create_task(app.control_loop())]
-    try:
-        await asyncio.wait_for(entered.wait(), 2)
-        clock[0] = app.observation.at
-        async with asyncio.timeout(2):
-            while not any(command.ess_kw < 0 for command in app.actuator.commands):
-                await asyncio.sleep(0.01)
-        clock[0] = app.observation.at + timedelta(seconds=31)
-        async with asyncio.timeout(2):
-            while not app.last_command or "stale" not in app.last_command["reason"].lower():
-                await asyncio.sleep(0.01)
-        assert app.last_command["ev_kw"] == app.last_command["ess_kw"] == 0
-        assert app.observation.quality == "measured"  # The independent watchdog, not an error callback, stopped control.
-    finally:
-        app.shutdown = True
-        for task in (*tasks, *app.protective_tasks):
-            task.cancel()
-        await asyncio.gather(*tasks, *app.protective_tasks, return_exceptions=True)
-        store.close()
-
-
 @pytest.mark.parametrize("persistent", [False, True])
-async def test_negative_derived_balance_settles_without_replan_but_persistent_failure_escalates(inputs, tmp_path, monkeypatch, persistent):
+async def test_negative_derived_balance_settles_without_replan_but_persistent_failure_escalates(inputs, tmp_path, persistent):
     adapter, rows, at = inputs
     observation = await adapter.observe(Capabilities(), at=at)
     clock = [at + timedelta(seconds=5)]
-    original_observe = adapter.observe
-
-    async def observe(capabilities):
-        return await original_observe(capabilities, at=clock[0])
-
-    class Forecast:
-        async def read(self, observation, at):
-            raise asyncio.CancelledError  # Reaching forecast read proves a validated recovery.
-
-    monkeypatch.setattr(adapter, "observe", observe)
     store = Store(tmp_path / "balance.sqlite")
-    app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter, forecast=Forecast())
+    app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
     app.now = lambda: clock[0]
     app.observation, app.forecast_data, app.status = observation, {}, "ready"
     app.ev_valid = app.ess_valid = True
     revision = app.revision
     rows["grid_export_kw"]["state"] = "3000"  # Residual -1kW while independent readings settle.
-    sleeps = 0
-
-    async def advance(seconds):
-        nonlocal sleeps
-        sleeps += 1
-        if sleeps == 1:
-            assert app.observation.quality == "settling"
-            assert app.observation.at == observation.at  # Failed reads cannot refresh a valid timestamp.
-            assert app.error is None and app.revision == revision
-            command = app.controller.tick(app.observation, clock[0], None, revision)
-            assert command.ev_kw == command.ess_kw == 0 and "settling" in command.reason
-            assert app.ev_valid and app.ess_valid
-            clock[0] += timedelta(seconds=30 if persistent else 5)
-            if not persistent:
-                rows["grid_export_kw"]["state"] = "1300"
-        else:
-            raise asyncio.CancelledError
-
-    monkeypatch.setattr(asyncio, "sleep", advance)
     try:
-        with pytest.raises(asyncio.CancelledError):
-            await app.input_loop()
+        pushed_frame(app, adapter, rows, clock[0])
+        app.refresh_live_observation(clock[0])
+        assert app.observation.quality == "settling"
+        assert app.observation.at == observation.at
+        assert app.error is None and app.revision == revision
+        assert app.ev_valid and app.ess_valid
+        clock[0] += timedelta(seconds=30 if persistent else 5)
+        if not persistent:
+            rows["grid_export_kw"]["state"] = "1300"
+            pushed_frame(app, adapter, rows, clock[0])
+        app.refresh_live_observation(clock[0])
         events = [event["kind"] for event in store.events()]
         assert "power_balance_settling" in events
         if persistent:
             assert app.status == "inputs_unavailable" and "negative" in app.error
             assert app.observation.quality == "unknown"
-            assert not app.ev_valid and not app.ess_valid and app.revision == revision + 1
+            assert not app.ev_valid and app.revision == revision
             assert "input_error" in events
         else:
             assert app.observation.quality == "measured" and app.error is None

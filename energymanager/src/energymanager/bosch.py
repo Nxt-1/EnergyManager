@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -76,7 +77,7 @@ class BoschDishwasher:
     def value(self, key: str) -> str | None:
         return self.readings.get(key, {}).get("state")
 
-    async def read(self) -> None:
+    async def read(self, at: datetime | None = None, rows: dict[str, dict[str, Any]] | None = None) -> None:
         from .appliance_profiles import power_reading
 
         ha = self.app.ha
@@ -87,7 +88,7 @@ class BoschDishwasher:
             if not entity:
                 return key, {"state": None, "error": "Not mapped"}
             try:
-                raw = await ha.entity_state(entity)
+                raw = rows.get(entity, {}) if rows is not None else await ha.current_state(entity)
                 if not isinstance(raw, dict):
                     raise ValueError("Invalid HA state")
                 value = str(raw.get("state", ""))
@@ -118,7 +119,7 @@ class BoschDishwasher:
         # Mapping edits during a read cannot adopt the old appliance's feedback.
         if config != self.config or meter != self.profiles.settings["machines"]["dishwasher"]["entity_id"]:
             return
-        self.readings, self.at = readings, self.app.now().isoformat()
+        self.readings, self.at = readings, (at or self.app.now()).isoformat()
         programs = set(self.readings["selected_program"].get("options", []))
         actual = self.value("active_program")
         if actual and self.valid_program(actual):
@@ -133,11 +134,11 @@ class BoschDishwasher:
     def valid_program(value: Any) -> bool:
         return isinstance(value, str) and 0 < len(value) <= 200 and value not in UNAVAILABLE and "/" not in value
 
-    async def poll(self) -> None:
+    async def poll(self, at: datetime | None = None, rows: dict[str, dict[str, Any]] | None = None) -> None:
         if self.app.demo or self.app.ha is None or not self.enabled:
             return
-        await self.read()
-        await self.capture_tick()
+        await self.read(at, rows)
+        await self.capture_tick(at)
         manager = getattr(self.app,"appliance_runs",None)
         if manager is not None:
             try:
@@ -145,13 +146,13 @@ class BoschDishwasher:
             except (ValueError, TimeoutError) as exc:
                 manager.error = str(exc)
 
-    async def capture_tick(self) -> None:
+    async def capture_tick(self, at: datetime | None = None) -> None:
         from .appliance_profiles import MAX_GAP_SECONDS
 
         ha = self.app.ha
         if ha is None:
             return
-        now = self.app.now()
+        now = at or self.app.now()
         operation, program = self.value("operation"), self.value("active_program")
         prior = self.previous
         if operation is None:
@@ -174,12 +175,12 @@ class BoschDishwasher:
             else:
                 observed_start = bool(prior and prior[0] in IDLE | {"delayedstart"} and
                                       0 <= (now - instant(prior[1])).total_seconds() <= MAX_GAP_SECONDS)
-                self.capture = self.profiles.begin_automatic(program, observed_start)
+                self.capture = self.profiles.begin_automatic(program, observed_start, at=now)
                 self.seen_run = True
                 self.capture_error = None
         if self.capture:
             meter = self.readings.get("meter", {})
-            self.profiles.ingest(self.capture, self.app.now(), meter.get("power_w"), meter.get("error"))
+            self.profiles.ingest(self.capture, now, meter.get("power_w"), meter.get("error"))
             if operation != "run":
                 self.profiles.end_automatic(self.capture, None if operation == "finished" else
                                             f"Execution ended in {operation}, not finished")

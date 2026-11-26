@@ -107,11 +107,18 @@ class Store:
         return read_history(self.path, timeout)
 
     def archive_control(self, kind: str, command: dict[str, Any], measurement: dict[str, Any]) -> None:
-        self.event(kind, command)
+        self.archive_intent(kind, command)
         self.event("measurement", measurement)
+
+    def archive_intent(self, kind: str, command: dict[str, Any]) -> None:
+        self.event(kind, command)
 
     def save_ev_task(self, task: Any) -> bool:
         self.put("ev_task", task)
+        return True
+
+    def save_ev_progress(self, state: dict[str, Any]) -> bool:
+        self.put("ev_progress", state)
         return True
 
     def record_background(self, sample: tuple[float, float, float | None, float | None, str, str]) -> None:

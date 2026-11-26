@@ -41,6 +41,7 @@ class GoEReadings:
         self.at: datetime | None = None
         self.device_at: datetime | None = None
         self.heartbeat: float | None = None
+        self.received: dict[str, datetime] | None = None
         self.problem = "Waiting for go-e readings"
 
     def number(self, key: str) -> float:
@@ -63,10 +64,12 @@ class GoEReadings:
         attributes = self.rows.get(key, {}).get("attributes")
         return attributes if isinstance(attributes, dict) else {}
 
-    def update(self, rows: dict[str, dict[str, Any]], at: datetime) -> None:
+    def update(self, rows: dict[str, dict[str, Any]], at: datetime,
+               received: dict[str, datetime] | None = None) -> None:
         self.rows = {key: row if isinstance(row := rows.get(entity), dict) else {}
                      for key, entity in self.entities.items()}
         self.at = at
+        self.received = dict(received) if received is not None else None
         self.vehicle.update(self.rows.get("vehicle_charging", {}), at)
         try:
             for key, entity in self.entities.items():
@@ -85,13 +88,22 @@ class GoEReadings:
             if heartbeat < 0 or self.attributes("heartbeat").get("unit_of_measurement") != "s":
                 raise ValueError("Use go-e last Status change age in seconds; uptime in whole hours is unsuitable")
             if self.heartbeat is not None and heartbeat != self.heartbeat:
-                self.device_at = at
+                self.device_at = self.received.get(self.entities["heartbeat"]) if self.received is not None else at
             self.heartbeat = heartbeat
             self.problem = ""
         except (ValueError, TypeError, KeyError) as exc:
             self.problem = str(exc)
             self.device_at = None
             self.heartbeat = None
+
+    def confirmed_after(self, key: str, at: datetime) -> bool:
+        if self.device_at is None or self.device_at <= at:
+            return False
+        if self.received is None:
+            return True
+        received = self.received.get(self.entities[key])
+        updated = self.rows.get(key, {}).get("last_updated")
+        return received is not None and received > at and (updated is None or updated > at)
 
     def issue(self, at: datetime) -> str | None:
         if self.problem:
@@ -336,7 +348,7 @@ class GoEControl:
         # A revision changes authority, not an already submitted identical device command.
         same_request = pending is not None and pending[0] == value
         matches = r.number(key) == value
-        if matches and (pending is None or same_request and r.device_at is not None and r.device_at > pending[1]):
+        if matches and (pending is None or same_request and r.confirmed_after(key, pending[1])):
             self.pending.pop(key, None)
             return True
         a.charging_since = None
@@ -346,7 +358,7 @@ class GoEControl:
                 await self.fail(command, observation, f"go-e {key} command was not confirmed within 30 seconds")
             return False
         if pending is not None and key != "force":
-            if r.number(key) == pending[0] and r.device_at is not None and r.device_at > pending[1]:
+            if r.number(key) == pending[0] and r.confirmed_after(key, pending[1]):
                 self.pending.pop(key)
             else:
                 if (command.at - pending[1]).total_seconds() >= 30:
@@ -407,8 +419,7 @@ class GoEControl:
             return
         # Stop evidence belongs to continuous observations, not a plan/target identity.
         pending_force = self.pending.get("force")
-        force_fresh = (pending_force is None or pending_force[0] == 1 and r.device_at is not None
-                       and r.device_at > pending_force[1])
+        force_fresh = pending_force is None or pending_force[0] == 1 and r.confirmed_after("force", pending_force[1])
         stopped = force_fresh and r.code("force") == 1 and observation.ev_power_kw < .1
         fresh_power = -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age
         contiguous = (self.stop_observed_at is not None

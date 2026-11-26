@@ -77,6 +77,7 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         measurement_options=MeasurementOptions.installation(),
         phase_entity=data.get("actuators", {}).get("phase"),
         measurement_max_age_seconds=p.measurement_max_age_seconds,
+        websocket_url="http://supervisor/core/websocket" if addon else None,
     )
     forecast = InstallationForecast(ha, store, allow_remote=connection.allow_remote, weather_url=weather_url,
                                     max_age_seconds=p.forecast_max_age_seconds,
@@ -97,6 +98,7 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         generation=lambda: application.revision,
         clock=application.now,
         ev_guard=application.ev_command_usable,
+        connection_epoch=lambda: (ha.subscription.epoch if ha.subscription.ready else None) if ha.subscribed else 0,
         on_write=lambda body: store.event("actuator_service", body),
         charger=GoEReadings(data.get("actuators", {}), data.get("ev_diagnostics", {}), p.measurement_max_age_seconds),
     )

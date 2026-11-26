@@ -220,7 +220,7 @@ async def test_weather_remote_gate_is_enforced_before_network_access():
         await client.close()
 
 
-async def test_application_keeps_polling_and_controlling_while_weather_is_blocked(tmp_path):
+async def test_application_keeps_receiving_inputs_and_controlling_while_weather_is_blocked(tmp_path):
     started, finish = asyncio.Event(), asyncio.Event()
     values = {
         "ev_soc": (45, "%"), "ess_soc": (50, "%"), "connected": ("on", None),
@@ -228,17 +228,27 @@ async def test_application_keeps_polling_and_controlling_while_weather_is_blocke
         "ev_kw": (0, "kW"), "ess_kw": (0, "kW"), "quarter_import_kwh": (0, "kWh"),
         "monthly_peak_kw": (2.5, "kW"), "ev_phases": (1, None),
     }
-    polls = []
+    entities = {key: f"sensor.{key}" for key in values}
+    sockets = []
 
-    async def state(request):
-        entity = request.match_info["entity"]
-        if entity == "zone.home":
-            return web.json_response({"attributes": {"latitude": 50, "longitude": 4}})
-        if entity == "house_kw":
-            polls.append(datetime.now(UTC))
-        value, unit = values[entity]
-        return web.json_response({"state": str(value), "attributes": {"unit_of_measurement": unit},
-                                  "last_updated": datetime.now(UTC).isoformat()})
+    async def subscription(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "auth_required"})
+        assert (await ws.receive_json())["type"] == "auth"
+        await ws.send_json({"type": "auth_ok"})
+        subscribe = await ws.receive_json()
+        assert "zone.home" in subscribe["entity_ids"]
+        await ws.send_json({"id": subscribe["id"], "type": "result", "success": True})
+        rows = {entities[key]: {"s": str(value), "a": {"unit_of_measurement": unit}}
+                for key, (value, unit) in values.items()}
+        rows["zone.home"] = {"s": "0", "a": {"latitude": 50, "longitude": 4}}
+        await ws.send_json({"type": "event", "id": 1, "event": {"a": rows}})
+        sockets.append(ws)
+        async for message in ws:
+            request = message.json()
+            await ws.send_json({"type": "pong", "id": request["id"]})
+        return ws
 
     async def weather(request):
         started.set()
@@ -246,23 +256,24 @@ async def test_application_keeps_polling_and_controlling_while_weather_is_blocke
         return web.json_response({})
 
     fake = web.Application()
-    fake.add_routes([web.get("/states/{entity}", state), web.get("/weather", weather)])
+    fake.add_routes([web.get("/websocket", subscription), web.get("/weather", weather)])
     store = Store(tmp_path / "application.sqlite")
     try:
         async with TestServer(fake) as server:
-            ha = HomeAssistantAdapter(str(server.make_url("")), {key: key for key in values})
+            ha = HomeAssistantAdapter(str(server.make_url("")), entities)
             source = InstallationForecast(ha, store, weather_url=str(server.make_url("/weather")))
             snapshot = demo_snapshot(start=datetime.now(UTC), goals=())
             application = Application(store, snapshot=snapshot, demo=False, ha=ha, forecast=source)
             await application.start()
             try:
                 await asyncio.wait_for(started.wait(), 2)
-                async with asyncio.timeout(8):
-                    while len(polls) < 2:
+                await sockets[0].send_json({"type": "event", "id": 1, "event": {
+                    "c": {entities["house_kw"]: {"+": {"s": "2"}}},
+                }})
+                async with asyncio.timeout(2):
+                    while application.observation.house_kw != 2 or len(application.response_seconds) < 2:
                         await asyncio.sleep(0.05)
-                assert (polls[-1] - polls[0]).total_seconds() >= 4
                 assert application.observation.quality == "measured"
-                assert len(application.response_seconds) >= 5
                 assert application.last_command is not None
                 assert application.accepted is None  # No demonstration forecast can reach the solver.
             finally:

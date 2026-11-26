@@ -2,7 +2,6 @@
 
 from dataclasses import replace
 from datetime import timedelta
-from types import SimpleNamespace
 import asyncio
 
 import pytest
@@ -193,41 +192,36 @@ def test_peak_protection_remains_immediate_without_continuous_solver_requests():
         assert not command.replan
 
 
-async def test_real_input_loop_queues_correction_without_replanning_or_revoking_authority(tmp_path, monkeypatch):
+async def test_forecast_loop_queues_correction_without_replanning_or_revoking_authority(tmp_path, monkeypatch):
     s = tiny(hours=169)
     store = Store(tmp_path / "synthetic.sqlite")
     clock = [s.observation.at + timedelta(seconds=895)]
     data = {"issued_at": s.forecast_at.isoformat(), "revision": s.forecast_id,
             "provenance": "SYNTHETIC", "intervals": json_data(s.intervals)}
 
-    class SyntheticHA:
-        inputs = SimpleNamespace(readings={})
-        entities = {}
-
-        async def observe(self, capabilities):
-            return replace(s.observation, at=clock[0], ev_observed_at=clock[0], house_kw=1.4)
-
     class SyntheticForecast:
         async def read(self, observation, at):
             return data
 
-    app = Application(store, snapshot=s, ha=SyntheticHA(), forecast=SyntheticForecast(), demo=False)
+    app = Application(store, snapshot=s, forecast=SyntheticForecast(), demo=False)
     app.forecast_data = data
     app.accepted = flat_plan(s)
     app.ev_valid = app.ess_valid = app.conditional_valid = True
     for t in range(0, 895, 5):
         sample(app.replanning, s, t, house_kw=1.4)
     monkeypatch.setattr(app, "now", lambda: clock[0])
+    app.observation = replace(s.observation, at=clock[0], ev_observed_at=clock[0], house_kw=1.4)
     real_sleep = asyncio.sleep
 
     async def advance(seconds):
         clock[0] += timedelta(seconds=5)
+        app.observation = replace(app.observation, at=clock[0])
         if clock[0] >= s.observation.at + timedelta(seconds=930):
             app.shutdown = True
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", advance)
-    await app.input_loop()
+    await app.forecast_loop()
     events = [event for event in store.events() if event["kind"] == "forecast_bias"]
     assert len(events) == 1 and events[0]["body"]["queued_for_planning"]
     assert app.revision == 1 and not app.requested.is_set()
@@ -277,19 +271,12 @@ async def test_new_forecast_is_queued_without_replacing_an_active_plan(tmp_path,
     new = {**old, "revision": "synthetic-next-issuance"}
     clock = [s.observation.at]
 
-    class SyntheticHA:
-        inputs = SimpleNamespace(readings={})
-        entities = {}
-
-        async def observe(self, capabilities):
-            return replace(s.observation, at=clock[0], ev_observed_at=clock[0])
-
     class SyntheticForecast:
         async def read(self, observation, at):
             return new
 
     app = Application(Store(tmp_path / "synthetic-issuance.sqlite"), snapshot=s,
-                      ha=SyntheticHA(), forecast=SyntheticForecast(), demo=False)
+                      forecast=SyntheticForecast(), demo=False)
     app.now = lambda: clock[0]
     app.forecast_data = old
     accepted = flat_plan(s)
@@ -304,7 +291,7 @@ async def test_new_forecast_is_queued_without_replacing_an_active_plan(tmp_path,
         await real_sleep(0)
 
     monkeypatch.setattr(asyncio, "sleep", advance)
-    await app.input_loop()
+    await app.forecast_loop()
     assert app.forecast_data["revision"] == "synthetic-next-issuance"
     assert app.build_snapshot().forecast_id == "synthetic-next-issuance"
     assert app.accepted is accepted

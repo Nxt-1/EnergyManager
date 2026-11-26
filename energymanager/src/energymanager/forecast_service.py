@@ -1,4 +1,4 @@
-"""Build installation forecasts without making measurement polling wait for weather HTTP."""
+"""Build installation forecasts independently of the live HA feed."""
 
 from __future__ import annotations
 
@@ -52,7 +52,7 @@ class InstallationForecast:
 
     async def refresh_weather(self, at: datetime) -> None:
         try:
-            zone = await self.ha.entity_state("zone.home")
+            zone = await self.ha.current_state("zone.home")
             attributes = zone["attributes"]
             series = await self.weather.fetch_planes(float(attributes["latitude"]),
                                                      float(attributes["longitude"]), PV_PLANES)
@@ -79,12 +79,7 @@ class InstallationForecast:
                 or any((right - left).total_seconds() != 3600 for left, right in zip(ends, ends[1:]))):
             raise ValueError("Open-Meteo must cover seven rolling days plus the refresh buffer; no extrapolation")
 
-    async def read(self, observation: Observation, at: datetime) -> dict[str, Any]:
-        at = at.astimezone(UTC)
-        if (observation.quality != "measured" or not math.isfinite(observation.house_kw)
-                or observation.house_kw < 0
-                or not -5 <= (at - observation.at).total_seconds() <= self.measurement_max_age_seconds):
-            raise ValueError("Household forecast requires validated inputs from a recent HA read")
+    async def record_live(self, observation: Observation) -> None:
         if not self.last_sample or (observation.at - self.last_sample[0].observed_at_utc).total_seconds() >= 300:
             sample = LoadSample(observation.at.astimezone(UTC), observation.house_kw * 1000)
             if self.store.postgres:
@@ -93,6 +88,15 @@ class InstallationForecast:
                 self.store.record_load(sample)
             self.last_sample = (sample,)
         await self.background.record(observation)
+
+    async def read(self, observation: Observation, at: datetime) -> dict[str, Any]:
+        at = at.astimezone(UTC)
+        if (observation.quality != "measured" or not math.isfinite(observation.house_kw)
+                or observation.house_kw < 0
+                or not -5 <= (at - observation.at).total_seconds() <= self.measurement_max_age_seconds):
+            raise ValueError("Household forecast requires validated live inputs")
+        if not self.ha.subscribed:
+            await self.record_live(observation)
         due = self.pv is None or (at - self.pv.generated_at_utc).total_seconds() >= 1800
         retry = self.last_attempt is None or (at - self.last_attempt).total_seconds() >= 60
         if due and retry and (self.weather_task is None or self.weather_task.done()):

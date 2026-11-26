@@ -32,7 +32,8 @@ ARCHIVE_CAPACITY = 4096
 ArchiveRecord = tuple[datetime, str, str, datetime | None, UUID]
 
 @dataclass(frozen=True)
-class EVTaskState:
+class RuntimeState:
+    key: str
     value: str
 
 
@@ -144,7 +145,7 @@ class PostgresStore(Store):
             self.connection.close()
             raise
         self.archive_error: str | None = None
-        self._archive: Queue[ArchiveRecord | EVTaskState] = Queue(ARCHIVE_CAPACITY)
+        self._archive: Queue[ArchiveRecord | RuntimeState] = Queue(ARCHIVE_CAPACITY)
         self._stop = Event()
         self._last_measurement: tuple[str, str] | None = None
         self._last_intent: tuple[str, tuple[Any, ...]] | None = None
@@ -274,24 +275,30 @@ class PostgresStore(Store):
         self._enqueue(kind, body, instant(body["at"]) if kind == "measurement" else None)
 
     def save_ev_task(self, task: Any) -> bool:
-        return self._queue(EVTaskState(encode(task)))
+        return self._queue(RuntimeState("ev_task", encode(task)))
+
+    def save_ev_progress(self, state: dict[str, Any]) -> bool:
+        return self._queue(RuntimeState("ev_progress", encode(state)))
 
     def archive_control(self, kind: str, command: dict[str, Any], measurement: dict[str, Any]) -> None:
+        self.archive_intent(kind, command)
+        identity = (measurement["at"], measurement["quality"])
+        if identity != self._last_measurement and self._enqueue("measurement", measurement, instant(identity[0])):
+            self._last_measurement = identity
+
+    def archive_intent(self, kind: str, command: dict[str, Any]) -> None:
         intent = (kind, tuple(command[key] for key in (
             "generation", "plan_id", "ev_kw", "ess_kw", "phases", "current_a", "peak_limit_kw",
             "reason", "prepare_phase", "replan", "target_kwh",
         )))
         if intent != self._last_intent and self._enqueue(kind, command):
             self._last_intent = intent
-        identity = (measurement["at"], measurement["quality"])
-        if identity != self._last_measurement and self._enqueue("measurement", measurement, instant(identity[0])):
-            self._last_measurement = identity
 
     def _enqueue(self, kind: str, body: Any, observed_at: datetime | None = None) -> bool:
         identity = uuid5(NAMESPACE_URL, f"energymanager:observation:{observed_at.isoformat()}") if observed_at else uuid4()
         return self._queue((datetime.now(UTC), kind, encode(body), observed_at, identity))
 
-    def _queue(self, record: ArchiveRecord | EVTaskState) -> bool:
+    def _queue(self, record: ArchiveRecord | RuntimeState) -> bool:
         try:
             self._archive.put_nowait(record)
         except Full:
@@ -301,7 +308,7 @@ class PostgresStore(Store):
 
     def _write_archive(self) -> None:
         connection = PostgresSession(self._dsn, ARCHIVE_TIMEOUT)
-        batch: list[ArchiveRecord | EVTaskState] = []
+        batch: list[ArchiveRecord | RuntimeState] = []
         try:
             while not self._stop.is_set() or batch or not self._archive.empty():
                 if not batch:
@@ -316,7 +323,7 @@ class PostgresStore(Store):
                             break
                 try:
                     with connection:
-                        records = [record for record in batch if not isinstance(record, EVTaskState)]
+                        records = [record for record in batch if not isinstance(record, RuntimeState)]
                         if records:
                             connection.executemany(
                                 "INSERT INTO events(at,kind,body,observed_at,archive_id) VALUES (?,?,?,?,?) "
@@ -326,8 +333,9 @@ class PostgresStore(Store):
                                 "AND excluded.body::jsonb ->> 'quality' IN ('measured','SYNTHETIC')",
                                 records,
                             )
-                        if task := next((record for record in reversed(batch) if isinstance(record, EVTaskState)), None):
-                            connection.execute(STATE_UPSERT, ("ev_task", task.value))
+                        states = {record.key: record.value for record in batch if isinstance(record, RuntimeState)}
+                        if states:
+                            connection.executemany(STATE_UPSERT, states.items())
                 except (StorageUnavailable, TimeoutError) as exc:
                     if self._stop.is_set():
                         self.archive_error = f"PostgreSQL archive stopped with uncommitted events ({exc})"

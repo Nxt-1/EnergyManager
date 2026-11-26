@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from hashlib import sha256
 import sqlite3
@@ -29,6 +30,26 @@ class PlanRecovery:
         self.state = "waiting" if self.pending else "not_requested"
         self.reason = "Waiting for startup checks" if self.pending else ""
         self.source: Snapshot | None = None
+        self.archive_task: asyncio.Task[None] | None = None
+        self.archive_decision: dict[str, Any] | None = None
+
+    def start_archive_read(self) -> None:
+        if self.pending and self.plan:
+            self.archive_task = asyncio.create_task(self.read_archive(self.plan["id"]))
+
+    async def read_archive(self, plan_id: str) -> None:
+        while self.pending:
+            try:
+                self.archive_decision = await asyncio.to_thread(self.app.store.decision, plan_id)
+            except (StorageUnavailable, TimeoutError, sqlite3.OperationalError) as exc:
+                self.reason = f"Waiting for saved plan history: {exc}"
+                await asyncio.sleep(5)
+            except (KeyError, ValueError, zlib.error) as exc:
+                self.finish("incompatible", str(exc))
+                return
+            else:
+                self.app.control_changed.set()
+                return
 
     @staticmethod
     def digest(value: Any) -> str:
@@ -86,7 +107,7 @@ class PlanRecovery:
         payload = {key: value for key, value in self.plan.items() if key != "execution_context"}
         if context.get("result_digest") != self.digest(payload):
             raise ValueError("Saved plan execution checksum mismatch")
-        decision = self.app.store.decision(self.plan["id"])
+        decision = self.archive_decision if self.archive_task else self.app.store.decision(self.plan["id"])
         if not decision or decision["disposition"] != "accepted" or decision["result"] != self.plan:
             raise ValueError("Saved plan does not match its accepted archive")
         if not self.plan.get("valid") or not self.plan.get("admission", {}).get("passed"):
@@ -101,6 +122,8 @@ class PlanRecovery:
     def attempt(self) -> bool:
         app = self.app
         if not self.pending or app.demo or not app.hardware or not app.hardware.requested:
+            return False
+        if self.archive_task and not self.archive_task.done():
             return False
         if self.plan is not app.accepted:
             self.cancel("A different plan replaced the startup candidate")

@@ -33,6 +33,7 @@ class EVFaults:
         self.current: dict[str, Any] | None = application.store.get("ev_incident")
         self.pending_save = False
         self.tasks: list[asyncio.Task[None]] = []
+        self.sample_changed = asyncio.Event()
         self.next_notification: datetime | None = None
         self.power_since: datetime | None = None
         actuator = application.actuator
@@ -266,11 +267,24 @@ class EVFaults:
         self.app.changed("ev_fault_acknowledged", ev=True)
 
     async def sample_loop(self) -> None:
+        last_archive = None
         while not self.app.shutdown:
-            await self.sample()
-            await asyncio.sleep(5)
+            self.sample_changed.clear()
+            at = self.app.now()
+            archive = last_archive is None or (at - last_archive).total_seconds() >= 5
+            await self.sample(archive=archive)
+            if archive:
+                last_archive = at
+            try:
+                await asyncio.wait_for(self.sample_changed.wait(), 5)
+            except TimeoutError:
+                pass
 
-    async def sample(self) -> None:
+    def inputs_changed(self, entities: set[str]) -> None:
+        if self.actuator.charger and entities.intersection(self.actuator.charger.entities.values()):
+            self.sample_changed.set()
+
+    async def sample(self, *, archive: bool = True) -> None:
         ha = self.app.ha
         if ha is None:
             return
@@ -281,29 +295,42 @@ class EVFaults:
             entities.update(self.actuator.charger.entities.values())
         readings = {}
         raw_rows = {}
+        received = dict(ha.subscription.received) if ha.subscribed else None
+
+        def record(entity: str, row: dict[str, Any]) -> None:
+            raw_rows[entity] = row
+            state = str(row.get("state", "unknown"))
+            readings[entity] = {"state": state[:256], "truncated": len(state) > 256,
+                                "reported_at": row.get("last_reported") or row.get("last_updated"),
+                                "unit": row.get("attributes", {}).get("unit_of_measurement")}
+            if entity == self.actuator.entities.get("current"):
+                readings[entity]["limits"] = {key: row.get("attributes", {}).get(key) for key in ("min", "max")}
 
         async def read(entity: str) -> None:
             try:
-                row = await ha.entity_state(entity)
-                raw_rows[entity] = row
-                state = str(row.get("state", "unknown"))
-                readings[entity] = {"state": state[:256], "truncated": len(state) > 256,
-                                    "reported_at": row.get("last_reported") or row.get("last_updated"),
-                                    "unit": row.get("attributes", {}).get("unit_of_measurement")}
-                if entity == self.actuator.entities.get("current"):
-                    readings[entity]["limits"] = {key: row.get("attributes", {}).get(key) for key in ("min", "max")}
+                record(entity, await ha.current_state(entity))
             except (aiohttp.ClientError, TimeoutError, RuntimeError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 readings[entity] = {"state": None, "error": type(exc).__name__}
 
-        await asyncio.gather(*(read(entity) for entity in entities if entity))
+        if received is not None:
+            for entity in filter(None, entities):
+                try:
+                    record(entity, ha.subscription.state(entity))
+                except (ValueError, TypeError, AttributeError) as exc:
+                    readings[entity] = {"state": None, "error": str(exc)[:120]}
+        else:
+            await asyncio.gather(*(read(entity) for entity in entities if entity))
         if self.actuator.charger:
-            self.actuator.charger.update(raw_rows, self.app.now())
+            self.actuator.charger.update(raw_rows, self.app.now(), received)
             self.update_limits()
+            if received is not None:
+                self.app.control_changed.set()
             vehicle = self.actuator.charger.vehicle.view(self.app.now())
             if vehicle["entity_id"] in readings:
                 readings[vehicle["entity_id"]]["attributes"] = vehicle["attributes"]
                 readings[vehicle["entity_id"]]["vehicle_observed_at"] = None
-        self.app.store.event("ev_diagnostics", {"at": self.app.now().isoformat(), "entities": readings})
+        if archive:
+            self.app.store.event("ev_diagnostics", {"at": self.app.now().isoformat(), "entities": readings})
 
     def update_limits(self) -> None:
         """Replan against the intersection; never increase the configured installation maximum."""

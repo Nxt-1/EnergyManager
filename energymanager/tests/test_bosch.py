@@ -16,6 +16,9 @@ ECO, INTENSIVE = "synthetic_eco_50", "synthetic_intensive_70"
 
 
 class FakeBoschHA:
+    async def current_state(self, entity):
+        return await self.entity_state(entity)
+
     def __init__(self, entities):
         self.calls = []
         self.on_read = None

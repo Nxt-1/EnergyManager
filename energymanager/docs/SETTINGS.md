@@ -315,7 +315,7 @@ earlier image. Automatic HA connection settings and phone notification destinati
 also differ in earlier versions. No live deployment or rollback was performed here.
 
 
-## HA availability and input-read watchdog (4.0.9)
+## HA availability and connection watchdog
 
 Available HA states are accepted even when their values and report timestamps have not
 changed for hours. There are no per-entity age limits or zero-value exceptions. HA is
@@ -324,16 +324,17 @@ EnergyManager still rejects required unknown/unavailable states, failed reads, i
 numbers/units and physically inconsistent values. A missing EV-only state can pause EV
 independently while valid shared states continue to support ESS.
 
-The Advanced setting HA input-read watchdog (seconds) defaults to 30 s. It retains the
-existing JSON key policy.measurement_max_age_seconds, so no migration is needed. It now
-limits time since a validated HA input read, rather than age of entity report timestamps.
-If HA reads stop completing, the independent controller restricts commands, enablement
-is blocked and cached Overview values show a read-watchdog warning. Report metadata is
-kept in the API for diagnostics and never substituted with an invented report timestamp.
+The Advanced setting **HA connection watchdog (seconds)** defaults to 30 s and retains
+the existing JSON key `policy.measurement_max_age_seconds`. The app normally gets live
+states over one HA WebSocket. A failed heartbeat clears its authority and Overview
+indicates that live inputs are unavailable until HA supplies a new initial state. The
+API retains HA state update times and app receipt times. Some decisions, such as
+increasing charging after an inverter or charger change, also need new measured evidence.
 
-Quarter-hour accounting and meter conversion remain in place; available counters are
-used at read time and reset with their reported values. An unchanged zero can span many
-quarters without requiring a new entity timestamp. Weather forecast expiry is unchanged.
+Quarter-hour accounting still uses the configured meter conversion. An unchanged zero
+can span many quarters without requiring a new entity timestamp. Check that the selected
+ESS number is an AC power target that can express idle as 0 W. Forecast expiry remains
+independent of HA connectivity.
 A working HA request proves HA is reachable; correct physical-device outage detection
 still depends on the underlying integrations and must be checked during commissioning.
 

@@ -4049,24 +4049,37 @@ unverified and require the commissioning procedure in [RUNBOOK.md](RUNBOOK.md).
 
 ## HA availability and input-read watchdog
 
-HA owns device/integration availability. EnergyManager uses the current available state
-and validates numbers, units, physical consistency and required entities. Unchanged values
-are valid without zero-specific exceptions. Unknown/unavailable or failed critical reads
-prevent a validated control snapshot; EV-only unknown inputs retain independent ESS behavior.
+V5 stage 2 uses one authenticated, filtered HA WebSocket subscription for configured
+live entities. The first state frame replaces the previous connection's cache. The
+same connection delivers state changes and removals, and must answer a bounded heartbeat
+even if entities stay quiet. A new connection starts without the old cache's authority.
+Explicit current-state reads remain available for verification. Forecast refresh and
+historical reads run independently of the subscription.
 
-Observation.at is completion of the last validated HA input read. Existing control,
-hardware-enable and household-forecast guards expire this snapshot if successful reads
-cease. This is connection/snapshot health, not a claim that every device sampled at that
-instant. Per-entity last_reported/last_updated timestamps are retained for diagnosis only;
-old, absent or malformed report metadata cannot disable a valid available HA state.
+HA owns integration availability. EnergyManager validates entity presence, numbers, units
+and physical consistency. Available unchanged values, including zero, remain usable.
+The existing `policy.measurement_max_age_seconds` key bounds connection health and
+continues to bound the age of a validated observation wherever required. `Observation.at`
+is the time the app evaluated the shared cache. Individual readings carry their HA update
+times and local receipt times. A phase, ramp or measured-response decision requires the
+appropriate corroborating evidence even when the subscription is healthy.
 
-Quarter demand is converted with the original meter semantics and accounted at read time.
-The controller still handles quarter changes and measured counter resets. It does not
-infer a wrong quarter from the timestamp of an unchanged counter. Available readings remain
-visible independently of a failed snapshot. If reads stop, cached cards show a read-watchdog
-warning; unavailable components remain explicit. Actual charts use validated HA snapshots.
-Forecast issuance/expiry and permission/actuator guards remain unchanged. Installation
-integrations must accurately signal device loss via availability; this remains a live check.
+Direct P1 import and quarter energy drive immediate protection. Preserve the meter's
+conversion and quarter boundaries. A prior-quarter nonzero prefix cannot authorize
+additional charging in a new quarter. P1 monthly peak reporting remains independent of
+the combined household estimate. Use actual P1 evidence after an actuator change before
+increasing EV charging on the basis of the change. On loss of a required ESS input with
+the command path available, request a 0 W ESS AC target. Loss of the entire subscription
+revokes the previous cache's commands and leaves the physical response unknown. The
+configured actuator must implement an AC power target whose zero is idle. Installation
+mapping and inverter fallback require separate live verification.
+
+Relevant state updates, accepted plans and the control timer can trigger a control tick.
+EV and ESS have independent serialized writers. Their queues keep the most recent
+target and apply current authority at dispatch. Live power changes inform the next
+planning snapshot. Structural changes such as EV reconnection can request a solve.
+Appliance capture and derived history preserve elapsed time and gaps while retaining
+the original HA measurements in Recorder under ARCH-029.
 
 From4.3.18 finite EV power is a signed measurement: negative readings, including a
 brief startup transient, do not reject the input snapshot, invalidate the plan or
@@ -4083,14 +4096,16 @@ the failed field and value, including when no HA mapping exists.
 
 From4.3.3 a derived household residual below−100W has a settling window equal to
 measurement_max_age_seconds (normally30s), only after a validated observation existed.
-The failed combination never refreshes Observation.at or invents nonnegative demand:
-quality becomes settling, the controller requests zero EV/ESS commands, and no sample
-is learned as measured household consumption. The accepted plan/permission revisions
+The failed combination keeps the previous validated Observation.at and marks the
+household quality as settling. EV charging pauses and ESS can still protect the
+quarter using independent direct P1 and ESS inputs. The household learner skips the
+unusable combination. The accepted plan/permission revisions
 remain intact during a brief mismatch; planning waits and in-flight publication is
 rejected until a validated balance returns. Record first mismatch time, raw input states
 and recovery. The UI retains independently available values with an explicit inconsistent
-household value. At the deadline, on startup without a prior valid observation, or for
-other critical-input failures, normal visible error/invalidation rules apply immediately.
+household value. At the deadline or on startup without a prior valid observation, the
+app reports that full inputs are unavailable. Missing required inputs revoke the
+decisions that depend on them.
 Recovery from a brief mismatch resumes the existing plan subject to every normal guard.
 
 ## Diagnostics and data export

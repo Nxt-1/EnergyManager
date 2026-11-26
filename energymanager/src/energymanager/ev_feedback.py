@@ -8,7 +8,7 @@ import math
 from typing import Any
 from uuid import uuid4
 
-from .domain import Capabilities, Goal, Observation, Policy, instant, json_data
+from .domain import Capabilities, Goal, Observation, Policy, encode, instant, json_data
 from .live_inputs import Reading
 from .store import Store
 
@@ -17,9 +17,13 @@ class EVFeedback:
     def __init__(self, store: Store) -> None:
         self.store = store
         self.state: dict[str, Any] = store.get("ev_feedback", {})
+        self.last_saved = encode(self.state)
 
     def save(self) -> None:
-        self.store.put("ev_feedback", self.state)
+        encoded = encode(self.state)
+        if encoded != self.last_saved:
+            self.store.put("ev_feedback", self.state)
+            self.last_saved = encoded
 
     @staticmethod
     def vehicle_value(raw: Observation, policy: Policy) -> float | None:

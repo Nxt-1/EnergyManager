@@ -19,6 +19,8 @@ from test_first_slice import tiny
 
 
 class SyntheticHA:
+    subscribed = False
+
     def __init__(self, app):
         self.app = app
         self.calls = []
@@ -33,6 +35,12 @@ class SyntheticHA:
             raise RuntimeError("SYNTHETIC unavailable input")
         return {"entity_id": entity, "state": "0", "last_updated": self.app.now().isoformat(),
                 "attributes": {"unit_of_measurement": "W"}}
+
+    async def current_state(self, entity):
+        return await self.entity_state(entity)
+
+    def live_view(self, at, capabilities):
+        return self.inputs.view(at, capabilities)
 
     async def service(self, domain, service, data):
         self.calls.append((domain, service, data))

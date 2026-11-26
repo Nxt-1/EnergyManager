@@ -65,8 +65,9 @@ class MeasuredPeaks:
         valid = reading.issue(app.now()) is None and isinstance(reading.value, (float, int))
         value = reading.value if valid else None
         # A partial measurement preserves this sensor even if unrelated inputs fail.
-        app.store.event("measurement", {"at": reading.received_at, "quality": "unknown",
-                        "monthly_peak_valid": valid, "monthly_peak_kw": value})
+        if not app.live_ha:
+            app.store.event("measurement", {"at": reading.received_at, "quality": "unknown",
+                            "monthly_peak_valid": valid, "monthly_peak_kw": value})
         if valid and isinstance(value, (float, int)):
             self.observe(reading.received_at, float(value))
 

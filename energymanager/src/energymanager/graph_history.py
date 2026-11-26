@@ -23,13 +23,19 @@ def graph_values(sample: dict[str, Any], ev_capacity: float, ess_capacity: float
     if (not demo and peak_valid and isinstance(peak, (int, float)) and not isinstance(peak, bool)
             and math.isfinite(peak) and peak >= 0):
         values["monthly_peak"] = peak * 1000
+    direct_grid = not demo and "grid_import_kw" in sample
+    if direct_grid:
+        imported, exported = sample["grid_import_kw"], sample.get("grid_export_kw")
+        if all(isinstance(value, (float, int)) and math.isfinite(value) for value in (imported, exported)):
+            values["grid"] = (imported - exported) * 1000
     if sample.get("quality") != ("SYNTHETIC" if demo else "measured"):
         return values
     powers = power_components(sample)
     if powers is not None:
         grid_kw = powers["house"] + powers["ev"] - float(sample["pv_ac_kw"]) - float(sample["ess_power_kw"])
-        values.update(grid=grid_kw * 1000,
-                      ess=float(sample["ess_power_kw"]) * 1000, solar=powers["solar"] * 1000,
+        if not direct_grid:
+            values["grid"] = grid_kw * 1000
+        values.update(ess=float(sample["ess_power_kw"]) * 1000, solar=powers["solar"] * 1000,
                       house=powers["house"] * 1000, ev=powers["ev"] * 1000)
     for name, fallback in (("ev", ev_capacity), ("ess", ess_capacity)):
         energy = sample.get(f"{name}_kwh")

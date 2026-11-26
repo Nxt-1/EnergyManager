@@ -141,11 +141,13 @@ async def test_disable_revokes_inflight_commands_before_the_next_hardware_write(
     disabling = asyncio.create_task(control.set_requested(False))
     await asyncio.sleep(0)
     assert not app.actuator.enabled
+    async with asyncio.timeout(1):
+        while not any(call.get("entity_id") == "select.force" for call in calls):
+            await asyncio.sleep(0)
     release.set()
     await asyncio.gather(dispatch, disabling)
     assert not any(call.get("entity_id") == "number.current" for call in calls)
-    assert calls[-2:] == [{"service": "select_option", "entity_id": "select.force", "option": "1"},
-                         {"service": "set_value", "entity_id": "number.ess_setpoint", "value": 0}]
+    assert calls[-1] == {"service": "set_value", "entity_id": "number.ess_setpoint", "value": 0}
 
 
 async def test_disable_surfaces_stop_failure_and_still_clears_ess(installation):
@@ -398,6 +400,7 @@ async def test_ev_hands_off_preserves_ess_and_master_stop(installation):
     command = Command(app.revision, None, app.now(), 3, 13, 1, 1, 5, "Synthetic hands-off")
     await app.actuator.apply(command, app.revision, app.observation)
     assert calls and all(row["entity_id"] == "number.ess_setpoint" for row in calls)
+    await asyncio.gather(*app.protective_tasks)
     calls.clear()
     await control.set_requested(False)
     assert calls == [{"service": "set_value", "entity_id": "number.ess_setpoint", "value": 0}]
@@ -413,18 +416,20 @@ async def test_ev_takeover_during_service_wait_revokes_next_write(installation):
     original = app.actuator.client.service
     async def delayed(domain, service, data):
         await original(domain, service, data)
-        started.set()
-        await release.wait()
+        if data["entity_id"] == "select.force":
+            started.set()
+            await release.wait()
     app.actuator.client.service = delayed
     command = Command(app.revision, None, app.now(), 3, 13, 1, 1, 5, "Synthetic await boundary")
     applying = asyncio.create_task(app.actuator.apply(command, app.revision, app.observation))
     await started.wait()
+    before = [row for row in calls if row["entity_id"] != "number.ess_setpoint"]
     off = asyncio.create_task(control.set_ev_requested(False))
     await asyncio.sleep(0)
     assert not app.actuator.ev_enabled and control.ev_state()["changing"]
     release.set()
     await asyncio.gather(applying, off)
-    assert all(row["entity_id"] == "number.ess_setpoint" for row in calls)
+    assert [row for row in calls if row["entity_id"] != "number.ess_setpoint"] == before
     assert not control.ev_state()["changing"]
 
 

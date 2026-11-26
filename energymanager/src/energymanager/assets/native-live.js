@@ -48,7 +48,9 @@ export function nativeLiveState(state, hass, manifest) {
     ess: card(['ess_soc'], value => value, 'Home Assistant current state'),
     ev: card(['ev_soc'], value => value, connection)
   };
-  if (cards.house.value !== null) {
+  if (state.live_inputs?.connection && state.live_inputs.cards?.house) {
+    cards.house = state.live_inputs.cards.house;
+  } else if (cards.house.value !== null) {
     if (cards.house.value < -0.1) {
       cards.house.value = null;
       cards.house.issues.push('Household power balance is inconsistent');
