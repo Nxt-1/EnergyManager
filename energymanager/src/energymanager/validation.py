@@ -126,7 +126,7 @@ def validate(
         return abs(a - b) <= TOL
 
     check(close(flows["ev_energy"][0], o.ev_kwh), "Initial EV state")
-    check(close(flows["ess_solar"][0] + flows["ess_grid"][0], o.ess_kwh - c.ess_min_kwh), "Initial ESS state")
+    check(close(flows["ess_solar"][0] + flows["ess_grid"][0], o.ess_kwh - s.ess_stock_origin_kwh), "Initial ESS state")
     check(close(flows["ess_grid"][0], o.ess_grid_kwh), "Initial provenance")
     source_prefix = [0.0]
     charged_prefix = [0.0]
@@ -221,6 +221,8 @@ def validate(
             close(solar_next, flows["ess_solar"][t + 1]) and close(grid_next, flows["ess_grid"][t + 1]),
             f"ESS provenance {t}",
         )
+        check(discharge < TOL or solar_next + grid_next + s.ess_stock_origin_kwh >= c.ess_automatic_kwh - TOL,
+              f"ESS automatic discharge floor {t}")
         check(ev_power < TOL or interval.available, f"Away charging {t}")
         amps1, amps3 = f["amps_one"], f["amps_three"]
         for amps, phase in ((amps1, 1), (amps3, 3)):
@@ -306,7 +308,7 @@ def validate(
                     grid_at = f["ess_grid"] + elapsed * (f["grid_store"] * c.ac_charge_efficiency
                         - f["grid_dis_house"] / c.ac_discharge_efficiency)
                     check(solar_at >= -TOL and grid_at >= -TOL
-                          and solar_at + grid_at <= c.ess_capacity_kwh - c.ess_min_kwh + TOL,
+                          and solar_at + grid_at <= c.ess_capacity_kwh - s.ess_stock_origin_kwh + TOL,
                           f"EV transition event stock {t}")
             commitment = s.ev_commitment(t)
             if commitment is not None:
@@ -344,7 +346,7 @@ def validate(
     for t in range(n + 1):
         check(flows["ev_energy"][t] <= s.ev_ceiling_kwh + TOL, f"EV capacity/manual authority {t}")
         check(
-            flows["ess_solar"][t] + flows["ess_grid"][t] <= c.ess_capacity_kwh - c.ess_min_kwh + TOL,
+            flows["ess_solar"][t] + flows["ess_grid"][t] <= c.ess_capacity_kwh - s.ess_stock_origin_kwh + TOL,
             f"ESS capacity {t}",
         )
     causal_deficit = 0.0

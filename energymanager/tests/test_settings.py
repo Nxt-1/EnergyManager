@@ -81,7 +81,8 @@ def test_retired_phase_cooldown_is_optional_hidden_and_old_configuration_remains
 
 @pytest.mark.parametrize("changes", [
     {"capabilities.ev_capacity_kwh": -1},
-    {"capabilities.ess_min_kwh": 100},
+    {"capabilities.ess_automatic_soc_percent": 100},
+        {"capabilities.ess_lower_soc_percent": 50},
     {"capabilities.minimum_current_a": 20},
     {"capabilities.phases": [2]},
     {"policy.export_eur_kwh": 999},

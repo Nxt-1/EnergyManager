@@ -236,6 +236,8 @@ class HomeAssistantAdapter:
             imported, quarter, monthly, ess, soc, dc = (self.inputs.number(key, at) for key in keys)
         except (KeyError, ValueError):
             return None
+        if not 0 <= soc <= 100:
+            return None
         counter = self.inputs.readings["quarter_import_kwh"]
         quarter_at = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         prefix = self.options.quarter_energy(quarter, at)
@@ -251,7 +253,8 @@ class HomeAssistantAdapter:
             meter.received_at > sent_at and self.p1_change_at is not None and self.p1_change_at > sent_at
         ))
         reference = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
-        return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed)
+        return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
+                          measured_ess_kw=ess)
 
     def observation(self, c: Capabilities, at: datetime, ev_row: dict[str, Any]) -> Observation:
         def number(key: str) -> float:
@@ -312,7 +315,9 @@ class HomeAssistantAdapter:
             ev_kwh = self.last_observation.ev_kwh if self.last_observation else 0
             ev_known = False
         ess_kwh = number("ess_soc") / 100 * c.ess_capacity_kwh
-        usable = max(0, ess_kwh - c.ess_min_kwh)
+        if not 0 <= ess_kwh <= c.ess_capacity_kwh:
+            raise ValueError("ESS state of charge outside physical bounds")
+        usable = max(0, ess_kwh - c.ess_automatic_kwh)
         # Unknown initial inventory is conservatively restricted. New solar is proven only
         # across fresh, import-free observations; restart never invents an eligible stock.
         restricted = usable

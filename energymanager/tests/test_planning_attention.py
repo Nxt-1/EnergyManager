@@ -114,7 +114,7 @@ async def test_publication_loop_recovers_once_and_clears_attention_without_phone
     monkeypatch.setattr(app, "now", lambda: s.observation.at)
     attempts = []
 
-    async def calculate(snapshot, request_id):
+    async def calculate(snapshot, request_id, deadline):
         attempts.append(len(attempts))
         return {**deepcopy(valid), "id": f"synthetic-{len(attempts)}"}
 

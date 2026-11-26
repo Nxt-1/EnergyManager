@@ -41,7 +41,7 @@ def create_configuration_if_missing(path: Path) -> bool:
 def configured_application(path: Path, store: Store, *, weather_url: str = FORECAST_URL,
                            addon: bool = False) -> Application:
     data: dict[str, Any] = installation_configuration(json.loads(path.read_text(encoding="utf-8")))
-    required_capabilities = {f.name for f in fields(Capabilities) if f.name != "phase_dwell_seconds"}
+    required_capabilities = {f.name for f in fields(Capabilities) if f.name not in ("phase_dwell_seconds", "ess_min_kwh")}
     if required_capabilities - set(data.get("capabilities", {})):
         return pending_configuration(store,
             "All physical capabilities must be explicitly configured; no synthetic commissioning defaults"
@@ -87,7 +87,7 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         placeholder,
         capabilities=c,
         observation=replace(
-            placeholder.observation, ev_kwh=c.ev_capacity_kwh * 0.5, ess_kwh=c.ess_min_kwh, quality="unknown"
+            placeholder.observation, ev_kwh=c.ev_capacity_kwh * 0.5, ess_kwh=c.ess_automatic_kwh, quality="unknown"
         ),
         provenance="Inputs pending · placeholder has no measurement or command authority",
     )

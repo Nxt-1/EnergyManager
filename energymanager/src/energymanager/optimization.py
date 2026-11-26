@@ -191,8 +191,8 @@ class JointModel:
         ):
             m.variable(name, n, c.grid_connection_kw + c.dc_charge_kw)
         ev = m.variable("ev_energy", n + 1, s.ev_ceiling_kwh)
-        solar = m.variable("ess_solar", n + 1, c.ess_capacity_kwh - c.ess_min_kwh)
-        grid = m.variable("ess_grid", n + 1, c.ess_capacity_kwh - c.ess_min_kwh)
+        solar = m.variable("ess_solar", n + 1, c.ess_capacity_kwh - s.ess_stock_origin_kwh)
+        grid = m.variable("ess_grid", n + 1, c.ess_capacity_kwh - s.ess_stock_origin_kwh)
         for name in (
             "one",
             "three",
@@ -247,7 +247,7 @@ class JointModel:
                     m.equality([(index,1)],idle)
         v = m.variables
         m.equality([(ev[0], 1)], o.ev_kwh)
-        m.equality([(solar[0], 1)], o.ess_kwh - c.ess_min_kwh - o.ess_grid_kwh)
+        m.equality([(solar[0], 1)], o.ess_kwh - s.ess_stock_origin_kwh - o.ess_grid_kwh)
         m.equality([(grid[0], 1)], o.ess_grid_kwh)
         m.equality([(v["non_grid_cumulative"][0], 1)])
         m.equality([(v["grid_cumulative"][0], 1)])
@@ -314,7 +314,11 @@ class JointModel:
             m.row(
                 battery_dis + [(get("battery_charge"), c.battery_discharge_kw)], upper=c.battery_discharge_kw
             )
-            m.row([(solar[t], 1), (grid[t], 1)], upper=c.ess_capacity_kwh - c.ess_min_kwh)
+            m.row([(solar[t], 1), (grid[t], 1)], upper=c.ess_capacity_kwh - s.ess_stock_origin_kwh)
+            floor = c.ess_automatic_kwh - s.ess_stock_origin_kwh
+            if floor > 0:
+                # The charge-side mode includes idle and has zero battery discharge.
+                m.row([(solar[t + 1], 1), (grid[t + 1], 1), (get("battery_charge"), floor)], lower=floor)
             m.equality(
                 [
                     (solar[t + 1], 1),
@@ -441,7 +445,7 @@ class JointModel:
             m.row(active + [(get("start"), -1)], upper=0 if t or o.ev_power_kw < 0.1 else 1)
             quarter = interval.start.replace(minute=interval.start.minute // 15 * 15, second=0, microsecond=0)
             self.quarters[quarter.isoformat()].append(t)
-        m.row([(solar[n], 1), (grid[n], 1)], upper=c.ess_capacity_kwh - c.ess_min_kwh)
+        m.row([(solar[n], 1), (grid[n], 1)], upper=c.ess_capacity_kwh - s.ess_stock_origin_kwh)
         self.economic.update(self.cash)
         if s.ev_known_at(n):
             self.economic[ev[-1]] -= p.ev_value_eur_kwh
@@ -938,7 +942,7 @@ class JointModel:
                 restricted = [(v["ess_grid"][t], 1), (v["grid_store"][t], elapsed * c.ac_charge_efficiency),
                               (v["grid_dis_house"][t], -elapsed / c.ac_discharge_efficiency)]
                 for terms, lower, upper in ((solar, 0., INF), (restricted, 0., INF),
-                        (solar + restricted, 0., c.ess_capacity_kwh - c.ess_min_kwh)):
+                        (solar + restricted, 0., c.ess_capacity_kwh - s.ess_stock_origin_kwh)):
                     model.addRow(lower, upper, len(terms), np.asarray([i for i, _ in terms], dtype=np.int32),
                                  np.asarray([a for _, a in terms]))
         if not solve:

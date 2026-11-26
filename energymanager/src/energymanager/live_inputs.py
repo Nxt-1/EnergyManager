@@ -180,7 +180,9 @@ class LiveInputs:
                          else "Quarter-hour import unavailable")
         solar["label"] = f"AC {display('pv_ac_kw')} · DC {display('pv_dc_kw')} kW"
         house["label"] = "Uncontrolled demand"
-        ess["label"] = f"Minimum {capabilities.ess_min_kwh / capabilities.ess_capacity_kwh * 100:.0f}% · {display('ess_kw')} kW"
+        automatic = capabilities.ess_automatic_kwh / capabilities.ess_capacity_kwh * 100
+        lower = capabilities.ess_lower_kwh / capabilities.ess_capacity_kwh * 100
+        ess["label"] = f"Automatic {automatic:.1f}% · lower {lower:.1f}% · {display('ess_kw')} kW"
         if issue := self.readings["ess_kw"].issue(at):
             ess["issues"].append(issue)
         connected = self.readings["connected"]

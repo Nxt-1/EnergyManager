@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import asyncio
 from collections.abc import Callable
+from functools import partial
 from multiprocessing import parent_process, get_context
 from multiprocessing.process import BaseProcess
 from threading import Thread
@@ -14,7 +15,13 @@ from typing import Any, Protocol
 
 from .planner import plan_snapshot
 
+MAX_REQUEST_SECONDS = 120.0
+
 Calculation = Callable[[dict[str, Any], Callable[[str], None]], dict[str, Any]]
+
+
+class PlanningOverrun(RuntimeError):
+    """A planning request did not finish within its whole-request budget."""
 
 
 class WorkerExited(RuntimeError):
@@ -67,12 +74,16 @@ class PlanningWorker:
         self.receiver: WorkerPipe | None = None
         self.cleanup: asyncio.Task[None] | None = None
 
-    async def run(self, data: dict[str, Any], progress: Callable[[str], None]) -> dict[str, Any]:
+    async def run(self, data: dict[str, Any], progress: Callable[[str], None], *,
+                  deadline: float | None = None) -> dict[str, Any]:
         if self.process is not None:
             raise RuntimeError("A planning worker is already active")
         context = get_context("spawn")
         receiver, sender = context.Pipe(duplex=False)
-        process = context.Process(target=calculate_in_process, args=(data, sender, self.calculate), daemon=True)
+        calculation = self.calculate
+        if calculation is plan_snapshot and deadline is not None:
+            calculation = partial(plan_snapshot, wall_deadline=deadline)
+        process = context.Process(target=calculate_in_process, args=(data, sender, calculation), daemon=True)
         self.process, self.receiver = process, receiver
         launch = asyncio.create_task(asyncio.to_thread(process.start))
         try:

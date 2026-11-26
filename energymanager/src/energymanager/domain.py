@@ -21,6 +21,11 @@ def instant(value: str | datetime) -> datetime:
 def json_data(value: Any) -> Any:
     if hasattr(value, "__dataclass_fields__"):
         data = asdict(value)
+        if isinstance(value, (Snapshot, Capabilities)):
+            capabilities = data["capabilities"] if isinstance(value, Snapshot) else data
+            for name in ("ess_automatic_soc_percent", "ess_lower_soc_percent"):
+                if capabilities[name] is None:
+                    capabilities.pop(name)  # Retain historical snapshot checksums.
         if isinstance(value,Snapshot) and value.appliance is None:
             data.pop("appliance",None)  # Preserve legacy snapshot evidence/checksums.
         if isinstance(value, Snapshot) and data["observation"].get("ev_progress") is None:
@@ -48,7 +53,7 @@ class Capabilities:
     # Defaults are declared synthetic development assumptions, never commissioning facts.
     ev_capacity_kwh: float = 60.0
     ess_capacity_kwh: float = 14.0
-    ess_min_kwh: float = 2.8
+    ess_min_kwh: float = 2.8  # Historical snapshot and configuration input.
     ac_charge_kw: float = 2.5
     ac_discharge_kw: float = 2.5
     dc_charge_kw: float = 6.0
@@ -64,21 +69,36 @@ class Capabilities:
     phases: tuple[int, ...] = (1, 3)
     phase_dwell_seconds: float = 0.0  # Retired compatibility field; no planner or control constraint.
     grid_connection_kw: float = 17.0
+    ess_automatic_soc_percent: float | None = None
+    ess_lower_soc_percent: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phases", tuple(self.phases))
         for name, value in asdict(self).items():
-            if name != "phases" and (not math.isfinite(value) or value < 0):
+            if name != "phases" and value is not None and (not math.isfinite(value) or value < 0):
                 raise ValueError(f"Invalid capability {name}")
         for name in ("ev_efficiency", "ac_charge_efficiency", "ac_discharge_efficiency", "dc_efficiency"):
             if not 0 < getattr(self, name) <= 1:
                 raise ValueError(f"Invalid efficiency {name}")
-        if not 0 <= self.ess_min_kwh < self.ess_capacity_kwh or self.ev_capacity_kwh <= 0:
+        if not 0 <= self.ess_lower_kwh <= self.ess_automatic_kwh < self.ess_capacity_kwh or self.ev_capacity_kwh <= 0:
             raise ValueError("Invalid battery capacity")
         if not self.phases or any(p not in (1, 3) for p in self.phases):
             raise ValueError("Supported phase counts are 1 and 3")
         if not 0 < self.minimum_current_a <= self.maximum_current_a:
             raise ValueError("Invalid current range")
+
+
+    @property
+    def ess_automatic_kwh(self) -> float:
+        if self.ess_automatic_soc_percent is None:
+            return self.ess_min_kwh
+        return self.ess_capacity_kwh * self.ess_automatic_soc_percent / 100
+
+    @property
+    def ess_lower_kwh(self) -> float:
+        if self.ess_lower_soc_percent is None:
+            return self.ess_automatic_kwh
+        return self.ess_capacity_kwh * self.ess_lower_soc_percent / 100
 
 
 @dataclass(frozen=True)
@@ -277,9 +297,9 @@ class Snapshot:
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("Invalid forecast value")
         c, o = self.capabilities, self.observation
-        if not 0 <= o.ev_kwh <= c.ev_capacity_kwh or not c.ess_min_kwh <= o.ess_kwh <= c.ess_capacity_kwh:
+        if not 0 <= o.ev_kwh <= c.ev_capacity_kwh or not 0 <= o.ess_kwh <= c.ess_capacity_kwh:
             raise ValueError("Measured battery state outside physical bounds")
-        if not 0 <= o.ess_grid_kwh <= o.ess_kwh - c.ess_min_kwh + 1e-8:
+        if not 0 <= o.ess_grid_kwh <= max(0., o.ess_kwh - c.ess_automatic_kwh) + 1e-8:
             raise ValueError("Invalid ESS provenance ledger")
 
     @property
@@ -288,6 +308,11 @@ class Snapshot:
 
     def checkpoint_index(self, deadline: datetime) -> int:
         return sum(interval.end <= instant(deadline) for interval in self.intervals)
+
+    @property
+    def ess_stock_origin_kwh(self) -> float:
+        """Use the measured stock as the origin when the battery is below its automatic floor."""
+        return min(self.capabilities.ess_automatic_kwh, self.observation.ess_kwh)
 
     @property
     def ev_ceiling_kwh(self) -> float:

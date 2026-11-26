@@ -416,7 +416,7 @@ async def test_route_edit_respects_latest_planning_replacement_rules(routed_app,
     app.accepted = {"id": "synthetic-prior-plan"}
     started = asyncio.Event()
 
-    async def calculate(snapshot, request_id):
+    async def calculate(snapshot, request_id, deadline):
         started.set()
         await asyncio.Event().wait()
 

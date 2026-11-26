@@ -12,7 +12,8 @@
   "capabilities": {
     "ev_capacity_kwh": 60.0,
     "ess_capacity_kwh": 14.0,
-    "ess_min_kwh": 2.8,
+    "ess_automatic_soc_percent": 20.0,
+    "ess_lower_soc_percent": 20.0,
     "ac_charge_kw": 2.5,
     "ac_discharge_kw": 2.5,
     "dc_charge_kw": 6.0,

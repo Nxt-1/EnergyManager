@@ -101,7 +101,8 @@ def setting_fields() -> tuple[SettingField, ...]:
         ("ev_capacity_kwh", "EV capacity (kWh)", "EV and charger", 0.01, None),
         ("voltage", "Phase voltage (V)", "EV and charger", 1, None),
         ("ess_capacity_kwh", "ESS capacity (kWh)", "ESS and conversion", 0.01, None),
-        ("ess_min_kwh", "ESS minimum stored energy (kWh)", "ESS and conversion", 0, None),
+        ("ess_automatic_soc_percent", "ESS automatic minimum SoC (%)", "ESS and conversion", 0, 100),
+        ("ess_lower_soc_percent", "ESS true lower SoC limit (%)", "ESS and conversion", 0, 100),
         ("ac_charge_kw", "AC charging limit (kW)", "ESS and conversion", 0, None),
         ("ac_discharge_kw", "AC discharge limit (kW)", "ESS and conversion", 0, None),
         ("dc_charge_kw", "DC charging limit (kW)", "ESS and conversion", 0, None),
@@ -259,7 +260,7 @@ class ConfigurationFile:
         try:
             for group, model in (("capabilities", Capabilities), ("policy", Policy)):
                 missing = {field.name for field in fields(model)
-                           if field.name not in ("control_enabled", "phase_dwell_seconds")} - set(document.get(group, {}))
+                           if field.name not in ("control_enabled", "phase_dwell_seconds", "ess_min_kwh")} - set(document.get(group, {}))
                 if missing:
                     raise ValueError(f"Missing {group}: {', '.join(sorted(missing))}")
             Capabilities(**document["capabilities"])

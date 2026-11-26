@@ -14,7 +14,7 @@ from .execution import execution_identity
 
 def admit(
     snapshot: Snapshot, result: dict[str, Any], observation: Observation, at: datetime, *,
-    previous_plan: dict[str, Any] | None = None, previous_authority: tuple[bool, bool, bool] = (False, False, False),
+    previous_plan: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Preserve the calculated schedule; current readings gate authority, not its economics."""
     errors = validate(snapshot, result["flows"], result.get("service"))
@@ -54,8 +54,8 @@ def admit(
     c = snapshot.capabilities
     if not (
         0 <= observation.ev_kwh <= c.ev_capacity_kwh
-        and c.ess_min_kwh <= observation.ess_kwh <= c.ess_capacity_kwh
-        and 0 <= observation.ess_grid_kwh <= observation.ess_kwh - c.ess_min_kwh + 1e-8
+        and 0 <= observation.ess_kwh <= c.ess_capacity_kwh
+        and 0 <= observation.ess_grid_kwh <= max(0., observation.ess_kwh - c.ess_automatic_kwh) + 1e-8
     ):
         errors.append("Current battery measurements violate physical bounds or provenance")
 
@@ -70,15 +70,9 @@ def admit(
         admitted["adopted_at"] = at.isoformat()
         admitted["execution_id"] = execution_identity(admitted)
         if snapshot.execution is not None:
-            until = instant(snapshot.execution["commitment_until"])
             admitted["execution_admission"] = {"acknowledged_phase": observation.ev_phases,
                 "measured_ev_kw": observation.ev_power_kw, "at": at.isoformat(),
                 "previous_plan_id": previous_plan.get("id") if previous_plan else None}
-            if (previous_plan is not None and previous_plan["id"] == snapshot.hold_plan_id and at < until):
-                admitted["execution_handover"] = {"until": until.isoformat(),
-                    "plan": execution_source(previous_plan, at),
-                    "ev_valid": previous_authority[0], "ess_valid": previous_authority[1],
-                    "conditional_valid": previous_authority[2]}
     # Fast control selects the interval containing the current time. Keep every original
     # rate, stock, withdrawal, reservation and comparison on that same calculation grid.
     return admitted, errors

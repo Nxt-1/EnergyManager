@@ -14,7 +14,7 @@ import pytest
 
 from energymanager.adapters import HomeAssistantAdapter
 from energymanager.control import GuardedActuator
-from energymanager.domain import Policy
+from energymanager.domain import Interval, Policy, Snapshot, instant
 from energymanager.graph_history import graph_values
 from energymanager.measurements import MeasurementOptions
 from energymanager.service import Application
@@ -138,6 +138,45 @@ async def installation(tmp_path, unused_tcp_port):
             events["release"].set()
             await app.close()
             store.close()
+
+
+async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation):
+    app, ha, _, _, events, calls, _, push = installation
+    await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
+    events["release"].set()
+    await push("grid_import_kw", .6)
+    await eventual(lambda: app.observation.house_kw == pytest.approx(.6))
+    # Use a short, explicit synthetic forecast to exercise the production worker
+    # and publication loop without a full-horizon performance dependency.
+    for task in (app.planning, app.forecast_task):
+        task.cancel()
+    await asyncio.gather(app.planning, app.forecast_task, return_exceptions=True)
+    app.forecast = None
+    app.policy = replace(app.policy, planning_budget_seconds=8, import_eur_kwh=.8)
+    origin = app.now()
+    intervals = tuple(Interval(origin + timedelta(minutes=5 * t), origin + timedelta(minutes=5 * (t + 1)),
+                               .6, 0., 0.) for t in range(2))
+    app.snapshot = Snapshot("synthetic-push-to-ess", app.revision, app.observation, origin, "synthetic-flat",
+                            intervals, (), app.snapshot.capabilities, app.policy)
+    app.planning = asyncio.create_task(Application.planning_loop(app))
+    app.request_plan("synthetic_initial")
+    accepted = await eventual(lambda: app.accepted, 12)
+    assert accepted["valid"] and accepted["admission"]["passed"]
+    assert instant(accepted["adopted_at"]) >= origin and "execution_handover" not in accepted
+    decision = app.store.decision(accepted["id"])
+    assert decision["snapshot"]["observation"]["house_kw"] == pytest.approx(.6)
+    assert decision["snapshot"]["observation"]["ess_kwh"] == pytest.approx(.7 * app.snapshot.capabilities.ess_capacity_kwh)
+    _, write = await eventual(lambda: next(((at, body) for at, body in calls
+                                           if body["entity_id"] == "number.ess" and body["value"] < 0), None))
+    assert app.observation.ess_power_kw == 0  # Fake successful HA write is not delivered power.
+    delivered = -write["value"] / 1000
+    await push("ess_kw", delivered)
+    await push("grid_import_kw", max(0., .6 - delivered))
+    await eventual(lambda: app.controller.ess_delivery.power_kw == pytest.approx(delivered)
+                   and app.observation.quality == "measured")
+    app.request_plan("synthetic_replan")
+    replacement = await eventual(lambda: app.accepted if app.accepted["id"] != accepted["id"] else None, 12)
+    assert replacement["admission"]["passed"] and replacement["execution_admission"]["previous_plan_id"] == accepted["id"]
 
 
 async def test_p1_to_ess_while_independent_paths_stall(installation):

@@ -252,14 +252,18 @@ def test_unknown_ev_state_does_not_disable_a_valid_ess_schedule():
         observation=replace(s.observation, ev_state_known=False),
         intervals=tuple(replace(i, ev_state_known=False, available=False) for i in s.intervals),
     )
-    result = result_for(s, scheduled_flows(s, [0.0] * len(s.intervals)))
+    flows = scheduled_flows(s, [0.0] * len(s.intervals))
+    flows["solar_dis_house"][0], flows["grid_house"][0] = 1., 0.
+    spent = s.intervals[0].hours / s.capabilities.ac_discharge_efficiency
+    flows["ess_solar"][1:] = [stock - spent for stock in flows["ess_solar"][1:]]
+    result = result_for(s, flows)
     admitted, errors = admit(s, result, s.observation, s.observation.at)
     assert not errors
     command = FastControl(s.capabilities, s.policy).tick(s.observation, s.observation.at, admitted, 1)
     assert command.ev_kw == 0 and command.ess_kw > 0
 
 
-def test_one_frozen_plan_keeps_live_ess_balancing_and_ev_peak_modulation():
+def test_one_frozen_plan_preserves_ess_idle_except_in_peak_protection():
     s, result = frozen_fixture()
     rates = [0.0] * len(s.intervals)
     rates[2] = 3.68
@@ -283,7 +287,7 @@ def test_one_frozen_plan_keeps_live_ess_balancing_and_ev_peak_modulation():
     baseline, loaded, sunny = commands
     assert baseline.ev_kw == pytest.approx(3.68)
     assert loaded.ev_kw < baseline.ev_kw and loaded.ess_kw > 0
-    assert sunny.ess_kw < 0 and sunny.ev_kw > 0
+    assert sunny.ess_kw == 0 and sunny.ev_kw > 0
     assert all(not c.replan for c in commands)
     assert admitted == original
     assert observation.quarter_import_kwh + (8 - loaded.ess_kw + loaded.ev_kw) / 3600 <= 4.5 * 0.25 + 1e-8
@@ -300,7 +304,7 @@ async def test_measurement_drift_during_a_solve_does_not_cancel_or_reject_it(
     monkeypatch.setattr(app, "build_snapshot", lambda: s)
     running, release = asyncio.Event(), asyncio.Event()
 
-    async def calculate(snapshot, request_id):
+    async def calculate(snapshot, request_id, deadline):
         running.set()
         await release.wait()
         return deepcopy(result)
@@ -366,7 +370,7 @@ async def test_periodic_calculation_still_uses_fresh_forecast_and_measurements(t
 
     snapshots = []
 
-    async def calculate(snapshot, request_id):
+    async def calculate(snapshot, request_id, deadline):
         snapshots.append(snapshot)
         return result_for(snapshot, scheduled_flows(snapshot, [0.0] * len(snapshot.intervals)))
 

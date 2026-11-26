@@ -240,13 +240,13 @@ async def test_critical_ha_availability_blocks_snapshot_and_names_entity(inputs,
     assert cards["house"]["value"] == pytest.approx(0.7)
 
 
-async def test_unknown_ev_soc_holds_ev_but_available_shared_states_still_allow_ess(inputs):
+async def test_unknown_ev_soc_holds_ev_and_ess_defaults_to_idle_without_a_plan(inputs):
     adapter, rows, at = inputs
     rows["ev_soc"]["state"] = "unavailable"
     observation = await adapter.observe(Capabilities(), at=at)
     assert not observation.ev_state_known and observation.quality == "measured"
     command = FastControl(Capabilities(), Policy()).tick(observation, at, None, 1)
-    assert command.ev_kw == 0 and command.ess_kw < 0
+    assert command.ev_kw == 0 and command.ess_kw == 0
 
 
 @pytest.mark.parametrize("metadata", ["old", "future", "missing", "malformed"])
@@ -284,7 +284,7 @@ async def test_read_watchdog_expires_when_successful_polls_stop(inputs):
     adapter, _, at = inputs
     observation = await adapter.observe(Capabilities(), at=at)
     control = FastControl(Capabilities(), Policy())
-    assert control.tick(observation, at, None, 1).ess_kw < 0
+    assert control.tick(observation, at, None, 1).ess_kw == 0
     later = at + timedelta(seconds=31)
     command = control.tick(observation, later, None, 1)
     assert command.ev_kw == command.ess_kw == 0 and "stale" in command.reason.lower()
@@ -292,7 +292,8 @@ async def test_read_watchdog_expires_when_successful_polls_stop(inputs):
     assert "last read from HA 31.0 s ago; watchdog limit 30 s" in view["cards"]["grid"]["issues"][0]
     assert view["cards"]["grid"]["value"] == pytest.approx(-1.3)
     renewed = await adapter.observe(Capabilities(), at=later)
-    assert renewed.at == later and control.tick(renewed, later, None, 1).ess_kw < 0
+    assert renewed.at == later and control.tick(renewed, later, None, 1).ess_kw == 0
+    assert "stale" not in control.peak_evidence.get("unavailable", "").lower()
     assert not adapter.inputs.view(later, Capabilities())["cards"]["grid"]["issues"]
 
 

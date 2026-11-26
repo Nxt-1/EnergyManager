@@ -599,7 +599,7 @@ class Planner:
             result["appliance_conflict"] = conflict
             return result
         fallback = replace(snapshot,appliance={"id":None,"idle_w":task["idle_w"],"points":[]})
-        base = Planner(self.progress,left).calculate(fallback)
+        base = Planner(self.progress, left, wall_deadline=self.deadline).calculate(fallback)
         base.update(appliance_conflict=conflict,input_digest=snapshot.digest,snapshot_id=snapshot.id)
         if base.get("valid") and not base.get("effective_snapshot"):
             base["effective_snapshot"] = json_data(fallback)
@@ -1553,6 +1553,8 @@ class Planner:
             "sessions": sessions,
             "conditional_tasks": conditional_tasks,
             "reservations": reservations(s, flows),
+            "ess_stock_origin_kwh": s.ess_stock_origin_kwh,
+            "initial_quarter_kwh": s.observation.quarter_import_kwh,
             "forecast_at": s.forecast_at.isoformat(),
             "execution": json_data(s.execution),
             "peak_permissions": json_data(s.peak_permissions),
@@ -1587,6 +1589,7 @@ class Planner:
         return output
 
 
-def plan_snapshot(data: dict[str, Any], progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+def plan_snapshot(data: dict[str, Any], progress: Callable[[str], None] | None = None, *,
+                  wall_deadline: float | None = None) -> dict[str, Any]:
     """Spawn-safe worker entry point; imports no HA client or controller."""
-    return Planner(progress).plan(Snapshot.from_dict(data))
+    return Planner(progress, wall_deadline=wall_deadline).plan(Snapshot.from_dict(data))

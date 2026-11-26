@@ -95,9 +95,9 @@ async def test_required_switch_through_adoption_keeps_pending_ack_and_live_prote
             assert replacement["valid"], replacement
             before = deepcopy(replacement["flows"])
             snapshot_digest = current.digest
-            replacement, errors = admit(current, replacement, o, at, previous_plan=plan,
-                                        previous_authority=(True, True, True))
-            assert not errors and "execution_handover" in replacement
+            replacement, errors = admit(current, replacement, o, at, previous_plan=plan)
+            assert not errors and "execution_handover" not in replacement
+            assert replacement["adopted_at"] == at.isoformat()
             assert replacement["flows"] == before and current.digest == snapshot_digest
             maximum_target = max(maximum_target, max(replacement["flows"]["ev_energy"]))
             plan = replacement

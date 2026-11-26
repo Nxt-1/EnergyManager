@@ -24,7 +24,7 @@ class DemoPlant:
         hours = max(0, (at - old.at).total_seconds() / 3600)
         interval = next((i for i in s.intervals if i.start <= at < i.end), s.intervals[-1])
         connected = old.connected
-        ev, solar, grid = old.ev_kwh, old.ess_kwh - c.ess_min_kwh - old.ess_grid_kwh, old.ess_grid_kwh
+        ev, solar, grid = old.ev_kwh, old.ess_kwh - old.ess_grid_kwh, old.ess_grid_kwh
         for trip in s.goals:
             if trip.kind != "trip":
                 continue
@@ -60,7 +60,7 @@ class DemoPlant:
             ev_kw = min(ev_kw, max(0, c.ev_capacity_kwh - ev) / hours / c.ev_efficiency)
             direct_dc = min(interval.pv_dc_kw, max(0, ess_kw) / c.ac_discharge_efficiency)
             discharge_dc = max(0, ess_kw / c.ac_discharge_efficiency - direct_dc)
-            discharge_dc = min(discharge_dc, c.battery_discharge_kw, (solar + grid) / hours)
+            discharge_dc = min(discharge_dc, c.battery_discharge_kw, max(0., solar + grid - c.ess_lower_kwh) / hours)
             if ess_kw > 0:
                 ess_kw = min(
                     c.ac_discharge_kw,
@@ -72,7 +72,7 @@ class DemoPlant:
             grid_draw = min(grid, discharge_dc * hours)
             solar -= max(0, discharge_dc * hours - grid_draw)
             grid -= grid_draw
-            remaining = max(0, c.ess_capacity_kwh - c.ess_min_kwh - solar - grid)
+            remaining = max(0, c.ess_capacity_kwh - solar - grid)
             dc_store = (
                 min(
                     max(0, interval.pv_dc_kw - direct_dc),
@@ -114,8 +114,8 @@ class DemoPlant:
             old,
             at=at,
             ev_kwh=max(0, min(c.ev_capacity_kwh, ev)),
-            ess_kwh=max(c.ess_min_kwh, min(c.ess_capacity_kwh, c.ess_min_kwh + solar + grid)),
-            ess_grid_kwh=max(0, grid),
+            ess_kwh=min(c.ess_capacity_kwh, solar + grid),
+            ess_grid_kwh=max(0., min(grid, solar + grid - c.ess_automatic_kwh)),
             connected=connected,
             house_kw=interval.house_kw,
             pv_ac_kw=interval.pv_ac_kw,

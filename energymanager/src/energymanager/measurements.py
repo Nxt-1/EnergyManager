@@ -12,6 +12,17 @@ from typing import Any
 def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
     """Resolve the confirmed P1/go-e setup without replacing other saved settings."""
     prepared = deepcopy(document)
+    capabilities = prepared.get("capabilities")
+    if isinstance(capabilities, dict):
+        capacity = capabilities.get("ess_capacity_kwh")
+        legacy_minimum = capabilities.pop("ess_min_kwh", None)
+        if ("ess_automatic_soc_percent" not in capabilities and isinstance(legacy_minimum, (float, int))
+                and not isinstance(legacy_minimum, bool)
+                and isinstance(capacity, (float, int)) and not isinstance(capacity, bool) and capacity > 0):
+            capabilities["ess_automatic_soc_percent"] = 100 * legacy_minimum / capacity
+        if "ess_automatic_soc_percent" in capabilities:
+            # Migrating a single floor does not grant new reserve authority.
+            capabilities.setdefault("ess_lower_soc_percent", capabilities["ess_automatic_soc_percent"])
     measurements = prepared.setdefault("measurements", {})
     for key, entity in (
         ("grid_import_kw", "sensor.p1_dongle_momentary_active_import"),

@@ -225,7 +225,7 @@ async def test_checked_running_replacement_handover_preserves_actual_fake_charge
     fixture.calls.clear()
     result=Planner().plan(s)
     assert result['valid']
-    accepted,errors=admit(s,result,s.observation,fixture.at,previous_plan=old,previous_authority=(True,True,True))
+    accepted,errors=admit(s,result,s.observation,fixture.at,previous_plan=old)
     assert not errors,errors
     generation=2
     after=control.tick(s.observation,fixture.at,accepted,generation)

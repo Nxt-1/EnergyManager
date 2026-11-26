@@ -94,6 +94,30 @@ or the referenced external checkpoint. Historical wording is not new authorizati
   and ESS policy belong to stage 3. The installation's ESS mapping, fallback, rollout
   and database cutover require separate live authorization.
 
+## V5 joint planner and ESS (stage 3)
+
+- **Implementation - V5 planner and ESS**, `01a218b6-5e4a-7d50-8431-8d5e799e260b`,
+  local, owns the authorized offline integration. Counterpart **Planning architecture**,
+  `01a1cc3a-ed08-7f50-9aba-20552446bce1`, local, owns the primary design drafts.
+- Managed checkout `worktrees/3656/EnergyManager`, branch `codex/v5-joint-planner-ess`
+  based on the verified stage 2 checkpoint `80b07fb`. The Windows native index lock
+  was denied. Use branch metadata at `checkpoints/v5-joint-planner-ess/git` with the
+  managed checkout as its working tree.
+- Scope is local implementation and offline verification of the whole package.
+  Reference the current primary ARCHITECTURE and VERIFICATION documents. Release,
+  migration and live device access are outside this task.
+- **Partial checkpoint, 26/11/2026.** Immediate activation, the application
+  worker watchdog, ESS percentage settings, measured AC allowances and P1 timing
+  are implemented locally. See external `checkpoints/v5-joint-planner-ess/REPORT.md`
+  and `runs/v5-stage3/` for focused tests and the synthetic reserve comparison.
+  The ordinary solver still uses the released multi-stage formulation. Complete
+  the replacement objective, all routes and exact protocol transitions, persistent
+  required-work credit, purposeful export/refill and pre-timeout candidate retention
+  before acceptance. Several legacy running-task tests expose the interaction
+  between immediate activation and the old solver's phase/cost review. Keep
+  this chat and worktree active. Final representative comparison and release
+  checks are pending.
+
 ## Registered chats
 
 Ongoing architecture chats coordinate fresh implementation chats per authorized task;

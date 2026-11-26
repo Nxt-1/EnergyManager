@@ -27,6 +27,8 @@ class DirectPeak:
     ess_kwh: float
     pv_dc_kw: float
     response_confirmed: bool
+    available_victron_units: int = 1
+    measured_ess_kw: float | None = None
 
 
 class LivePeak:
@@ -36,18 +38,82 @@ class LivePeak:
         self.at: datetime | None = None
         self.import_kw = 0.0
         self.prefix_kwh = 0.0
+        self.target_kw = 0.0
+        self.overload_since: datetime | None = None
 
     def update_prefix(self, at: datetime, quarter: datetime, import_kw: float, meter_kwh: float) -> float:
         if quarter != self.quarter:
             self.prefix_kwh = 0.0
             self.quarter = quarter
-        if self.at is not None:
+            self.target_kw = 0.0
+            self.overload_since = None
+        if self.at is not None and self.at >= quarter:
             elapsed = max(0.0, (at - max(self.at, quarter)).total_seconds()) / 3600
             # A newer low meter prefix cannot erase conservative import already accounted for.
-            self.prefix_kwh += max(self.import_kw, import_kw) * elapsed
+            self.prefix_kwh += self.import_kw * elapsed
         self.prefix_kwh = max(self.prefix_kwh, meter_kwh)
         self.at, self.import_kw = at, import_kw
         return self.prefix_kwh
+
+    def reserve(
+        self, at: datetime, plan: dict[str, Any] | None, position: int | None, limit_kw: float, baseline_kw: float,
+        direct: DirectPeak, ordinary_kw: float, measured_ev_kw: float, target_ev_kw: float, physical_kw: float,
+    ) -> tuple[float | None, float]:
+        """Project response from direct P1 energy and measured power, counting reserve only when needed."""
+        quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+        end = quarter + timedelta(minutes=15)
+        self.update_prefix(at, quarter, direct.import_kw, direct.prefix_kwh)
+        seconds = (end - at).total_seconds()
+        wanted = baseline_kw
+        if plan and position is not None and limit_kw > baseline_kw:
+            intervals, flows = plan["intervals"], plan["flows"]
+            planned_kwh = plan.get("initial_quarter_kwh", 0.) if instant(intervals[0]["start"]) >= quarter else 0.
+            first = position
+            while first and instant(intervals[first - 1]["end"]) > quarter:
+                first -= 1
+            for index in range(first, len(intervals)):
+                interval = intervals[index]
+                left, right = max(quarter, instant(interval["start"])), min(end, instant(interval["end"]))
+                if left >= end:
+                    break
+                if right > left:
+                    power_kw = sum(flows[name][index] for name in ("grid_house", "grid_ev", "grid_store"))
+                    planned_kwh += power_kw * (right - left).total_seconds() / 3600
+            wanted = max(baseline_kw, min(limit_kw, planned_kwh * 4))
+        import_without_override = max(0., direct.import_kw + direct.ess_kw - max(ordinary_kw, 0.))
+        projected = self.prefix_kwh + import_without_override * seconds / 3600
+        if not self.target_kw or wanted <= self.target_kw or projected <= self.target_kw * .25 + 1e-7:
+            self.target_kw = wanted
+        budget = max(0., self.target_kw * .25 - self.prefix_kwh)
+        excess = import_without_override * seconds / 3600 - budget
+        if excess <= 1e-7:
+            self.overload_since = None
+            return None, self.target_kw
+
+        if self.overload_since is None:
+            self.overload_since = at
+        cycle = max(1., self.p.control_period_seconds)
+        response = min(seconds, self.p.measurement_max_age_seconds)
+        ev_reduction = max(0., measured_ev_kw - target_ev_kw)
+        recoverable_by_ev = min(import_without_override, ev_reduction) * max(0., seconds - response) / 3600
+        residual = max(0., excess - recoverable_by_ev)
+        if residual <= 1e-7:
+            return (0. if ordinary_kw < 0. else None), self.target_kw
+
+        available_stock = max(0., direct.ess_kwh - self.c.ess_lower_kwh) * self.c.ac_discharge_efficiency
+        estimated_kw = min(physical_kw, 2. * direct.available_victron_units)
+        incremental_kw = max(0., estimated_kw - max(ordinary_kw, 0.))
+        after_next_cycle = min(available_stock, incremental_kw * max(0., seconds - response - cycle) / 3600)
+        sustained = (at - self.overload_since).total_seconds() >= self.p.sustained_deviation_seconds
+        already_responding = direct.ess_kw > max(ordinary_kw, 0.) + .03
+        if budget > 1e-7 and not sustained and not already_responding and residual < after_next_cycle:
+            return (0. if ordinary_kw < 0. else None), self.target_kw
+
+        # Stop charging first, and cover only the residual requirement after delayed EV response.
+        additional_kw = residual * 3600 / max(cycle, seconds - response)
+        if ev_reduction and import_without_override * response / 3600 > budget:
+            additional_kw = max(additional_kw, import_without_override - budget * 3600 / max(cycle, response))
+        return min(physical_kw, max(0., ordinary_kw) + additional_kw), self.target_kw
 
     def project(self, o: Observation, at: datetime, plan: dict[str, Any] | None,
                 position: int | None, limit: float, requested_ev: float,
@@ -74,7 +140,7 @@ class LivePeak:
         delay_h = min(hours, (self.p.measurement_max_age_seconds + self.p.control_period_seconds) / 3600)
         confirmed_discharge = min(
             max(0.0, o.ess_power_kw), self.c.ac_discharge_kw,
-            max(0.0, o.ess_kwh - self.c.ess_min_kwh) * self.c.ac_discharge_efficiency / hours,
+            max(0.0, o.ess_kwh - (self.c.ess_lower_kwh if direct else self.c.ess_automatic_kwh)) * self.c.ac_discharge_efficiency / hours,
         )
         if direct and not direct.response_confirmed:
             confirmed_discharge = 0.0
@@ -145,7 +211,7 @@ class LivePeak:
         direct_dc = min(self.c.ac_discharge_kw, o.pv_dc_kw * self.c.ac_discharge_efficiency)
         physical_support = min(self.c.ac_discharge_kw * hours,
                                (self.c.battery_discharge_kw * self.c.ac_discharge_efficiency + direct_dc) * hours,
-                               max(0.0, o.ess_kwh - self.c.ess_min_kwh) * self.c.ac_discharge_efficiency
+                               max(0.0, o.ess_kwh - (self.c.ess_lower_kwh if direct else self.c.ess_automatic_kwh)) * self.c.ac_discharge_efficiency
                                + direct_dc * hours)
         unavoidable = max(0.0, self.prefix_kwh + household_energy - physical_support - limit * .25)
         return PeakProjection(ev_limit, import_limit, ev_limit < requested_ev - 1e-7 or imports(0.0) > budget + 1e-9,

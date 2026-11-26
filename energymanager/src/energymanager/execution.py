@@ -163,36 +163,22 @@ def running_context(snapshot: Snapshot, plan: dict[str, Any] | None, phase: int,
 
 
 def freeze_execution(snapshot: Snapshot, plan: dict[str, Any] | None,
-                     charger: dict[str, Any], *, conditional_valid: bool = True) -> Snapshot:
-    """Commit the accepted trajectory, rather than extending the current command."""
+                     charger: dict[str, Any]) -> Snapshot:
+    """Start at calculation time and freeze only actual charger readiness constraints."""
     execution_protocol(snapshot)  # Unknown explicit formats cannot become current authority.
     start = snapshot.intervals[0].start
+    horizon_end = snapshot.intervals[-1].end
     ready = max(start, instant(charger.get("ready_at", start.isoformat())))
     initial_phase = int(charger.get("phase", snapshot.observation.ev_phases))
     running = running_context(snapshot, plan, initial_phase, charger)
-    end = max(ready, start + timedelta(seconds=snapshot.policy.planning_budget_seconds + 15)) if plan else ready
-    boundaries = {start, end, ready}
-    if running and running["finish_at"]:
-        boundaries.add(instant(running["finish_at"]))
+    boundaries = {ready}
     if running:
+        if running["finish_at"]:
+            boundaries.add(instant(running["finish_at"]))
         for item in running["profile"]:
             boundaries.update((instant(item["start"]), instant(item["end"])))
-    if plan:
-        source_plan = plan
-        while source_plan:
-            for item in source_plan["intervals"]:
-                for key in ("start", "end"):
-                    at = instant(item[key])
-                    if start < at < end:
-                        boundaries.add(at)
-            handover = source_plan.get("execution_handover")
-            if not handover:
-                break
-            if start < instant(handover["until"]) < end:
-                boundaries.add(instant(handover["until"]))
-            source_plan = handover["plan"]
-    boundaries = {at for at in boundaries if start <= at <= snapshot.intervals[-1].end}
-    points = sorted({*(i.start for i in snapshot.intervals), snapshot.intervals[-1].end, *boundaries})
+    points = sorted({*(i.start for i in snapshot.intervals), horizon_end,
+                     *(at for at in boundaries if start < at < horizon_end)})
     intervals = []
     source = 0
     for left, right in zip(points, points[1:]):
@@ -201,71 +187,14 @@ def freeze_execution(snapshot: Snapshot, plan: dict[str, Any] | None,
         original = snapshot.intervals[source]
         intervals.append(replace(original, start=left, end=right,
                                  withdrawal_kwh=original.withdrawal_kwh if left == original.start else 0.0))
-    commitments = []
-    modes: list[int] = []
-    requested_one: list[float] = []
-    requested_three: list[float] = []
-    stock = snapshot.observation.ev_kwh
-    phase_before = initial_phase
-    index = 0
-    while index < len(intervals):
-        interval = intervals[index]
-        if interval.start >= end:
-            break
-        phases, power = phase_before, 0.0
-        target = None
-        if plan and interval.start >= ready:
-            source_plan = plan
-            authorized, conditional = True, conditional_valid
-            while source_plan.get("execution_handover") and interval.start < instant(source_plan["execution_handover"]["until"]):
-                handover = source_plan["execution_handover"]
-                authorized = authorized and handover["ev_valid"]
-                conditional = conditional and handover["conditional_valid"]
-                source_plan = handover["plan"]
-            forecast_fresh = (interval.start - instant(source_plan.get("forecast_at", start.isoformat()))
-                              ).total_seconds() <= snapshot.policy.forecast_max_age_seconds
-            required = any(interval.start < instant(g["deadline"]) and stock < g["target_kwh"]
-                + sum(i["withdrawal_kwh"] for i in source_plan["intervals"]
-                      if interval.start <= instant(i["start"]) < instant(g["deadline"])) - .02
-                for g in source_plan.get("goals", []))
-            t = next((t for t, item in enumerate(plan["intervals"])
-                      if instant(item["start"]) <= interval.start < instant(item["end"])), None)
-            if t is not None and interval.available and authorized and (conditional and forecast_fresh or required):
-                power, phases = requested_mode(plan, t, interval.start, phase_before, snapshot.capabilities)
-                target = task_target(plan, interval.start)
-                if target is not None and stock >= target - 1e-6:
-                    power = 0.0
-        modes.append(phases if power else 0)
-        context = replace(snapshot, intervals=tuple(intervals),
-                          execution={"initial_phase": initial_phase, "charger": charger})
-        amps = round(power * 1000 / (phases * snapshot.capabilities.voltage)) if power else 0
-        requested_one.append(amps if phases == 1 else 0)
-        requested_three.append(amps if phases == 3 else 0)
-        average, _ = transition_power(context, requested_one, requested_three)[-1]
-        gain = average * interval.hours * snapshot.capabilities.ev_efficiency
-        if power and target is not None and stock + gain > target + 1e-8:
-            completion = delivery_endpoint(context, {"amps_one": requested_one, "amps_three": requested_three},
-                                           index, target - stock)
-            if interval.start < completion < interval.end:
-                intervals[index:index + 1] = [replace(interval, end=completion),
-                    replace(interval, start=completion, withdrawal_kwh=0.0)]
-                modes.pop()
-                requested_one.pop()
-                requested_three.pop()
-                continue
-        commitments.append({"start": interval.start.isoformat(), "end": interval.end.isoformat(),
-                            "power_kw": power, "phases": phases})
-        stock += gain - interval.withdrawal_kwh
-        if power:
-            phase_before = phases
-        index += 1
-    return replace(snapshot, intervals=tuple(intervals), hold_until=end, hold_ev_kw=0.0,
-                   hold_phases=initial_phase, hold_plan_id=plan["id"] if plan else None,
+    commitments = [{"start": i.start.isoformat(), "end": i.end.isoformat(), "power_kw": 0.0,
+                    "phases": initial_phase} for i in intervals if i.start < ready]
+    return replace(snapshot, intervals=tuple(intervals), hold_until=ready, hold_ev_kw=0.0,
+                   hold_phases=initial_phase, hold_plan_id=None,
                    execution={"protocol": 2, "phase_switch_seconds": PHASE_SWITCH_SECONDS,
                               "initial_phase": initial_phase, "ready_at": ready.isoformat(),
-                              "commitment_until": end.isoformat(), "commitments": commitments,
-                              "charger": charger, "running_task":running})
-
+                              "commitment_until": ready.isoformat(), "commitments": commitments,
+                              "charger": charger, "running_task": running})
 
 def wait_events(snapshot: Snapshot, modes: list[int]) -> list[tuple[int, float]]:
     """Derive physical interruptions from requested modes, including partial slots."""

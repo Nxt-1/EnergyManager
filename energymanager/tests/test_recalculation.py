@@ -4,7 +4,7 @@ import asyncio
 import os
 from dataclasses import replace
 from multiprocessing import active_children
-from time import sleep
+from time import monotonic, sleep
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -13,7 +13,7 @@ from energymanager import __version__
 from energymanager.service import Application
 from energymanager.store import Store
 from energymanager.web import create_web
-from energymanager.worker import PlanningWorker
+from energymanager.worker import PlanningOverrun, PlanningWorker
 from test_first_slice import tiny
 
 
@@ -41,6 +41,27 @@ async def test_real_spawn_cancellation_reaps_child_and_allows_fresh_work():
     result = await asyncio.wait_for(worker.run({}, lambda _: None), 10)
     assert result["synthetic"] and result["pid"] != pid
     assert worker.process is None
+
+
+async def test_request_deadline_reaps_overrunning_worker_and_retains_accepted_plan(tmp_path, monkeypatch):
+    snapshot = tiny()
+    app = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=snapshot)
+    app.accepted = {"id": "synthetic-existing"}
+    worker = app.worker = PlanningWorker(synthetic_calculation)
+    worker_started = asyncio.Event()
+    children_before = {child.pid for child in active_children()}
+
+    async def calculate(current, request_id, deadline):
+        return await worker.run({"seconds": 30}, lambda _: worker_started.set())
+
+    monkeypatch.setattr(app, "calculate_plan", calculate)
+    with pytest.raises(PlanningOverrun):
+        await app.run_calculation(snapshot, monotonic() + 3)
+    assert worker_started.is_set()
+    assert worker.process is None
+    assert {child.pid for child in active_children()} == children_before
+    assert app.accepted == {"id": "synthetic-existing"}
+    assert (await worker.run({}, lambda _: None))["synthetic"]
 
 
 @pytest.mark.parametrize("failure", ["error", "crash"])
@@ -90,7 +111,7 @@ async def test_manual_http_replaces_work_coalesces_clicks_and_retains_valid_cont
     calls = []
     finished = []
 
-    async def calculate(current, request_id):
+    async def calculate(current, request_id, deadline):
         calls.append(request_id)
         started.set()
         try:
@@ -147,7 +168,7 @@ async def test_shutdown_cancels_active_spawned_solver(tmp_path):
     app.worker = PlanningWorker(synthetic_calculation)
     started = asyncio.Event()
     # Run through the parent's actual worker ownership, but replace the fixture payload.
-    async def calculate(snapshot, request_id):
+    async def calculate(snapshot, request_id, deadline):
         return await app.worker.run({"seconds": 30}, lambda _: started.set())
     app.calculate_plan = calculate
     app.planning = asyncio.create_task(app.run_calculation(app.snapshot))
@@ -185,7 +206,7 @@ async def test_real_planning_loop_only_publishes_latest_request(tmp_path, monkey
     started = asyncio.Event()
     calls = []
 
-    async def calculate(current, request_id):
+    async def calculate(current, request_id, deadline):
         calls.append(request_id)
         if len(calls) == 1:
             started.set()
@@ -230,14 +251,14 @@ async def test_crashed_worker_retains_automatic_recovery(tmp_path, monkeypatch):
     app = Application(store, snapshot=tiny())
     calls = []
 
-    async def calculate(snapshot, request_id):
+    async def calculate(snapshot, request_id, deadline):
         calls.append(request_id)
         if len(calls) == 1:
             raise WorkerExited("SYNTHETIC process crash")
         app.shutdown = True
         return None
 
-    monkeypatch.setattr(app, "run_calculation", lambda snapshot: calculate(snapshot, app.planning_request_id))
+    monkeypatch.setattr(app, "run_calculation", lambda snapshot, deadline: calculate(snapshot, app.planning_request_id, deadline))
     app.request_plan("synthetic")
     await asyncio.wait_for(app.planning_loop(), 5)
     assert len(calls) == 2 and calls[0] != calls[1]

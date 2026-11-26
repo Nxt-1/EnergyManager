@@ -52,7 +52,7 @@ def seed(model: JointModel, peak_limit_kw: float | None = None,
         for t,power in enumerate(powers):
             put("dishwasher_power",t,power)
         s = replace(s,intervals=tuple(replace(i,house_kw=i.house_kw+power) for i,power in zip(s.intervals,powers)))
-    ev, solar, grid = o.ev_kwh, o.ess_kwh - c.ess_min_kwh - o.ess_grid_kwh, o.ess_grid_kwh
+    ev, solar, grid = o.ev_kwh, o.ess_kwh - s.ess_stock_origin_kwh - o.ess_grid_kwh, o.ess_grid_kwh
     non_grid = grid_ev = 0.0
     last_power = o.ev_power_kw
     previous_on = o.ev_power_kw > 0.1
@@ -181,13 +181,14 @@ def seed(model: JointModel, peak_limit_kw: float | None = None,
         solar_dis_house = min(
             remaining_house,
             max(0, c.ac_discharge_kw - dc_invert * c.ac_discharge_efficiency),
-            solar * c.ac_discharge_efficiency / interval.hours,
+            min(solar, max(0., solar + grid + s.ess_stock_origin_kwh - c.ess_automatic_kwh))
+            * c.ac_discharge_efficiency / interval.hours,
             c.battery_discharge_kw * c.ac_discharge_efficiency,
         )
         remaining_house -= solar_dis_house
         grid_house = remaining_house
         surplus = max(0, pv_available - solar_house - pv_ev)
-        storage_headroom = max(0, c.ess_capacity_kwh - c.ess_min_kwh - solar - grid)
+        storage_headroom = max(0, c.ess_capacity_kwh - s.ess_stock_origin_kwh - solar - grid)
         dc_store = min(
             max(0, interval.pv_dc_kw - dc_invert),
             c.dc_charge_kw,
@@ -214,7 +215,7 @@ def seed(model: JointModel, peak_limit_kw: float | None = None,
         put("pv_store", t, ac_store)
         put("pv_store_mode", t, float(ac_store > 1e-8))
         put("solar_dis_house", t, solar_dis_house)
-        put("battery_charge", t, float(dc_store + ac_store > 1e-8))
+        put("battery_charge", t, float(dc_store + ac_store > 1e-8 or solar + grid + s.ess_stock_origin_kwh < c.ess_automatic_kwh))
         put("converter_charge", t, float(ac_store > 1e-8))
         put("export", t, surplus if direct < 1e-8 and grid_house < 1e-8 else 0)
         put("curtail", t, surplus if direct >= 1e-8 or grid_house >= 1e-8 else 0)

@@ -150,6 +150,18 @@ the displayed AC converter exchange.
 The HA app's own Configuration tab still selects `demo` or `configured`. Demo mode
 cannot operate hardware. Choose `configured` and restart to use installation inputs.
 
+### ESS state-of-charge limits (V5 local integration)
+
+ESS configuration distinguishes the automatic minimum SoC for planned dispatch
+from the true lower SoC limit for P1 peak protection. Both settings are
+percentages of configured ESS capacity. The true lower limit can equal the
+automatic minimum to disable the separate reserve band. A reading below
+either limit remains a valid measurement.
+
+Existing configurations with a single kWh minimum retain the same effective
+floor for both settings. On an explicit save, the editor stores the two
+percentages. Lowering the true limit requires a settings change.
+
 ## EV charging supervision (4.3.2)
 
 From4.3.13 the old Minimum phase dwell setting is removed. Its default was600seconds

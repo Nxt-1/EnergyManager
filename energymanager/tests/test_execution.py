@@ -43,22 +43,17 @@ def test_phase_change_has_real_energy_gap_and_independent_audit():
     assert any("EV mode power" in e for e in validate(s, f))
 
 
-def test_new_snapshot_follows_old_schedule_not_a_constant_current_prefix():
+def test_replacement_snapshot_starts_now_without_committing_the_previous_schedule():
+    from test_publication_closed_loop import result_for, scheduled_flows
     s = tiny(planning_budget_seconds=120)
     start = s.intervals[0].start
-    split = start + timedelta(seconds=45)
-    old = {"id": "old", "intervals": [{"start": start.isoformat(), "end": split.isoformat()},
-            {"start": split.isoformat(), "end": s.intervals[-1].end.isoformat()}],
-           "flows": {"one": [0, 1], "three": [1, 0], "amps_one": [0, 16], "amps_three": [6, 0]}}
-    snapshot = freeze_execution(s, old, {"phase": 3, "ready_at": start.isoformat()})
-    commitments = [snapshot.ev_commitment(t) for t in range(len(snapshot.intervals))]
-    assert (4.14, 3) in commitments
-    assert (3.68, 1) in commitments
-    assert snapshot.ev_commitment(0) == (4.14, 3)
-    after = next(t for t, i in enumerate(snapshot.intervals) if i.start == split)
-    assert snapshot.ev_commitment(after) == (3.68, 1)
-    assert snapshot.execution["commitment_until"] == (start + timedelta(seconds=135)).isoformat()
-
+    old = result_for(s, scheduled_flows(s, [2.3] * len(s.intervals)))
+    s = replace(s, observation=replace(s.observation, ev_power_kw=2.3))
+    snapshot = freeze_execution(s, old, {"phase": 1, "ready_at": start.isoformat()})
+    assert snapshot.intervals[0].start == start
+    assert snapshot.execution["commitment_until"] == start.isoformat()
+    assert all(snapshot.ev_commitment(t) is None for t in range(len(snapshot.intervals)))
+    assert snapshot.execution["running_task"]["plan_id"] == old["id"]
 
 def test_initial_pending_phase_readiness_is_zero_delivery_commitment():
     s = tiny()
@@ -67,37 +62,6 @@ def test_initial_pending_phase_readiness_is_zero_delivery_commitment():
                                          "pending": {"phase": "SYNTHETIC acknowledged request"}})
     assert all(snapshot.ev_commitment(t) == (0, 3) for t, i in enumerate(snapshot.intervals) if i.start < ready)
     assert next(i for i in snapshot.intervals if i.start == ready)
-
-
-def test_frozen_trajectory_obeys_revoked_conditional_and_handover_authority():
-    from test_publication_closed_loop import result_for, scheduled_flows
-    s = tiny(planning_budget_seconds=120)
-    old = result_for(s, scheduled_flows(s, [2.3] * len(s.intervals)))
-    old["goals"] = []  # SYNTHETIC optional work, without an unmet required outcome.
-    charger = {"phase": 1, "ready_at": s.intervals[0].start.isoformat()}
-    frozen = freeze_execution(s, old, charger, conditional_valid=False)
-    assert all((frozen.ev_commitment(t) or (0, 1))[0] == 0 for t in range(len(frozen.intervals)))
-    old["goals"] = [{"deadline": s.intervals[-1].end.isoformat(), "target_kwh": s.observation.ev_kwh + 1}]
-    required = freeze_execution(s, old, charger, conditional_valid=False)
-    assert required.ev_commitment(0) == (2.3, 1)
-    old["execution_handover"] = {"until": frozen.hold_until.isoformat(), "plan": dict(old),
-                                "ev_valid": False, "conditional_valid": True, "ess_valid": True}
-    frozen = freeze_execution(s, old, charger)
-    assert all((frozen.ev_commitment(t) or (0, 1))[0] == 0 for t in range(len(frozen.intervals)))
-
-
-def test_frozen_prefix_stops_at_remaining_task_quantity_not_its_old_timetable():
-    from test_publication_closed_loop import result_for, scheduled_flows
-    s = tiny(planning_budget_seconds=120)
-    old = result_for(s, scheduled_flows(s, [2.3, 2.3] + [0.0] * (len(s.intervals) - 2)))
-    target = old["flows"]["ev_energy"][2]
-    s = replace(s, observation=replace(s.observation, ev_kwh=target - .01, ev_power_kw=2.3))
-    frozen = freeze_execution(s, old, {"phase": 1, "ready_at": s.intervals[0].start.isoformat()})
-    gain = sum((frozen.ev_commitment(t) or (0, 1))[0] * i.hours * s.capabilities.ev_efficiency
-               for t, i in enumerate(frozen.intervals))
-    assert gain == pytest.approx(.01, abs=1e-8)
-    assert any(i.start < frozen.hold_until and frozen.ev_commitment(t) == (0.0, 1)
-               for t, i in enumerate(frozen.intervals))
 
 
 def test_instruction_identity_and_persisted_endpoint_survive_publication_ids():
