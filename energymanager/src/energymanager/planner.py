@@ -532,8 +532,11 @@ class Planner:
             refill_blocker = prioritize_refill(model, self.deadline, self.stages)
             if refill_blocker:
                 return self.failure(snapshot, "unresolved", refill_blocker)
+        # Leave room for the whole-trajectory audit and serialization before
+        # the parent can perform admission on a week of five-minute intervals.
+        finalization_seconds = min(4., max(.25, len(snapshot.intervals) * .0015))
         remaining = self.deadline - monotonic()
-        if remaining <= .25:
+        if remaining <= finalization_seconds:
             return self.failure(snapshot, "unresolved", "Joint model construction exhausted the request budget")
         p, o = snapshot.policy, snapshot.observation
         peak_baselines = max(p.billing_floor_kw, o.monthly_peak_kw) + (len(model.months) - 1) * p.billing_floor_kw
@@ -547,17 +550,18 @@ class Planner:
         def agrees_with_native(values: list[float], evaluated: float) -> bool:
             return abs(evaluated - (model.value(score.coefficients, values) / COST_SCALE + fixed_score)) <= 1e-5
 
-        def retain(values: list[float], *, seed: bool = False) -> None:
+        def retain(values: list[float], *, seed: JointModel | None = None) -> None:
             nonlocal best_checked, best_objective
             if monotonic() >= self.deadline:
                 return
+            columns_by_name = (seed or model).linear.variables
             flows = {name: [max(0., values[column]) for column in columns]
-                     for name, columns in model.linear.variables.items() if not name.startswith("quarter_")}
+                     for name, columns in columns_by_name.items() if not name.startswith("quarter_")}
             if validate(snapshot, flows, joint_routes=True, exact_ev=True):
                 return
             evaluated = score.evaluate(flows)
             objective = evaluated["objective_eur"]
-            if not seed and not agrees_with_native(values, objective):
+            if seed is None and not agrees_with_native(values, objective):
                 return
             if monotonic() >= self.deadline or objective >= best_objective - 1e-9:
                 return
@@ -573,23 +577,56 @@ class Planner:
                 self.on_checked(witness)
 
         warm = None
-        if model.exact_ev and (snapshot.execution or {}).get("running_task"):
+        partial_warm = None
+        last_service = max((snapshot.checkpoint_index(goal.deadline) for goal in snapshot.goals
+                            if goal.deadline <= snapshot.intervals[-1].end
+                            and snapshot.ev_known_at(snapshot.checkpoint_index(goal.deadline))), default=0)
+        # Try a service-only EV path when required work ends early in a long
+        # horizon. The full joint objective below still considers every EV slot.
+        execution = snapshot.execution or {}
+        seed_prefix = None
+        if (0 < last_service < len(snapshot.intervals) // 2 and finalization_seconds >= 1.
+                and not execution.get("ess_reserve_recovery")):
+            seed_prefix = last_service
+        if model.exact_ev and (execution.get("running_task") or seed_prefix is not None):
             if self.progress:
                 self.progress("joint_feasibility_seed")
-            seed = model.run(min(12., remaining * .255), objective={})
+            seed_seconds = min(20. if seed_prefix is not None else 12., remaining * .255)
+            seed_started = monotonic()
+            seed_deadline = seed_started + seed_seconds
+            seed: dict[str, Any]
+            try:
+                seed_model = (JointModel(snapshot, optional=True, joint_routes=True,
+                                         exact_ev_deadline=seed_deadline, ev_off_from=seed_prefix)
+                              if seed_prefix is not None else model)
+            except TimeoutError:
+                seed = {"status": "Construction time limit reached", "feasible": False, "seconds": monotonic() - seed_started}
+            else:
+                seed_remaining = seed_deadline - monotonic()
+                seed = (seed_model.run(seed_remaining, objective={}) if seed_remaining > 0. else
+                        {"status": "Construction time limit reached", "feasible": False, "seconds": seed_seconds})
+                if seed["feasible"]:
+                    retain(seed["values"], seed=seed_model)
+                    if best_checked is not None:
+                        if seed_model is model:
+                            warm = seed["values"]
+                        else:
+                            partial_warm = {
+                                column: seed["values"][hint]
+                                for name in ("amps_one", "amps_three")
+                                for column, hint in zip(model.linear.variables[name], seed_model.linear.variables[name])
+                            }
             self.stages.append({"name": "joint_feasibility_seed",
+                                "ev_off_from_interval": seed_prefix,
+                                "total_seconds": monotonic() - seed_started,
                                 **{key: value for key, value in seed.items() if key not in ("flows", "values")}})
-            if seed["feasible"]:
-                retain(seed["values"], seed=True)
-                if best_checked is not None:
-                    warm = seed["values"]
-        remaining = self.deadline - monotonic() - .25
+        remaining = self.deadline - monotonic() - finalization_seconds
         if remaining <= 0.:
             return self.failure(snapshot, "unresolved", "Feasibility search exhausted the joint request budget")
         if self.progress:
             self.progress("joint_primary")
         result = model.run(remaining, objective=score.coefficients, warm=warm,
-                           on_candidate=retain if model.exact_ev else None)
+                           on_candidate=retain if model.exact_ev else None, partial_warm=partial_warm)
         self.stages.append({"name": "joint_primary",
                             **{key: value for key, value in result.items() if key not in ("flows", "values")}})
         if not result["feasible"] and best_checked is None:
@@ -621,7 +658,7 @@ class Planner:
         candidate["ev_meter_ceiling_kwh"] = snapshot.metered_ev_ceilings_kwh()
         candidate["joint_objective"] = {
             **evaluated, **event_score,
-            "protocol_model": "interval command path with committed forecast waits" if model.exact_ev else "historical",
+            "protocol_model": "interval command path with forecast acknowledgement clocks" if model.exact_ev else "historical",
             "solver_cost_scale": COST_SCALE,
             "quadrature": "interval endpoint trapezoids for required credit and battery care",
             "readiness_scope": "observed connection episode",

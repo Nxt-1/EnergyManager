@@ -53,8 +53,8 @@ def test_primary_uses_last_checked_incumbent_when_solver_returns_no_final_candid
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()})
     run = JointModel.run
 
-    def missing_final(model, seconds, *, objective, warm, on_candidate):
-        result = run(model, seconds, objective=objective, warm=warm, on_candidate=on_candidate)
+    def missing_final(model, seconds, *, objective, warm, on_candidate, partial_warm):
+        result = run(model, seconds, objective=objective, warm=warm, on_candidate=on_candidate, partial_warm=partial_warm)
         assert result["feasible"]
         on_candidate(result["values"])
         return {"feasible": False, "status": "Interrupted", "bound": None, "gap": None}
@@ -196,6 +196,46 @@ def test_primary_phase_change_carries_continuous_stop_time(confirmed):
     assert not validate(snapshot, flows, joint_routes=True, exact_ev=True)
 
 
+@pytest.mark.parametrize(("seconds", "modes", "pending", "delivering_seconds"), [
+    ([45, 120], [3, 1], None, 120),  # Replaced before the old selector is sent.
+    ([100, 8, 120], [3, 0, 1], None, 18),  # OFF cancels restart but the sent selector reconciles.
+    ([120], [1], ("phase", 2, 20), 20),  # Reverse the in-flight change only after readback.
+    ([120], [3], ("phase", 2, 20), 50),  # Continue the in-flight change without renewing waits.
+    ([120], [1], ("force", 2, 10), 70),  # Charge starts after the remaining force ACK and startup.
+])
+def test_primary_phase_and_force_acknowledgements_follow_new_intent(seconds, modes, pending, delivering_seconds):
+    snapshot = tiny(hours=.25, house=0., ev=20., ess=2.8)
+    at = snapshot.observation.at
+    points = [at]
+    for duration in seconds:
+        points.append(points[-1] + timedelta(seconds=duration))
+    snapshot = replace(
+        snapshot,
+        intervals=tuple(Interval(left, right, 0., 0., 0.) for left, right in zip(points, points[1:])),
+        capabilities=replace(snapshot.capabilities, phases=(1, 3), maximum_current_a=6),
+        observation=replace(snapshot.observation, monthly_peak_kw=8., ev_power_kw=0. if pending else 1.38),
+    )
+    charger = {"phase": 1, "acknowledged_phase": 1, "ready_at": at.isoformat(), "current_a": 6}
+    if pending:
+        key, value, age = pending
+        charger["pending"] = {key: {"value": value, "requested_at": (at - timedelta(seconds=age)).isoformat()}}
+        charger["ready_at"] = (at + timedelta(seconds=90)).isoformat()
+        if key == "phase":
+            charger["phase"] = 3
+            charger["stopped_since"] = (at - timedelta(seconds=80)).isoformat()
+    snapshot = freeze_execution(snapshot, None, charger, carry_ev_acknowledgements=True)
+    model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=monotonic() + 3)
+    for mode, name in ((1, "amps_one"), (3, "amps_three")):
+        for target, column in zip(modes, model.linear.variables[name]):
+            model.linear.lower[column] = model.linear.upper[column] = 6. if target == mode else 0.
+    result = model.run(2., objective=JointScore(model).coefficients)
+    assert result["feasible"], result["status"]
+    flows = result["flows"]
+    assert flows["grid_ev"][:-1] == pytest.approx([0.] * (len(modes) - 1))
+    assert flows["grid_ev"][-1] == pytest.approx(modes[-1] * 6 * .23 * delivering_seconds / seconds[-1])
+    assert not validate(snapshot, flows, joint_routes=True, exact_ev=True)
+
+
 def test_required_work_keeps_the_original_window_and_measured_credit_across_reopen(tmp_path):
     snapshot = tiny(hours=1., house=0., ev=24., planning_budget_seconds=8)
     at = snapshot.intervals[0].start
@@ -234,6 +274,54 @@ def test_required_work_keeps_the_original_window_and_measured_credit_across_reop
     assert weighted["credited_before_snapshot_kwh"] == pytest.approx(.6)
     assert weighted["original_work_release"] == at.isoformat()
     assert 0. < weighted["readiness_reward_eur"] < .0005
+
+
+def test_required_work_revisions_keep_original_windows_and_trip_return_starts_from_measured_stock():
+    snapshot = tiny(hours=1., house=0., ev=24., planning_budget_seconds=8)
+    at = snapshot.observation.at
+    first_goal = Goal("first", "SYNTHETIC before trip", snapshot.intervals[4].start, 42.)
+    later_goal = Goal("later", "SYNTHETIC after trip", snapshot.intervals[-1].end, 42.)
+    intervals = tuple(replace(interval, withdrawal_kwh=1.2) if t == 4 else interval
+                      for t, interval in enumerate(snapshot.intervals))
+    observation = replace(snapshot.observation, connected=True,
+                          ev_progress={"usable": True, "entity_id": "synthetic", "credited_kwh": 10.})
+    snapshot = replace(snapshot, goals=(first_goal, later_goal), intervals=intervals, observation=observation)
+    reference = capture_required_work(snapshot, None)
+    assert [item["through_kwh"] for item in reference["tranches"]] == pytest.approx([1.2, 2.4])
+
+    revised_at = snapshot.intervals[1].start
+    revised = replace(snapshot, intervals=snapshot.intervals[1:], goals=(
+        replace(first_goal, id="regenerated"),
+        replace(later_goal, deadline=snapshot.intervals[-2].end, target_soc_percent=43., revision=2)),
+        observation=replace(observation, at=revised_at, ev_kwh=24.6,
+                            ev_progress={**observation.ev_progress, "credited_kwh": 10.6}))
+    changed = capture_required_work(revised, reference)
+    assert changed["scope_revision"] == 2
+    assert changed["earned_kwh"] == pytest.approx(.6)
+    tranches = changed["tranches"]
+    assert [item["released_at"] for item in tranches] == [at.isoformat(), at.isoformat(), revised_at.isoformat()]
+    assert tranches[1]["reference_deadline"] == later_goal.deadline.isoformat()
+    assert tranches[1]["deadline"] != tranches[1]["reference_deadline"]
+    assert [item["through_kwh"] for item in tranches] == pytest.approx([1.2, 2.4, 3.])
+    assert capture_required_work(revised, changed) == changed
+    frozen = freeze_execution(revised, None, {"phase": 1, "ready_at": revised_at.isoformat()})
+    frozen = replace(frozen, execution={**frozen.execution, "required_work_reference": changed})
+    plan = Planner().plan_joint(frozen)
+    assert plan["valid"], plan.get("reason")
+    assert plan["joint_objective"]["credited_before_snapshot_kwh"] == pytest.approx(.6)
+
+    departure = replace(revised, observation=replace(revised.observation, connected=False, at=first_goal.deadline))
+    closed = capture_required_work(departure, changed)
+    assert closed["closed_at"] == first_goal.deadline.isoformat()
+    returning = replace(revised, intervals=snapshot.intervals[5:], goals=(later_goal,),
+                        observation=replace(observation, at=snapshot.intervals[5].start, ev_kwh=23.4,
+                                            ev_state_known=False))
+    assert capture_required_work(returning, closed) == closed
+    returned = capture_required_work(replace(returning, observation=replace(returning.observation, ev_state_known=True)), closed)
+    assert returned["initial_ev_kwh"] == pytest.approx(23.4)
+    assert returned["earned_kwh"] == 0.
+    assert returned["prior_segment"] == closed
+    assert returned["tranches"][0]["through_kwh"] == pytest.approx(1.8)
 
 
 def test_optional_meter_ev_uses_existing_peak_and_normal_stock_scope():

@@ -8,8 +8,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from .domain import instant
-from .execution import ACK_SECONDS, CURRENT_STEP_SECONDS, PHASE_STOP_FORECAST_SECONDS, RESTART_SECONDS
-from .execution import phase_switch_seconds
+from .execution import CURRENT_STEP_SECONDS, EVPhaseClock, initial_ev_phase_clock
 
 if TYPE_CHECKING:
     from .optimization import JointModel
@@ -17,35 +16,18 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class ChargerState:
-    phase: int
-    requested_on: bool
+    timing: EVPhaseClock
     delivering_a: int
-    wait_seconds: float = 0.
     down_seconds: float = 0.
-    stopped_seconds: float = 0.
-    phase_stop_seconds: float = 0.
 
 
 def advance(
     state: ChargerState, phase: int, target_a: int, duration: float,
-    switch_seconds: float,
-) -> tuple[ChargerState, float, float] | None:
+) -> tuple[ChargerState, float, float]:
     """Return the successor, amp-seconds and peak amps for one legal command."""
-    if state.wait_seconds and (target_a == 0 or phase != state.phase):
-        # The frozen forecast keeps an issued phase/start operation committed.
-        return None
-    if target_a == 0:
-        stopped = min(RESTART_SECONDS, state.stopped_seconds + duration)
-        phase_stop = min(PHASE_STOP_FORECAST_SECONDS, state.phase_stop_seconds + duration)
-        return ChargerState(state.phase, False, 0, down_seconds=max(0., state.down_seconds - duration),
-                            stopped_seconds=stopped, phase_stop_seconds=phase_stop), 0., 0.
-    wait = state.wait_seconds
-    if phase != state.phase:
-        wait = switch_seconds - state.phase_stop_seconds
-    elif not state.requested_on:
-        wait = RESTART_SECONDS - state.stopped_seconds
-    if wait >= duration:
-        return ChargerState(phase, True, 0, wait - duration, max(0., state.down_seconds - duration)), 0., 0.
+    timing, wait = state.timing.advance(phase, duration)
+    if target_a == 0 or wait >= duration:
+        return ChargerState(timing, 0, max(0., state.down_seconds - duration)), 0., 0.
 
     elapsed = wait
     current = state.delivering_a if state.delivering_a and not wait else target_a
@@ -63,10 +45,10 @@ def advance(
         area += current * (end - elapsed)
         peak = max(peak, float(current))
         elapsed = end
-    return ChargerState(phase, True, current, down_seconds=max(0., next_down - duration)), area, peak
+    return ChargerState(timing, current, max(0., next_down - duration)), area, peak
 
 
-def add_ev_path(model: JointModel, deadline: float) -> None:
+def add_ev_path(model: JointModel, deadline: float, *, ev_off_from: int | None = None) -> None:
     """Link a deterministic state path to EV energy and peak source constraints.
 
     The command selector is integer. Arc flows can be continuous because the
@@ -76,7 +58,8 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
     assert s.execution is not None
     c, o = s.capabilities, s.observation
     charger = s.execution.get("charger") or {}
-    phase = s.execution["initial_phase"]
+    timing = initial_ev_phase_clock(s)
+    phase = timing.phase
     current = charger.get("current_a")
     if current is None:
         current = round(max(0., o.ev_power_kw) * 1000 / (c.voltage * phase))
@@ -88,21 +71,17 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
     if pending and active:
         current = max(current, pending["value"])
         down = CURRENT_STEP_SECONDS
-    stopped_at = charger.get("stopped_since")
-    observed_stop = max(0., (start - instant(stopped_at)).total_seconds()) if stopped_at and not active else None
-    stopped = 0. if active else min(RESTART_SECONDS, observed_stop) if observed_stop is not None else RESTART_SECONDS
-    phase_stop = min(PHASE_STOP_FORECAST_SECONDS, ACK_SECONDS + observed_stop) if observed_stop is not None else 0.
-    initial = ChargerState(phase, active, int(current) if active else 0, down_seconds=down,
-                           stopped_seconds=stopped, phase_stop_seconds=phase_stop)
+    initial = ChargerState(timing, int(current) if active else 0, down)
     incoming: dict[ChargerState, list[int]] = {initial: []}
     all_commands = [(0, 0)] + [(mode, amps) for mode in c.phases
                                 for amps in range(c.minimum_current_a, c.maximum_current_a + 1)]
-    switch_seconds = phase_switch_seconds(s)
     for t, interval in enumerate(s.intervals):
         if monotonic() >= deadline:
             raise TimeoutError("EV path construction exhausted the request budget")
         duration = (interval.end - interval.start).total_seconds()
         commands = all_commands if interval.available and interval.ev_state_known and s.ev_known_at(t) else [(0, 0)]
+        if ev_off_from is not None and t >= ev_off_from:
+            commands = [(0, 0)]
         commitment = s.ev_commitment(t)
         if commitment is not None:
             kw, committed_phase = commitment
@@ -135,20 +114,21 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
 
         targets = {phase: [(amps, column) for (ph, amps), column in zip(commands, selector) if ph == phase]
                    for phase in (1, 3)}
-        shared_switches: dict[tuple[int, float, float], list[ChargerState]] = defaultdict(list)
-        shared_increases: dict[tuple[int, float], list[ChargerState]] = defaultdict(list)
+        shared_switches: dict[tuple[EVPhaseClock, float], list[ChargerState]] = defaultdict(list)
+        shared_increases: dict[tuple[EVPhaseClock, float], list[ChargerState]] = defaultdict(list)
         for state in incoming:
-            if state.wait_seconds:
+            timing = state.timing
+            if timing.delivery_after or timing.selector:
                 continue
-            key = state.phase, state.down_seconds
-            if targets[4 - state.phase]:
-                shared_switches[(*key, state.phase_stop_seconds)].append(state)
-            if state.delivering_a and any(amps >= state.delivering_a for amps, _ in targets[state.phase]):
+            key = timing, state.down_seconds
+            if targets[4 - timing.phase]:
+                shared_switches[key].append(state)
+            if state.delivering_a and any(amps >= state.delivering_a for amps, _ in targets[timing.phase]):
                 shared_increases[key].append(state)
 
         switching: dict[ChargerState, int] = {}
         increasing: dict[ChargerState, int] = {}
-        for (phase, _, _), states in shared_switches.items():
+        for (timing, _), states in shared_switches.items():
             if len(states) < 2:
                 continue
             # Once a phase switch starts, the forecast delivery depends on the
@@ -156,12 +136,11 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
             for state in states:
                 switching[state] = m.variable("_ev_arc", 1, 1.)[0]
             exits = []
-            for amps, command in targets[4 - phase]:
-                result = advance(states[0], 4 - phase, amps, duration, switch_seconds)
-                assert result is not None
-                exits.append(add_delivery(result, 4 - phase, command))
+            requested = 4 - timing.phase
+            for amps, command in targets[requested]:
+                exits.append(add_delivery(advance(states[0], requested, amps, duration), requested, command))
             m.equality([(arc, 1.) for arc in exits] + [(switching[state], -1.) for state in states])
-        for (phase, down_seconds), states in shared_increases.items():
+        for (timing, down_seconds), states in shared_increases.items():
             if len(states) < 2:
                 continue
             for state in states:
@@ -169,6 +148,7 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
             waiting = sorted(states, key=lambda state: state.delivering_a)
             first = 0
             carried: list[tuple[int, float]] = []
+            phase = timing.phase
             options = targets[phase]
             # The chain admits every nondecreasing setpoint and exits at
             # the selected command. Each exit has the identical timed trace
@@ -179,9 +159,8 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
                     first += 1
                 if not carried:
                     continue
-                representative = ChargerState(phase, True, amps, down_seconds=down_seconds)
-                result = advance(representative, phase, amps, duration, switch_seconds)
-                assert result is not None
+                representative = ChargerState(timing, amps, down_seconds)
+                result = advance(representative, phase, amps, duration)
                 exit_arc = add_delivery(result, phase, command)
                 if k + 1 < len(options):
                     continuation = m.variable("_ev_arc", 1, 1.)[0]
@@ -193,13 +172,12 @@ def add_ev_path(model: JointModel, deadline: float) -> None:
         for state, arrivals in incoming.items():
             outgoing = [arcs[state] for arcs in (switching, increasing) if state in arcs]
             for (target_phase, amps), command in zip(commands, selector):
-                if target_phase and target_phase != state.phase and state in switching:
+                if target_phase and target_phase != state.timing.phase and state in switching:
                     continue
-                if target_phase == state.phase and amps >= state.delivering_a and state in increasing:
+                if target_phase == state.timing.phase and amps >= state.delivering_a and state in increasing:
                     continue
-                result = advance(state, target_phase, amps, duration, switch_seconds)
-                if result is not None:
-                    outgoing.append(add_delivery(result, target_phase, command))
+                result = advance(state, target_phase, amps, duration)
+                outgoing.append(add_delivery(result, target_phase, command))
             m.equality([(arc, 1.) for arc in outgoing] + [(arc, -1.) for arc in arrivals], 1. if t == 0 else 0.)
         for command in selector:
             m.equality([(command, -1.)] + [(arc, 1.) for arc in by_command[command]])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -23,6 +23,10 @@ STATE_UPSERT = "INSERT INTO state VALUES (?,?) ON CONFLICT(key) DO UPDATE SET va
 
 class StorageUnavailable(RuntimeError):
     """A storage operation failed without a confirmed commit."""
+
+
+class AdoptionExpired(RuntimeError):
+    """The transaction lost its authority before committing an accepted decision."""
 
 
 class StoreConnection(Protocol):
@@ -239,22 +243,88 @@ class Store:
         return json.loads(rows[0][0]) if rows else None
 
     def record(self, snapshot: Any, result: dict[str, Any], disposition: str) -> None:
-        with self.connection:
-            self.connection.execute(
+        self._record(self.connection, snapshot, result, disposition)
+
+    def _record(
+        self, connection: StoreConnection, snapshot: Any, result: dict[str, Any], disposition: str,
+        require_authority: Callable[[], None] | None = None,
+    ) -> None:
+        evidence = (result["id"], datetime.now(UTC).isoformat(), disposition, snapshot.digest,
+                    archive_json(snapshot), archive_json(result))
+        accepted = encode(result) if disposition == "accepted" else None
+        if require_authority:
+            require_authority()
+        with connection:
+            if disposition == "accepted" and "activation" in result:
+                self.require_archived_candidate(connection, snapshot, result)
+            connection.execute(
                 "INSERT INTO decisions(id,at,disposition,digest,snapshot,result) VALUES (?,?,?,?,?,?)",
-                (
-                    result["id"],
-                    datetime.now(UTC).isoformat(),
-                    disposition,
-                    snapshot.digest,
-                    archive_json(snapshot),
-                    archive_json(result),
-                ),
+                evidence,
             )
-            if disposition == "accepted":
-                self.connection.execute(
-                    STATE_UPSERT, ("accepted", encode(result)),
-                )
+            if require_authority:
+                require_authority()
+            if accepted is not None:
+                connection.execute(STATE_UPSERT, ("accepted", accepted))
+            if require_authority:
+                require_authority()
+
+    @contextmanager
+    def decision_writer(self, timeout: float) -> Iterator[StoreConnection]:
+        connection = sqlite3.connect(self.path, timeout=timeout)
+        try:
+            yield connection
+        except sqlite3.OperationalError as exc:
+            raise StorageUnavailable(f"SQLite decision write failed ({exc.sqlite_errorname})") from exc
+        finally:
+            connection.close()
+
+    def record_admission(
+        self, snapshot: Any, result: dict[str, Any], deadline: float, current: Callable[[], bool],
+    ) -> str:
+        def require_authority() -> None:
+            if monotonic() >= deadline or not current():
+                raise AdoptionExpired
+
+        try:
+            require_authority()
+            with self.decision_writer(timeout=max(.001, min(.5, deadline - monotonic()))) as connection:
+                self._record(connection, snapshot, result, "adoption_candidate", require_authority)
+            if monotonic() >= deadline:
+                return "expired"
+            return "adoption_candidate" if current() else "rejected_stale"
+        except (AdoptionExpired, StorageUnavailable) as exc:
+            expired = monotonic() >= deadline
+            if isinstance(exc, StorageUnavailable) and not expired:
+                raise
+            disposition = "expired" if expired else "rejected_stale"
+            with self.decision_writer(timeout=2.) as connection:
+                self._record(connection, snapshot, result, disposition)
+            return disposition
+
+    @staticmethod
+    def require_archived_candidate(connection: StoreConnection, snapshot: Any, result: dict[str, Any]) -> None:
+        activation = result["activation"]
+        found = connection.execute(
+            "SELECT digest,disposition,result FROM decisions WHERE id=?", (activation["candidate_id"],),
+        ).fetchone()
+        if found is None or found[:2] != (snapshot.digest, "adoption_candidate"):
+            raise ValueError("Activation must refer to an archived candidate for this snapshot")
+        candidate = json.loads(read_archive(found[2]))
+        if candidate.get("candidate_for") != result["id"] or candidate.get("flows") != result["flows"]:
+            raise ValueError("Activation changed the archived candidate identity or trajectory")
+
+    def activate_admission(self, snapshot: Any, result: dict[str, Any], current: Callable[[], bool]) -> bool:
+        """Commit explicit application authority and the recovery pointer together."""
+        def require_current() -> None:
+            if not current():
+                raise AdoptionExpired
+
+        try:
+            with self.decision_writer(timeout=.5) as connection:
+                self._record(connection, snapshot, result, "accepted", require_current)
+        except AdoptionExpired:
+            return False
+        return True
 
     def decisions(self, limit: int = 30) -> list[dict[str, Any]]:
         rows = self.archive_rows(
@@ -276,13 +346,16 @@ class Store:
             })
         return entries
 
-    def decision(self, identity: str) -> dict[str, Any] | None:
-        rows = self.archive_rows(
-            "SELECT digest,snapshot,result,disposition FROM decisions WHERE id=?", (identity,)
-        )
-        if not rows:
+    def decision(self, identity: str, *, separate_connection: bool = False) -> dict[str, Any] | None:
+        statement = "SELECT digest,snapshot,result,disposition FROM decisions WHERE id=?"
+        if separate_connection:
+            with self.history(5.) as connection:
+                row = connection.execute(statement, (identity,)).fetchone()
+        else:
+            rows = self.archive_rows(statement, (identity,))
+            row = rows[0] if rows else None
+        if row is None:
             return None
-        row = rows[0]
         snapshot_text = read_archive(row[1])
         if sha256(snapshot_text.encode()).hexdigest() != row[0]:
             raise ValueError("Decision snapshot checksum mismatch")

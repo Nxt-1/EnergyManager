@@ -6,7 +6,7 @@ from datetime import timedelta
 import pytest
 
 from energymanager.domain import Goal, Interval
-from energymanager.execution import PHASE_SWITCH_SECONDS, freeze_execution
+from energymanager.execution import PHASE_SWITCH_SECONDS, freeze_execution, requested_mode
 from energymanager.optimization import JointModel
 from energymanager.validation import validate
 from test_first_slice import tiny
@@ -83,6 +83,19 @@ def test_initial_pending_phase_readiness_is_zero_delivery_commitment():
                                          "pending": {"phase": "SYNTHETIC acknowledged request"}})
     assert all(snapshot.ev_commitment(t) == (0, 3) for t, i in enumerate(snapshot.intervals) if i.start < ready)
     assert next(i for i in snapshot.intervals if i.start == ready)
+
+
+def test_v5_supersedable_phase_path_reaches_dispatch_without_legacy_rewrite():
+    snapshot = tiny(hours=.25)
+    at = snapshot.intervals[0].start
+    plan = {
+        "planning_model": "v5_joint",
+        "intervals": [{"start": at.isoformat()}, {"start": (at + timedelta(seconds=45)).isoformat()}],
+        "flows": {"one": [0., 1.], "three": [1., 0.], "amps_one": [0., 6.], "amps_three": [6., 0.]},
+    }
+    power, phase = requested_mode(plan, 0, at, 1, snapshot.capabilities)
+    assert phase == 3
+    assert power == pytest.approx(4.14)
 
 
 def test_instruction_identity_and_persisted_endpoint_survive_publication_ids():

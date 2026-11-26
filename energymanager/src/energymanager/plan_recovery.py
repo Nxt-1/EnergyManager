@@ -41,7 +41,7 @@ class PlanRecovery:
     async def read_archive(self, plan_id: str) -> None:
         while self.pending:
             try:
-                self.archive_decision = await asyncio.to_thread(self.app.store.decision, plan_id)
+                self.archive_decision = await asyncio.to_thread(self.app.store.decision, plan_id, separate_connection=True)
             except (StorageUnavailable, TimeoutError, sqlite3.OperationalError) as exc:
                 self.reason = f"Waiting for saved plan history: {exc}"
                 await asyncio.sleep(5)
@@ -119,6 +119,11 @@ class PlanRecovery:
         source = Snapshot.from_dict(self.plan["effective_snapshot"]) if self.plan.get("effective_snapshot") else original
         execution_protocol(source)  # Unsupported archived formats cannot silently regain runtime authority.
         if self.plan.get("planning_model") == "v5_joint":
+            if (source.execution or {}).get("carry_ev_acknowledgements"):
+                activation = self.plan.get("activation") or {}
+                if not (activation.get("candidate_id") and activation.get("request_id")
+                        and activation.get("authorized_at") == self.plan["admission"].get("at")):
+                    raise ValueError("Saved V5 archive lacks explicit application activation authority")
             if execution_protocol(source) != 2 or validate(source, self.plan["flows"], joint_routes=True, exact_ev=True):
                 raise ValueError("Saved V5 plan failed protocol and source validation")
         return source

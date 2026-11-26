@@ -10,8 +10,7 @@ from zoneinfo import ZoneInfo
 import math
 
 from .domain import Snapshot, instant
-from .execution import ACK_SECONDS, CURRENT_STEP_SECONDS, PHASE_STOP_FORECAST_SECONDS, RESTART_SECONDS
-from .execution import execution_protocol, phase_switch_seconds
+from .execution import CURRENT_STEP_SECONDS, RESTART_SECONDS, execution_protocol, initial_ev_phase_clock, phase_switch_seconds
 from .appliance_plan import resolved_power, selected_start
 
 TOL = 2e-5
@@ -147,7 +146,8 @@ def validate(
     goal_indices = {g.deadline: s.checkpoint_index(g.deadline) for g in s.goals}
     grid_total = 0.0
     meter_ceilings = s.metered_ev_ceilings_kwh() if joint_routes else []
-    execution_phase = s.execution["initial_phase"] if s.execution else o.ev_phases
+    phase_clock = initial_ev_phase_clock(s) if exact_ev else None
+    execution_phase = phase_clock.phase if phase_clock else s.execution["initial_phase"] if s.execution else o.ev_phases
     execution_on = o.ev_power_kw > .1
     execution_waits: list[tuple[datetime, datetime]] = []
     initial_current = ((s.execution or {}).get("charger") or {}).get("current_a")
@@ -156,11 +156,6 @@ def validate(
     ramp_on = execution_on
     charger = (s.execution or {}).get("charger") or {}
     downward_at = instant(charger["last_downward_at"]) if charger.get("last_downward_at") else None
-    stopped_at = charger.get("stopped_since")
-    stopped_seconds = 0. if execution_on else (
-        max(0., (s.intervals[0].start - instant(stopped_at)).total_seconds()) if stopped_at is not None else RESTART_SECONDS
-    )
-    phase_stop_seconds = ACK_SECONDS + stopped_seconds if stopped_at is not None and not execution_on else 0.
     pending_current = (charger.get("pending") or {}).get("current")
     if pending_current and ramp_on:
         ramp_current = max(ramp_current, int(pending_current["value"]))
@@ -270,14 +265,16 @@ def validate(
             on = amps1 + amps3 > TOL
             phase = 3 if amps3 > TOL else 1 if on else execution_phase
             wait = 0.0
-            if on and phase != execution_phase:
-                carried = min(phase_stop_seconds, PHASE_STOP_FORECAST_SECONDS) if exact_ev else 0.
-                wait = phase_switch_seconds(s) - carried
+            seconds = (interval.end - interval.start).total_seconds()
+            if phase_clock is not None:
+                phase_clock, wait = phase_clock.advance(phase if on else 0, seconds)
+                execution_waits = [(interval.start, interval.start + timedelta(seconds=min(wait, seconds)))] if wait else []
+            elif on and phase != execution_phase:
+                wait = phase_switch_seconds(s)
             elif on and not execution_on:
-                prior_off = (stopped_seconds if exact_ev else
-                             s.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS)
+                prior_off = s.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS
                 wait = max(0, RESTART_SECONDS - prior_off)
-            if wait:
+            if wait and phase_clock is None:
                 check(not execution_waits or interval.start >= execution_waits[-1][1],
                       f"Overlapping EV transitions {t}")
                 execution_waits.append((interval.start, interval.start + timedelta(seconds=wait)))
@@ -286,8 +283,6 @@ def validate(
             fraction = max(0.0, 1 - lost / (interval.hours * 3600))
             check(not lost or on, f"EV transition request interrupted before readiness {t}")
             execution_phase, execution_on = phase, on
-            stopped_seconds = 0. if on else stopped_seconds + interval.hours * 3600
-            phase_stop_seconds = 0. if on else phase_stop_seconds + interval.hours * 3600
             expected_power *= fraction
             if protocol != 1:
                 if not exact_ev and on and (t == 0 or flows["one"][t - 1] + flows["three"][t - 1] < .5):

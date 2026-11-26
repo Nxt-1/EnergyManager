@@ -145,6 +145,7 @@ class JointModel:
         tight_ceilings: bool = False,
         joint_routes: bool = False,
         exact_ev_deadline: float | None = None,
+        ev_off_from: int | None = None,
     ) -> None:
         execution_protocol(snapshot)
         self.snapshot = snapshot
@@ -177,7 +178,7 @@ class JointModel:
         self.operations.update({index: 10.0 for index in restarts})
         if self.exact_ev:
             assert exact_ev_deadline is not None
-            add_ev_path(self, exact_ev_deadline)
+            add_ev_path(self, exact_ev_deadline, ev_off_from=ev_off_from)
         elif snapshot.execution is not None:
             self.add_execution_limits()
 
@@ -1211,6 +1212,7 @@ class JointModel:
         bounds: list[tuple[dict[int, float], float]] | None = None,
         on_candidate: Callable[[list[float]], None] | None = None,
         objective_abs_gap: float | None = None,
+        partial_warm: dict[int, float] | None = None,
     ) -> dict[str, Any]:
         before = monotonic()
         m = self.linear
@@ -1244,6 +1246,9 @@ class JointModel:
                 model.setSolution(len(integers), integers, np.rint(np.asarray(warm)[integers]))
             else:
                 model.setSolution(len(warm), np.arange(len(warm), dtype=np.int32), np.asarray(warm))
+        if partial_warm:
+            indexes = np.asarray(list(partial_warm), dtype=np.int32)
+            model.setSolution(len(indexes), indexes, np.asarray(list(partial_warm.values())))
         if on_candidate is not None:
             if not self.exact_ev:
                 raise ValueError("Native candidate streaming requires the EV command-path model")

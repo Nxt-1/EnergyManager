@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -22,7 +22,7 @@ from psycopg.rows import dict_row, tuple_row
 from . import __version__
 from .domain import Snapshot, encode, instant, json_data
 from .load_forecast import LoadSample
-from .store import STATE_UPSERT, StorageUnavailable, Store
+from .store import STATE_UPSERT, StorageUnavailable, Store, StoreConnection
 
 
 SCHEMA_VERSION = 1
@@ -221,40 +221,61 @@ class PostgresStore(Store):
         finally:
             connection.close()
 
-    def record(self, snapshot: Snapshot, result: dict[str, Any], disposition: str) -> None:
+    @contextmanager
+    def decision_writer(self, timeout: float) -> Iterator[PostgresSession]:
+        connection = PostgresSession(self._dsn, timeout)
+        try:
+            yield connection
+        finally:
+            connection.close()
+
+    def _record(
+        self, connection: StoreConnection, snapshot: Snapshot, result: dict[str, Any], disposition: str,
+        require_authority: Callable[[], None] | None = None,
+    ) -> None:
         decision = (
             result["id"], datetime.now(UTC), disposition, snapshot.digest, encode(snapshot), encode(result),
             EVIDENCE_VERSION, __version__,
         )
-        with self.connection:
-            if not self.connection.execute("SELECT 1 FROM forecasts WHERE id=?", (snapshot.forecast_id,)).fetchone():
+        if require_authority:
+            require_authority()
+        with connection:
+            if disposition == "accepted" and "activation" in result:
+                self.require_archived_candidate(connection, snapshot, result)
+            if not connection.execute("SELECT 1 FROM forecasts WHERE id=?", (snapshot.forecast_id,)).fetchone():
                 # Offline and legacy inputs can reach the planner without an independent issuance.
                 # This fallback labels exactly the forecast intervals frozen into that decision.
-                self._insert_forecast(self.connection, {
+                self._insert_forecast(connection, {
                     "revision": snapshot.forecast_id,
                     "issued_at": snapshot.forecast_at,
                     "provenance": snapshot.provenance,
                     "intervals": json_data(snapshot.intervals),
                     "source": "decision_snapshot",
                 })
-            recorded = self.connection.execute(
+            recorded = connection.execute(
                 "INSERT INTO decisions(id,at,disposition,digest,snapshot,result,evidence_version,producer_version) "
                 "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (id) DO NOTHING RETURNING id",
                 decision,
             ).fetchone()
             if not recorded:
-                previous = self.connection.execute(
+                previous = connection.execute(
                     "SELECT disposition,digest,result FROM decisions WHERE id=?", (result["id"],)
                 ).fetchone()
                 if previous != (disposition, snapshot.digest, decision[5]):
                     raise ValueError("Decision identity was reused for different evidence")
+                if require_authority:
+                    require_authority()
                 return
+            if require_authority:
+                require_authority()
             if disposition == "accepted":
-                self.connection.execute(
+                connection.execute(
                     "INSERT INTO accepted_decision VALUES (true,?) "
                     "ON CONFLICT(singleton) DO UPDATE SET decision_id=excluded.decision_id",
                     (result["id"],),
                 )
+            if require_authority:
+                require_authority()
 
     def record_forecast(self, forecast: dict[str, Any]) -> None:
         connection = PostgresSession(self._dsn, ARCHIVE_TIMEOUT)
@@ -264,7 +285,7 @@ class PostgresStore(Store):
             connection.close()
 
     @staticmethod
-    def _insert_forecast(connection: PostgresSession, forecast: dict[str, Any]) -> None:
+    def _insert_forecast(connection: StoreConnection, forecast: dict[str, Any]) -> None:
         connection.execute(
             "INSERT INTO forecasts VALUES (?,?,?,?::jsonb,?,?) ON CONFLICT (id) DO NOTHING",
             (forecast["revision"], instant(forecast["issued_at"]), forecast["provenance"],

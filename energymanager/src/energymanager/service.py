@@ -18,7 +18,7 @@ from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, PeakPermission, Policy, Snapshot, daily_goals, instant, json_data
 from .publication import admit
 from .ev_progress import EVProgress, progress_warning
-from .required_work import capture_required_work
+from .required_work import capture_required_work, close_required_work, credit_required_work
 from .execution import freeze_execution
 from .demo_plant import DemoPlant
 from .forecasts import demo_snapshot
@@ -34,6 +34,7 @@ from .trip_calendar import TripCalendar
 from .ev_faults import EVFaults
 from .daily_estimates import DailyEstimates
 from .plan_recovery import PlanRecovery
+from .planner import plan_joint_snapshot
 from .measurements import HousePowerMismatch
 from .live_peak import DirectPeak
 from .replanning import ReplanningEvidence
@@ -354,14 +355,21 @@ class Application:
             old = self.controller.deadline_execution.select(old, self.observation, at, self.ev_valid)
         reserve = self.controller.ess_reserve.snapshot(at, prepared.observation.ess_kwh,
                                                        prepared.capabilities.ess_automatic_kwh)
-        boundaries = (instant(reserve["solar_wait_until"]),) if reserve else ()
-        frozen = freeze_execution(prepared, old, charger, decision_boundaries=boundaries)
+        v5 = self.worker is not None and self.worker.calculate is plan_joint_snapshot
+        previous_work = self.required_work_reference or {}
+        boundaries = tuple(instant(item["reference_deadline"])
+                           for item in previous_work.get("origins", ())) if v5 else ()
+        if reserve:
+            boundaries += (instant(reserve["solar_wait_until"]),)
+        frozen = freeze_execution(prepared, old, charger, decision_boundaries=boundaries,
+                                  carry_ev_acknowledgements=v5)
         reference = capture_required_work(frozen, self.required_work_reference)
         self.save_required_work(reference)
-        if frozen.execution is not None and (reference or reserve):
+        open_reference = reference if reference and "closed_at" not in reference else None
+        if frozen.execution is not None and (open_reference or reserve):
             execution = dict(frozen.execution)
-            if reference:
-                execution["required_work_reference"] = reference
+            if open_reference:
+                execution["required_work_reference"] = open_reference
             if reserve:
                 execution["ess_reserve_recovery"] = reserve
             return replace(frozen, execution=execution)
@@ -720,12 +728,14 @@ class Application:
                 )
                 await self.reject_plan(result, errors)
                 continue
-            self.plan_recovery.stamp(result)
-            if not await self.record_decision(snapshot, result, "accepted"):
-                continue
-            if self.revision != snapshot.revision or (ha and
-                    (not ha.subscription.ready or ha.subscription.epoch != input_epoch
-                     or self.observation.quality != "measured")):
+            if result.get("planning_model") == "v5_joint":
+                if not await self.record_admission(snapshot, result, deadline, input_epoch, effective):
+                    continue
+            else:
+                self.plan_recovery.stamp(result)
+                if not await self.record_decision(snapshot, result, "accepted"):
+                    continue
+            if not self.admission_current(snapshot, input_epoch):
                 self.request_plan("acceptance_authority_changed")
                 continue
             self.plan_recovery.accepted(result)
@@ -764,6 +774,76 @@ class Application:
                             "day": result["intervals"][0]["start"][:10],
                         },
                     )
+
+    def admission_current(self, snapshot: Snapshot, input_epoch: int | None) -> bool:
+        ha = self.live_ha
+        return (not self.shutdown and self.revision == snapshot.revision and self.house_mismatch_since is None
+                and (ha is None or (ha.subscription.ready and ha.subscription.epoch == input_epoch
+                                   and self.observation.quality == "measured")))
+
+    async def record_admission(
+        self, snapshot: Snapshot, result: dict[str, Any], deadline: float, input_epoch: int | None,
+        effective: Snapshot | None = None,
+    ) -> bool:
+        """Give restart authority only after observing the candidate archive in time."""
+        request_id = self.planning_request_id
+
+        def current() -> bool:
+            return request_id == self.planning_request_id and self.admission_current(snapshot, input_epoch)
+
+        candidate = {**result, "id": uuid4().hex, "candidate_for": result["id"]}
+        writer = asyncio.create_task(asyncio.to_thread(
+            self.store.record_admission, snapshot, candidate, deadline, current,
+        ))
+        try:
+            done, _ = await asyncio.wait({writer}, timeout=max(0., deadline - monotonic()))
+            disposition = writer.result() if done else "expired"
+        except StorageUnavailable as exc:
+            self.status, self.error = "storage_unavailable", str(exc)
+            self.finish_planning("error")
+            self.request_plan("adoption_storage_unavailable")
+            await asyncio.sleep(5)
+            return False
+        finally:
+            if not writer.done():
+                writer.add_done_callback(self.finish_late_decision_write)
+        if disposition == "expired" or monotonic() >= deadline:
+            self.status, self.error = "planning_overrun", "Planning request expired while archiving its admission"
+            self.finish_planning("unresolved")
+            return False
+        if disposition == "rejected_stale":
+            self.request_plan("acceptance_authority_changed")
+            return False
+        at = self.now()
+        admitted, errors = admit(effective or snapshot, result, self.observation, at, previous_plan=self.accepted)
+        if errors or not current():
+            self.request_plan("acceptance_authority_changed")
+            return False
+        admitted["activation"] = {"candidate_id": candidate["id"], "request_id": request_id,
+                                  "authorized_at": at.isoformat()}
+        self.plan_recovery.stamp(admitted)
+        if monotonic() >= deadline:
+            self.status, self.error = "planning_overrun", "Planning request expired before activation authorization"
+            self.finish_planning("unresolved")
+            return False
+        try:
+            activated = await asyncio.to_thread(self.store.activate_admission, snapshot, admitted, current)
+        except StorageUnavailable:
+            # Only a matching, durably activated decision can resolve an unknown commit.
+            try:
+                saved = await asyncio.to_thread(self.store.decision, admitted["id"], separate_connection=True)
+            except (StorageUnavailable, TimeoutError):
+                saved = None
+            activated = bool(saved and saved["disposition"] == "accepted" and saved["result"] == admitted)
+        if not activated or not current():
+            self.request_plan("activation_unconfirmed")
+            return False
+        result.update(admitted)
+        return True
+
+    def finish_late_decision_write(self, writer: asyncio.Task[str]) -> None:
+        if not writer.cancelled() and (error := writer.exception()) is not None:
+            writer.get_loop().call_exception_handler({"message": "Checked decision archive failed", "exception": error})
 
     async def planning_overrun(self, snapshot: Snapshot, reason: str, result: dict[str, Any] | None = None) -> None:
         self.status, self.error = "planning_overrun", reason
@@ -1299,7 +1379,10 @@ class Application:
         if not live:
             self.store.event("observed", observation)
         if connection_known and not observation.connected:
-            self.save_required_work(None)
+            earned = credit_required_work(previous, self.required_work_reference)
+            self.save_required_work(close_required_work(earned, observation.at))
+        elif connection_known:
+            self.save_required_work(credit_required_work(observation, self.required_work_reference))
         if previous.connected != observation.connected:
             self.changed(
                 "reconnected" if observation.connected else "disconnected",

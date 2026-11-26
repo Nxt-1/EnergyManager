@@ -2,8 +2,10 @@
 
 import asyncio
 import os
+from contextlib import contextmanager
 from dataclasses import replace
 from multiprocessing import active_children
+from threading import Event
 from time import monotonic, sleep
 
 import pytest
@@ -14,7 +16,7 @@ from energymanager.domain import Snapshot, json_data
 from energymanager.execution import freeze_execution
 from energymanager.planner import plan_joint_snapshot, plan_snapshot
 from energymanager.service import Application
-from energymanager.store import Store
+from energymanager.store import StorageUnavailable, Store
 from energymanager.validation import validate
 from energymanager.web import create_web
 from energymanager.worker import PlanningOverrun, PlanningWorker
@@ -94,6 +96,139 @@ async def test_request_deadline_reaps_overrunning_worker_and_retains_accepted_pl
     assert not app.store.get("accepted")
     assert (await worker.run({}, lambda _: None))["synthetic"]
     assert worker.checked_candidate is None
+
+
+@pytest.mark.parametrize("after_commit", [False, True])
+async def test_late_candidate_archive_keeps_previous_durable_authority(tmp_path, monkeypatch, after_commit):
+    path = tmp_path / "deadline-archive.sqlite"
+    store = Store(path)
+    snapshot = tiny(hours=.25)
+    at = snapshot.intervals[0].start
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()})
+    checked = plan_joint_snapshot(json_data(snapshot))
+    assert checked["valid"]
+    previous = {**checked, "id": "previous"}
+    store.record(snapshot, previous, "accepted")
+    app = Application(store, snapshot=snapshot)
+    loop = asyncio.get_running_loop()
+    inserted, finished = asyncio.Event(), asyncio.Event()
+    release = Event()
+    original_writer = store.decision_writer
+    original_admission = store.record_admission
+    candidate_ids = []
+
+    @contextmanager
+    def stalled_writer(timeout):
+        with original_writer(timeout) as connection:
+            def stall_after_insert(operation):
+                if not after_commit and operation.startswith("INSERT INTO decisions") and not release.is_set():
+                    loop.call_soon_threadsafe(inserted.set)
+                    assert release.wait(4)
+            connection.set_trace_callback(stall_after_insert)
+            yield connection
+
+    def record(*args):
+        candidate_ids.append(args[1]["id"])
+        try:
+            disposition = original_admission(*args)
+            if after_commit:
+                assert disposition == "adoption_candidate"
+                loop.call_soon_threadsafe(inserted.set)
+                assert release.wait(4)
+            return disposition
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(store, "decision_writer", stalled_writer)
+    monkeypatch.setattr(store, "record_admission", record)
+    task = asyncio.create_task(app.record_admission(snapshot, checked, monotonic() + .4, None))
+    try:
+        await asyncio.wait_for(inserted.wait(), 1.)
+        assert not await asyncio.wait_for(task, 1.)
+        assert app.status == "planning_overrun"
+        assert not finished.is_set()
+        assert app.accepted["id"] == previous["id"]
+        assert store.get("accepted")["id"] == previous["id"]
+    finally:
+        release.set()
+        await asyncio.wait_for(finished.wait(), 4.)
+    store.close()
+    reopened = Store(path)
+    assert reopened.get("accepted")["id"] == previous["id"]
+    expired = reopened.decision(candidate_ids[0])
+    assert expired["disposition"] == ("adoption_candidate" if after_commit else "expired")
+    assert expired["result"] == {**checked, "id": candidate_ids[0], "candidate_for": checked["id"]}
+    reopened.close()
+
+
+@pytest.mark.parametrize("commits", [False, True])
+async def test_lost_activation_acknowledgement_can_recover_durable_authority(tmp_path, monkeypatch, commits):
+    path = tmp_path / "activation-ack.sqlite"
+    store = Store(path)
+    snapshot = tiny(hours=.25)
+    at = snapshot.intervals[0].start
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()},
+                                carry_ev_acknowledgements=True)
+    checked = plan_joint_snapshot(json_data(snapshot))
+    assert checked["valid"]
+    previous = {**checked, "id": "previous"}
+    store.record(snapshot, previous, "accepted")
+    app = Application(store, snapshot=snapshot)
+    activate = store.activate_admission
+    activity = []
+
+    def lost_ack(*args):
+        activity.append(args[1]["activation"])
+        if commits:
+            assert activate(*args)
+        raise StorageUnavailable("SYNTHETIC lost activation acknowledgement")
+
+    monkeypatch.setattr(store, "activate_admission", lost_ack)
+    assert await app.record_admission(snapshot, checked, monotonic() + 2., None) is commits
+    store.close()
+    reopened = Store(path)
+    accepted = reopened.get("accepted")
+    assert accepted == (checked if commits else previous)
+    staged = reopened.decision(activity[0]["candidate_id"])
+    assert staged["disposition"] == "adoption_candidate"
+    assert staged["result"]["candidate_for"] == checked["id"]
+    assert bool(reopened.decision(checked["id"])) is commits
+    if commits:
+        assert accepted["admission"]["passed"] and accepted["activation"] == activity[0]
+    reopened.close()
+
+
+async def test_superseded_generation_cannot_commit_activation(tmp_path, monkeypatch):
+    store = Store(tmp_path / "superseded-activation.sqlite")
+    snapshot = tiny(hours=.25)
+    at = snapshot.intervals[0].start
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()})
+    checked = plan_joint_snapshot(json_data(snapshot))
+    assert checked["valid"]
+    store.record(snapshot, {**checked, "id": "previous"}, "accepted")
+    app = Application(store, snapshot=snapshot)
+    loop = asyncio.get_running_loop()
+    authorizing = asyncio.Event()
+    release = Event()
+    activate = store.activate_admission
+
+    def stalled_activation(*args):
+        loop.call_soon_threadsafe(authorizing.set)
+        assert release.wait(4)
+        return activate(*args)
+
+    monkeypatch.setattr(store, "activate_admission", stalled_activation)
+    pending = asyncio.create_task(app.record_admission(snapshot, checked, monotonic() + 2., None))
+    try:
+        await asyncio.wait_for(authorizing.wait(), 1.)
+        app.request_plan("synthetic-replacement")
+    finally:
+        release.set()
+    assert not await asyncio.wait_for(pending, 2.)
+    assert store.get("accepted")["id"] == "previous"
+    assert store.decision(checked["id"]) is None
+    assert any(row["disposition"] == "adoption_candidate" for row in store.decisions())
+    store.close()
 
 
 @pytest.mark.parametrize("failure", ["error", "crash"])

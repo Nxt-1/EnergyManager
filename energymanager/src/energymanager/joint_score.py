@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 from .domain import instant
 from .execution import transition_trace
+from .required_work import required_envelope
 from .validation import accounting
 
 if TYPE_CHECKING:
@@ -33,6 +35,12 @@ class RequiredTranche:
     checkpoint: int
     previous_kwh: float
     cumulative_kwh: float
+    released_at: datetime
+    deadline: datetime
+
+    @property
+    def window_hours(self) -> float:
+        return (self.deadline - self.released_at).total_seconds() / 3600
 
 
 class JointScore:
@@ -52,7 +60,10 @@ class JointScore:
         self.initial_active = self.snapshot.intervals[0].available and (
             self.snapshot.observation.ev_power_kw > .1 or pending_phase)
         self.initial_seen = self.initial_active or self.entered_credit > TOL
-        self.tranches = self.required_tranches()
+        self.tranches = self.required_tranches(reference.get("tranches"))
+        origins = reference.get("origins")
+        self.normalization_kwh = (origins[-1]["through_kwh"] if origins else
+                                  self.tranches[-1].cumulative_kwh if self.tranches else 0.)
         self.care_caps = self.required_care_caps()
         self.objective = defaultdict(float, model.economic)
         self.add_interruptions(model)
@@ -60,25 +71,23 @@ class JointScore:
         self.add_care(model)
         self.coefficients = {column: coefficient * COST_SCALE for column, coefficient in self.objective.items()}
 
-    def required_tranches(self) -> list[RequiredTranche]:
+    def required_tranches(self, windows: list[dict] | None) -> list[RequiredTranche]:
         s = self.snapshot
-        withdrawals = [0.]
-        for interval in s.intervals:
-            withdrawals.append(withdrawals[-1] + interval.withdrawal_kwh)
-        known_until = next((t for t in range(len(s.intervals) + 1) if not s.ev_known_at(t)), len(s.intervals) + 1)
-        targets: dict[int, float] = {}
-        for goal in s.goals:
-            if s.intervals[0].start < goal.deadline <= s.intervals[-1].end:
-                k = s.checkpoint_index(goal.deadline)
-                if 0 < k < known_until:
-                    targets[k] = max(targets.get(k, 0.), goal.target(s.capabilities, s.policy))
+        if windows is not None:
+            tranches = []
+            for window in windows:
+                deadline = instant(window["reference_deadline"])
+                end = min(deadline, instant(window["deadline"]))
+                checkpoint = s.checkpoint_index(end)
+                if checkpoint:
+                    tranches.append(RequiredTranche(checkpoint, window["from_kwh"], window["through_kwh"],
+                                                     instant(window["released_at"]), deadline))
+            return tranches
         tranches = []
         previous = 0.
-        for k, target in sorted(targets.items()):
-            need = target + withdrawals[k] - self.entered_stock
-            if need > previous + TOL:
-                tranches.append(RequiredTranche(k, previous, need))
-                previous = need
+        for deadline, need in required_envelope(s, self.entered_stock):
+            tranches.append(RequiredTranche(s.checkpoint_index(deadline), previous, need, self.released_at, deadline))
+            previous = need
         return tranches
 
     def required_care_caps(self) -> list[float]:
@@ -125,13 +134,13 @@ class JointScore:
         if not self.tranches:
             return
         s, m = self.snapshot, model.linear
-        total = self.tranches[-1].cumulative_kwh
+        total = self.normalization_kwh
         big = s.capabilities.ev_capacity_kwh + self.entered_credit + sum(i.withdrawal_kwh for i in s.intervals)
         start = s.intervals[0].start
         powers = m.variables["grid_cumulative"], m.variables["non_grid_cumulative"]
         for tranche in self.tranches:
             deadline = s.intervals[tranche.checkpoint - 1].end
-            window_h = (deadline - self.released_at).total_seconds() / 3600
+            window_h = tranche.window_hours
             remaining_h = (deadline - start).total_seconds() / 3600
             already_credited = min(tranche.cumulative_kwh, self.entered_credit) - min(
                 tranche.previous_kwh, self.entered_credit)
@@ -205,9 +214,9 @@ class JointScore:
                 )
         readiness = 0.
         if self.tranches:
-            total = self.tranches[-1].cumulative_kwh
+            total = self.normalization_kwh
             for tranche in self.tranches:
-                window_h = (s.intervals[tranche.checkpoint - 1].end - self.released_at).total_seconds() / 3600
+                window_h = tranche.window_hours
                 cap = tranche.cumulative_kwh - tranche.previous_kwh
                 prior = min(cap, max(0., self.entered_credit - tranche.previous_kwh))
                 credits = [min(cap, max(0., kwh - tranche.previous_kwh)) - prior
@@ -234,10 +243,9 @@ class JointScore:
         horizon_start = s.intervals[0].start
         checkpoints = [(s.intervals[tranche.checkpoint - 1].end - horizon_start).total_seconds() / 3600
                        for tranche in self.tranches]
-        work_total = self.tranches[-1].cumulative_kwh if self.tranches else 0.
+        work_total = self.normalization_kwh
         care = readiness = 0.
         charged = self.entered_credit
-        pre_start_h = (horizon_start - self.released_at).total_seconds() / 3600
         for t, segments in enumerate(trace):
             stock = flows["ev_energy"][t]
             required = self.care_caps[t]
@@ -256,7 +264,9 @@ class JointScore:
                         end = min(hours, window_h - start_h, (tranche.cumulative_kwh - charged) / rate)
                         if end > begin:
                             lead_h = window_h - start_h - (begin + end) / 2
-                            readiness += rate * (end - begin) * lead_h / (work_total * (window_h + pre_start_h))
+                            # The modeled interval integral accrues only through
+                            # the earlier of the original and current deadline.
+                            readiness += rate * (end - begin) * lead_h / (work_total * tranche.window_hours)
                 if known:
                     if rate > TOL:
                         points = [stock, *(cut for cut in care_cuts if stock < cut < stock + change), stock + change]

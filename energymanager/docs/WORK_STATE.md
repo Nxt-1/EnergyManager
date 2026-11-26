@@ -106,23 +106,22 @@ or the referenced external checkpoint. Historical wording is not new authorizati
 - Scope is local implementation and offline verification of the whole package.
   Reference the current primary ARCHITECTURE and VERIFICATION documents. Release,
   migration and live device access are outside this task.
-- **Partial checkpoint, 26/11/2026.** The staged V5 primary solve has an EV
-  command path with partial-interval delivery, a carried ramp clock and
-  continuous stop time, grid-source checks, and independently audited
-  incumbents. The fake installation exercises the real worker, admission,
-  measured dispatch, archive and restart with V5 explicitly selected. The
-  runtime default still uses legacy calculation.
-- Measured EV work credit survives replanning and restart within a connected
-  episode. ESS grid refill preserves the measured-use solar deadline and
-  prioritizes early headroom after accounting for feasible solar. Offline
-  fixtures cover moving flexible required EV work and keeping immovable EV
-  deadlines. Stored-ESS export and reserve refill have measured allowances.
-- Acceptance still needs pending EV acknowledgement and target supersession
-  paths, revision-aware required tranches, timing-error and runtime evidence,
-  operational activation and the representative paired 4.7.4 comparison. The
-  legacy high-price running-task failure is traced to its rolling comparison
-  gate. See `runs/v5-stage3/path-refill-checkpoint.md` in the external workspace.
-  Keep this chat and worktree active.
+- **Partial checkpoint, 26/11/2026.** The staged V5 command path carries forecast
+  acknowledgement clocks and reconciles an already-sent selector even when the
+  target changes or stops. Revisions retain original required-work windows and
+  release new work separately. Known withdrawals add work, while an unobserved
+  trip return waits for fresh stock before opening its new segment.
+- Candidate storage and explicit activation are separate. The application must
+  observe the candidate commit and authorize it within the original deadline.
+  The activation record and startup recovery reference commit atomically.
+  Offline tests cover expiry on either side of the candidate commit, lost
+  activation acknowledgement, and supersession. The retained ARCH-008 cases
+  continue to exercise the PV window and both competing-load outcomes.
+- The six-case full-horizon comparison and follow-up timing runs are in the
+  external `runs/v5-stage3/window-activation-checkpoint.md` report. Full
+  acceptance is open for checked results on the unresolved long-horizon
+  cases and operational default selection. The runtime default still uses
+  the legacy planner. Keep this chat and worktree active.
 
 ## Registered chats
 
