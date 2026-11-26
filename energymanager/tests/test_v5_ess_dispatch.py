@@ -7,6 +7,7 @@ from datetime import timedelta
 import pytest
 
 from energymanager.control import FastControl
+from energymanager.ess_reserve import EssReserve
 from energymanager.domain import Capabilities, Snapshot, json_data
 from energymanager.live_peak import DirectPeak
 from energymanager.optimization import JointModel
@@ -133,3 +134,24 @@ def test_historical_capability_serialization_omits_new_fields_and_config_convert
     converted = installation_configuration({"capabilities": serialized})["capabilities"]
     assert "ess_min_kwh" not in converted
     assert converted["ess_automatic_soc_percent"] == converted["ess_lower_soc_percent"] == 20.
+
+def test_reserve_recovery_window_uses_first_measured_discharge_after_peak_request():
+    at = tiny(hours=.25).observation.at
+    reserve = EssReserve()
+    reserve.observe(at, 2.6, 2.8, .4)
+    assert reserve.snapshot(at, 2.6, 2.8) is None
+    reserve.requested(at, 15.)
+    reserve.observe(at, 2.6, 2.8, 0.)
+    assert reserve.snapshot(at, 2.6, 2.8) is None
+    response = at + timedelta(seconds=8)
+    reserve.observe(response, 2.55, 2.8, .4)
+    memo = reserve.snapshot(response, 2.55, 2.8)
+    assert memo["used_at"] == response.isoformat()
+    assert memo["measured_deficit_kwh"] == pytest.approx(.25)
+    restored = EssReserve(response)
+    later = at + timedelta(hours=1)
+    restored.requested(later, 15.)
+    restored.observe(later, 2.4, 2.8, .7)
+    assert restored.snapshot(later, 2.4, 2.8)["solar_wait_until"] == (response + timedelta(hours=3)).isoformat()
+    restored.observe(later, 2.8, 2.8, 0.)
+    assert restored.snapshot(later, 2.8, 2.8) is None

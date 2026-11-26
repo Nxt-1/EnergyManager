@@ -26,6 +26,7 @@ from .manual_planning import additional_instructions, advisory_context, completi
 from .running_task import phase_lock, review_running
 from .validation import TOL, accounting, rolling_comparison_errors, validate
 from .reservations import reservations
+from .reserve_refill import prioritize_refill
 from .session_attribution import attribute_ev_sessions
 
 
@@ -520,48 +521,115 @@ class Planner:
         budget = min(snapshot.policy.planning_budget_seconds, self.budget_seconds or float("inf"), 120.)
         self.deadline = min(self.started + budget, self.wall_deadline or float("inf"))
         compiled_at = monotonic()
-        model = JointModel(snapshot, optional=True, joint_routes=True)
+        try:
+            model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=self.deadline)
+        except TimeoutError as exc:
+            self.stages = [{"name": "joint_construction", "seconds": monotonic() - compiled_at}]
+            return self.failure(snapshot, "unresolved", str(exc))
         score = JointScore(model)
         self.stages = [{"name": "joint_construction", "seconds": monotonic() - compiled_at}]
-        if self.progress:
-            self.progress("joint_primary")
+        if model.exact_ev:
+            refill_blocker = prioritize_refill(model, self.deadline, self.stages)
+            if refill_blocker:
+                return self.failure(snapshot, "unresolved", refill_blocker)
         remaining = self.deadline - monotonic()
         if remaining <= .25:
             return self.failure(snapshot, "unresolved", "Joint model construction exhausted the request budget")
-        result = model.run(remaining - .25, objective=score.coefficients)
+        p, o = snapshot.policy, snapshot.observation
+        peak_baselines = max(p.billing_floor_kw, o.monthly_peak_kw) + (len(model.months) - 1) * p.billing_floor_kw
+        starting_stock = (o.ess_kwh - snapshot.ess_stock_origin_kwh) * p.ess_value_eur_kwh
+        if snapshot.ev_known_at(0):
+            starting_stock += o.ev_kwh * p.ev_value_eur_kwh
+        fixed_score = starting_stock - peak_baselines * p.capacity_eur_kw_month + score.readiness_offset_eur
+        best_objective = float("inf")
+        best_checked: dict[str, Any] | None = None
+
+        def agrees_with_native(values: list[float], evaluated: float) -> bool:
+            return abs(evaluated - (model.value(score.coefficients, values) / COST_SCALE + fixed_score)) <= 1e-5
+
+        def retain(values: list[float], *, seed: bool = False) -> None:
+            nonlocal best_checked, best_objective
+            if monotonic() >= self.deadline:
+                return
+            flows = {name: [max(0., values[column]) for column in columns]
+                     for name, columns in model.linear.variables.items() if not name.startswith("quarter_")}
+            if validate(snapshot, flows, joint_routes=True, exact_ev=True):
+                return
+            evaluated = score.evaluate(flows)
+            objective = evaluated["objective_eur"]
+            if not seed and not agrees_with_native(values, objective):
+                return
+            if monotonic() >= self.deadline or objective >= best_objective - 1e-9:
+                return
+            best_objective = objective
+            best_checked = {"values": values, "flows": flows}
+            if self.on_checked is None:
+                return
+            witness = self.failure(snapshot, "checked_joint_incumbent", "Required goals and timed joint path verified")
+            witness.update(input_digest=snapshot.digest, flows=flows, summary=accounting(snapshot, flows),
+                           joint_objective=evaluated,
+                           validation={"passed": True, "scope": "joint_feasibility_seed" if seed else "joint_primary_incumbent"})
+            if monotonic() < self.deadline:
+                self.on_checked(witness)
+
+        warm = None
+        if model.exact_ev and (snapshot.execution or {}).get("running_task"):
+            if self.progress:
+                self.progress("joint_feasibility_seed")
+            seed = model.run(min(12., remaining * .255), objective={})
+            self.stages.append({"name": "joint_feasibility_seed",
+                                **{key: value for key, value in seed.items() if key not in ("flows", "values")}})
+            if seed["feasible"]:
+                retain(seed["values"], seed=True)
+                if best_checked is not None:
+                    warm = seed["values"]
+        remaining = self.deadline - monotonic() - .25
+        if remaining <= 0.:
+            return self.failure(snapshot, "unresolved", "Feasibility search exhausted the joint request budget")
+        if self.progress:
+            self.progress("joint_primary")
+        result = model.run(remaining, objective=score.coefficients, warm=warm,
+                           on_candidate=retain if model.exact_ev else None)
         self.stages.append({"name": "joint_primary",
                             **{key: value for key, value in result.items() if key not in ("flows", "values")}})
-        if not result["feasible"]:
+        if not result["feasible"] and best_checked is None:
             return self.failure(snapshot, "unresolved", "Restricted joint search returned no checked incumbent")
-        flows = result["flows"]
         audited_at = monotonic()
-        errors = validate(snapshot, flows, joint_routes=True)
+        errors = validate(snapshot, result["flows"], joint_routes=True, exact_ev=model.exact_ev) if result["feasible"] else []
+        final_score = float("inf")
+        if result["feasible"] and not errors:
+            score_eur = score.evaluate(result["flows"])["objective_eur"]
+            if agrees_with_native(result["values"], score_eur):
+                final_score = score_eur
+            else:
+                errors = ["Solver score disagrees with the trajectory score"]
+                self.stages.append({"name": "joint_primary_score_check", "errors": errors})
+        if best_checked is not None and final_score > best_objective + 1e-9:
+            result.update(best_checked, feasible=True, status="Checked joint incumbent retained", gap=None)
+            errors = []
+            self.stages.append({"name": "joint_checked_fallback"})
         self.stages.append({"name": "joint_validation", "seconds": monotonic() - audited_at, "errors": errors})
         if errors:
             return self.failure(snapshot, "invalid_solution", "; ".join(errors))
+        flows = result["flows"]
         evaluated = score.evaluate(flows)
-        event_score = score.audit_timing(flows)
-        model_score = model.value(score.coefficients, result["values"]) / COST_SCALE
-        financials = accounting(snapshot, flows)
-        p, o = snapshot.policy, snapshot.observation
-        peak_baselines = max(p.billing_floor_kw, o.monthly_peak_kw) + (len(model.months) - 1) * p.billing_floor_kw
-        fixed_finance = financials["stored_start_eur"] - peak_baselines * p.capacity_eur_kw_month
-        if abs(evaluated["objective_eur"] - (model_score + fixed_finance)) > 1e-5:
-            return self.failure(snapshot, "invalid_solution", "Solver score disagrees with the trajectory score")
+        event_score = score.audit_timing(flows, full_intervals=model.exact_ev)
         native_bound = result["bound"]
-        candidate = {
-            "id": uuid4().hex, "snapshot_id": snapshot.id, "revision": snapshot.revision,
-            "valid": True, "status": result["status"], "summary": financials, "stages": self.stages,
-            "flows": flows, "input_digest": snapshot.digest, "intervals": json_data(snapshot.intervals),
-            "ess_stock_origin_kwh": snapshot.ess_stock_origin_kwh, "seconds": monotonic() - self.started,
-        }
+        bound = native_bound / COST_SCALE + fixed_score if native_bound is not None else None
+        candidate = self.output(snapshot, snapshot, result, None, {}, [], [])
+        candidate["planning_model"] = "v5_joint" if model.exact_ev else "v5_offline"
+        candidate["ev_meter_ceiling_kwh"] = snapshot.metered_ev_ceilings_kwh()
         candidate["joint_objective"] = {
-            **evaluated, **event_score, "protocol_model": "existing joint model with fixed-profile transition correction",
+            **evaluated, **event_score,
+            "protocol_model": "interval command path with committed forecast waits" if model.exact_ev else "historical",
             "solver_cost_scale": COST_SCALE,
             "quadrature": "interval endpoint trapezoids for required credit and battery care",
-            "readiness_scope": "current snapshot known-state envelope",
-            "bound_eur": native_bound / COST_SCALE + fixed_finance if native_bound is not None else None,
-            "gap": result["gap"], "status": result["status"],
+            "readiness_scope": "observed connection episode",
+            "original_work_release": score.released_at.isoformat(),
+            "credited_before_snapshot_kwh": score.entered_credit,
+            "bound_eur": bound,
+            "gap_eur": max(0., evaluated["objective_eur"] - bound) if bound is not None else None,
+            "native_relative_gap": result["gap"], "status": result["status"],
         }
         if monotonic() >= self.deadline:
             return self.failure(snapshot, "unresolved", "Checked joint candidate exceeded the request budget")
@@ -1400,7 +1468,7 @@ class Planner:
         original: Snapshot,
         s: Snapshot,
         result: dict[str, Any],
-        reference: dict[str, Any],
+        reference: dict[str, Any] | None,
         service: dict[str, float],
         reasons: list[dict[str, Any]],
         exceptional: list[tuple[int, int]],
@@ -1463,7 +1531,8 @@ class Planner:
                         "start": s.intervals[left].start.isoformat(),
                         "end": s.intervals[t - 1].end.isoformat(),
                         "energy_kwh": sum(
-                            (flows["pv_ev"][k] + flows["grid_ev"][k] + flows["solar_dis_ev"][k])
+                            sum(flows[name][k] for name in ("pv_ev", "grid_ev", "solar_dis_ev", "grid_dis_ev")
+                                if name in flows)
                             * s.intervals[k].hours
                             * s.capabilities.ev_efficiency
                             for k in range(left, t)
@@ -1474,11 +1543,11 @@ class Planner:
                 )
                 left = None
         attribute_ev_sessions(s, flows, sessions)
-        extra = max(0.0, flows["ev_energy"][-1] - reference["flows"]["ev_energy"][-1])
+        extra = max(0.0, flows["ev_energy"][-1] - reference["flows"]["ev_energy"][-1]) if reference else 0.
         conditional_tasks: list[dict[str, Any]] = []
         remaining_optional = extra
         for session in sessions:
-            if remaining_optional <= TOL:
+            if reference is None or remaining_optional <= TOL:
                 break
             slots = [
                 t
@@ -1535,7 +1604,8 @@ class Planner:
                 else 0
             )
             outgoing = (
-                sum(flows[name][t] for name in ("solar_dis_ev", "solar_dis_house", "grid_dis_house"))
+                sum(flows[name][t] for name in ("solar_dis_ev", "solar_dis_house", "grid_dis_house", "grid_dis_ev",
+                                                "solar_dis_export", "grid_dis_export") if name in flows)
                 / s.capabilities.ac_discharge_efficiency
                 if t < len(s.intervals)
                 else 0
@@ -1556,7 +1626,8 @@ class Planner:
                                 + flows["dc_store"][k] * s.capabilities.dc_efficiency
                                 - sum(
                                     flows[name][k]
-                                    for name in ("solar_dis_ev", "solar_dis_house", "grid_dis_house")
+                                    for name in ("solar_dis_ev", "solar_dis_house", "grid_dis_house", "grid_dis_ev",
+                                                 "solar_dis_export", "grid_dis_export") if name in flows
                                 )
                                 / s.capabilities.ac_discharge_efficiency
                             )
@@ -1631,8 +1702,6 @@ class Planner:
             "execution": json_data(s.execution),
             "peak_permissions": json_data(s.peak_permissions),
             "summary": summary,
-            "reference_summary": accounting(s, reference["flows"]),
-            "reference_flows": reference["flows"],
             "reasons": reasons,
             "service": service,
             "exceptional_windows": exceptional,
@@ -1641,9 +1710,13 @@ class Planner:
             "input_digest": original.digest,
             "effective_snapshot": json_data(s) if s != original else None,
         }
+        if reference is not None:
+            output["reference_summary"] = accounting(s, reference["flows"])
+            output["reference_flows"] = reference["flows"]
         if s.execution is not None:
-            trace = transition_trace(s, flows["amps_one"], flows["amps_three"], flows["ev_energy"])
-            powers = transition_power(s, flows["amps_one"], flows["amps_three"], flows["ev_energy"])
+            endpoints = flows["ev_energy"] if reference is not None else None
+            trace = transition_trace(s, flows["amps_one"], flows["amps_three"], endpoints, continuous_off=reference is None)
+            powers = transition_power(s, flows["amps_one"], flows["amps_three"], endpoints, continuous_off=reference is None)
             output["execution_transition"] = {
                 "protocol": execution_protocol(s),
                 "kind": "historical_calculation_replay" if execution_protocol(s) == 1 else "calculated_transition_forecast",
@@ -1666,3 +1739,10 @@ def plan_snapshot(data: dict[str, Any], progress: Callable[[str], None] | None =
                   on_checked: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Spawn-safe worker entry point; imports no HA client or controller."""
     return Planner(progress, wall_deadline=wall_deadline, on_checked=on_checked).plan(Snapshot.from_dict(data))
+
+
+def plan_joint_snapshot(data: dict[str, Any], progress: Callable[[str], None] | None = None, *,
+                        wall_deadline: float | None = None,
+                        on_checked: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
+    """Spawn-safe V5 planning entry point for staged application verification."""
+    return Planner(progress, wall_deadline=wall_deadline, on_checked=on_checked).plan_joint(Snapshot.from_dict(data))

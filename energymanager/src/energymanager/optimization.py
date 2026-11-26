@@ -17,6 +17,7 @@ import numpy as np
 
 from .appliance_plan import CycleCurve, starts_for
 from .domain import Snapshot
+from .ev_path import add_ev_path
 from .execution import RESTART_SECONDS, execution_protocol, phase_switch_seconds, transition_power, transition_trace
 from .validation import TOL
 
@@ -143,10 +144,12 @@ class JointModel:
         ev_total_limit: float | None = None,
         tight_ceilings: bool = False,
         joint_routes: bool = False,
+        exact_ev_deadline: float | None = None,
     ) -> None:
         execution_protocol(snapshot)
         self.snapshot = snapshot
         self.joint_routes = joint_routes
+        self.exact_ev = exact_ev_deadline is not None and execution_protocol(snapshot) == 2
         self.ess_ev_sources = ("solar_dis_ev", "grid_dis_ev") if joint_routes else ("solar_dis_ev",)
         self.ess_export_sources = ("solar_dis_export", "grid_dis_export") if joint_routes else ()
         self.ev_sources = ("pv_ev", "grid_ev", *self.ess_ev_sources)
@@ -172,7 +175,10 @@ class JointModel:
         self.linear.variable("phase_setting", len(snapshot.intervals), 1, integer=snapshot.execution is not None)
         restarts = self.linear.variable("phase_restart", len(snapshot.intervals), 1)
         self.operations.update({index: 10.0 for index in restarts})
-        if snapshot.execution is not None:
+        if self.exact_ev:
+            assert exact_ev_deadline is not None
+            add_ev_path(self, exact_ev_deadline)
+        elif snapshot.execution is not None:
             self.add_execution_limits()
 
     def build(self, ceilings: list[float] | None, grid_ess: bool, ev_total_limit: float | None) -> None:
@@ -199,6 +205,10 @@ class JointModel:
         if self.joint_routes:
             for name in ("grid_dis_ev", *self.ess_export_sources):
                 m.variable(name, n, c.ac_discharge_kw)
+        if self.joint_routes:
+            m.variable("induced_grid_ev", n, c.grid_connection_kw)
+            m.variable("grid_ev_allocation_mode", n, 1, integer=True)
+            m.variable("grid_ev_purchase_mode", n, 1, integer=True)
         ev = m.variable("ev_energy", n + 1, s.ev_ceiling_kwh)
         solar = m.variable("ess_solar", n + 1, c.ess_capacity_kwh - s.ess_stock_origin_kwh)
         grid = m.variable("ess_grid", n + 1, c.ess_capacity_kwh - s.ess_stock_origin_kwh)
@@ -270,6 +280,7 @@ class JointModel:
                             -i.pv_ac_kw>max(p.billing_floor_kw,o.monthly_peak_kw
                             if i.start.astimezone(ZoneInfo(p.timezone)).strftime("%Y-%m")==initial_month else 0)]
         service_deadlines = sorted(g.deadline for g in s.goals) if grid_ess else []
+        meter_ceilings = s.metered_ev_ceilings_kwh() if self.joint_routes else []
         for t, interval in enumerate(s.intervals):
             dt = interval.hours
 
@@ -382,6 +393,20 @@ class JointModel:
                     (get("grid_ev"), -dt * c.ev_efficiency),
                 ]
             )
+            if self.joint_routes:
+                induced, choose = get("induced_grid_ev"), get("grid_ev_allocation_mode")
+                # Attribution of AC PV diverted to the EV while the household imports.
+                pv, house = get("pv_ev"), get("grid_house")
+                m.row([(induced, 1), (pv, -1)], upper=0.)
+                m.row([(induced, 1), (house, -1)], upper=0.)
+                m.row([(induced, 1), (pv, -1), (choose, m.upper[pv])], lower=0.)
+                m.row([(induced, 1), (house, -1), (choose, -m.upper[house])], lower=-m.upper[house])
+                purchase = get("grid_ev_purchase_mode")
+                metered_ev = [(get("grid_ev"), 1.), (induced, 1.)]
+                m.row(metered_ev + [(purchase, -c.grid_connection_kw)], upper=0.)
+                big = c.ev_capacity_kwh
+                m.row([(column, coef * dt * c.ev_efficiency) for column, coef in metered_ev]
+                      + [(ev[t], 1.), (purchase, big)], upper=meter_ceilings[t] + big)
             if ceilings:
                 # This restricts new charging; an initially high SoC does not force discharge.
                 inactive_headroom = max(0.0, c.ev_capacity_kwh - ceilings[t])
@@ -517,25 +542,9 @@ class JointModel:
             else:
                 cap = energy_need + rounding if energy_need > 1e-7 else 0.0
                 m.row(delivered, upper=cap if ev_total_limit is None else ev_total_limit)
-        # A witness makes the maximum causal deficit exact, preventing source-label laundering.
-        witness = m.variable("causal_witness", len(deficits) + 1, 1, integer=True)
-        m.equality([(index, 1) for index in witness], 1)
-        big = max(1.0, c.ev_capacity_kwh + total_withdrawal + energy_need)
-        m.row([(v["grid_cumulative"][-1], 1), (witness[0], big)], upper=big)
-        for j, (k, deficit) in enumerate(deficits):
-            shortfall_index = deficit_slacks[j]
-            shortfall_terms: list[tuple[int, float]] = (
-                [(shortfall_index, 1.0)] if shortfall_index is not None else []
-            )
-            m.row(
-                [(v["grid_cumulative"][-1], 1), (v["non_grid_cumulative"][k], 1), (witness[j + 1], big)]
-                + shortfall_terms,
-                upper=deficit + big + rounding,
-            )
-            m.row(
-                [(v["non_grid_cumulative"][k], 1), (witness[j + 1], big)] + shortfall_terms,
-                upper=deficit + big - TOL - 1e-6,
-            )
+        if not self.joint_routes:
+            self.add_causal_purchase_limits(deficits, deficit_slacks, total_withdrawal, energy_need, rounding)
+
         zone = ZoneInfo(p.timezone)
         for quarter_key, slots in self.quarters.items():
             first = s.intervals[slots[0]]
@@ -579,9 +588,10 @@ class JointModel:
                     m.row(terms+[(index,big_quarter) for index in dwelling],upper=ceiling*.25-prefix+big_quarter)
             for resource in ("grid_ev", "grid_store"):
                 controlled = m.variable(f"quarter_control_{resource}_{quarter_key}", 1, 1, integer=True)[0]
+                meter_sources = (resource, "induced_grid_ev") if self.joint_routes and resource == "grid_ev" else (resource,)
                 m.row(
-                    [(v[resource][t], s.intervals[t].hours) for t in slots] + [(controlled, -big_quarter)],
-                    upper=0,
+                    [(v[name][t], s.intervals[t].hours) for t in slots for name in meter_sources]
+                    + [(controlled, -big_quarter)], upper=0.,
                 )
                 if self.joint_routes and resource == "grid_store":
                     # PV can supply storage while the house imports. This
@@ -642,6 +652,32 @@ class JointModel:
                 )
         self.economic = dict(self.economic)
         self.cash = dict(self.cash)
+
+    def add_causal_purchase_limits(
+        self, deficits: list[tuple[int, float]], deficit_slacks: list[int | None],
+        total_withdrawal: float, energy_need: float, rounding: float,
+    ) -> None:
+        """Retain the released required-only direct grid purchase rules for replay."""
+        m, c = self.linear, self.snapshot.capabilities
+        v = m.variables
+        witness = m.variable("causal_witness", len(deficits) + 1, 1, integer=True)
+        m.equality([(index, 1) for index in witness], 1)
+        big = max(1.0, c.ev_capacity_kwh + total_withdrawal + energy_need)
+        m.row([(v["grid_cumulative"][-1], 1), (witness[0], big)], upper=big)
+        for j, (k, deficit) in enumerate(deficits):
+            shortfall_index = deficit_slacks[j]
+            shortfall_terms: list[tuple[int, float]] = (
+                [(shortfall_index, 1.0)] if shortfall_index is not None else []
+            )
+            m.row(
+                [(v["grid_cumulative"][-1], 1), (v["non_grid_cumulative"][k], 1), (witness[j + 1], big)]
+                + shortfall_terms,
+                upper=deficit + big + rounding,
+            )
+            m.row(
+                [(v["non_grid_cumulative"][k], 1), (witness[j + 1], big)] + shortfall_terms,
+                upper=deficit + big - TOL - 1e-6,
+            )
 
     def add_optional_peak_limits(self, reference: dict[str, list[float]]) -> None:
         s, m = self.snapshot, self.linear
@@ -1173,6 +1209,8 @@ class JointModel:
         objective: dict[int, float] | None = None,
         warm: list[float] | None = None,
         bounds: list[tuple[dict[int, float], float]] | None = None,
+        on_candidate: Callable[[list[float]], None] | None = None,
+        objective_abs_gap: float | None = None,
     ) -> dict[str, Any]:
         before = monotonic()
         m = self.linear
@@ -1191,14 +1229,25 @@ class JointModel:
         for index, value in (objective if objective is not None else self.economic).items():
             m.cost[index] = value
         model = m.solver()
-        fixed_template = self.fixed_transition_values()
+        if objective_abs_gap is not None:
+            model.setOptionValue("mip_rel_gap", 0.)
+            model.setOptionValue("mip_abs_gap", objective_abs_gap)
+        fixed_template = self.fixed_transition_values() if not self.exact_ev else None
         if fixed_template is not None:
             self.reconcile_transition(model, fixed_template, seconds - (monotonic() - before), solve=False)
         if objective is not None and any(index in objective for index in m.variables["start"]):
             model.setOptionValue("mip_heuristic_effort", 0.5)
         if warm:
             warm = self.canonical_values(warm)
-            model.setSolution(len(warm), np.arange(len(warm), dtype=np.int32), np.asarray(warm))
+            if self.exact_ev:
+                integers = np.asarray(m.integer, dtype=np.int32)
+                model.setSolution(len(integers), integers, np.rint(np.asarray(warm)[integers]))
+            else:
+                model.setSolution(len(warm), np.arange(len(warm), dtype=np.int32), np.asarray(warm))
+        if on_candidate is not None:
+            if not self.exact_ev:
+                raise ValueError("Native candidate streaming requires the EV command-path model")
+            model.cbMipImprovingSolution.subscribe(lambda event: on_candidate(list(event.data_out.mip_solution)))
         model.setOptionValue("time_limit", max(0.001, seconds - (monotonic() - before)))
         native_at = monotonic()
         model.run()
@@ -1231,7 +1280,7 @@ class JointModel:
                           transition_scope="fixed integer profile; joint source/stock/peak reallocation")
         if feasible:
             proposed = list(model.getSolution().col_value)
-            if self.snapshot.execution is not None and execution_protocol(self.snapshot) != 1 and fixed_template is None:
+            if self.snapshot.execution is not None and not self.exact_ev and execution_protocol(self.snapshot) != 1 and fixed_template is None:
                 _, corrections = self.execution_corrections(proposed)
                 trace = transition_trace(self.snapshot,
                     [proposed[i] for i in m.variables["amps_one"]], [proposed[i] for i in m.variables["amps_three"]],

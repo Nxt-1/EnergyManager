@@ -324,6 +324,16 @@ class Snapshot:
     def ev_known_at(self, index: int) -> bool:
         return self.observation.ev_state_known and (index == 0 or self.intervals[index - 1].ev_state_known)
 
+    def metered_ev_ceilings_kwh(self) -> list[float]:
+        """Direct EV imports above normal are scoped to outstanding required service."""
+        normal = self.capabilities.ev_capacity_kwh * self.policy.normal_soc_percent / 100
+        grants = [(goal.earliest, goal.deadline, goal.target(self.capabilities, self.policy))
+                  for goal in self.goals if self.intervals[0].start < goal.deadline <= self.intervals[-1].end
+                  and self.ev_known_at(self.checkpoint_index(goal.deadline))]
+        return [max([normal] + [target for earliest, deadline, target in grants
+                               if interval.start < deadline and (earliest is None or earliest <= interval.start)])
+                for interval in self.intervals]
+
     def ev_commitment(self, index: int) -> tuple[float, int] | None:
         at = self.intervals[index].start
         manual = (self.observation.ev_progress or {}).get("manual") or {}

@@ -160,7 +160,7 @@ class LivePeak:
                 f = plan["flows"]
                 net += max(0.0, f["grid_store"][t])
                 ev = 0 if not ev_controllable else requested_ev if t == position else sum(f[name][t] for name in
-                                                            ("grid_ev", "pv_ev", "solar_dis_ev"))
+                                                            ("grid_ev", "pv_ev", "solar_dis_ev", "grid_dis_ev") if name in f)
                 shape.append(((right - left).total_seconds() / 3600, net, max(0.0, ev)))
         covered = sum(row[0] for row in shape)
         if covered < hours - 1e-9:

@@ -17,8 +17,10 @@ from energymanager.control import GuardedActuator
 from energymanager.domain import Interval, Policy, Snapshot, instant
 from energymanager.graph_history import graph_values
 from energymanager.measurements import MeasurementOptions
+from energymanager.planner import plan_joint_snapshot
 from energymanager.service import Application
 from energymanager.store import Store
+from energymanager.worker import PlanningWorker
 
 
 async def eventual(predicate, seconds=4):
@@ -140,7 +142,8 @@ async def installation(tmp_path, unused_tcp_port):
             store.close()
 
 
-async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation):
+@pytest.mark.parametrize("v5", [False, True])
+async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation, v5):
     app, ha, _, _, events, calls, _, push = installation
     await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
     events["release"].set()
@@ -158,10 +161,13 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
                                .6, 0., 0.) for t in range(2))
     app.snapshot = Snapshot("synthetic-push-to-ess", app.revision, app.observation, origin, "synthetic-flat",
                             intervals, (), app.snapshot.capabilities, app.policy)
+    if v5:
+        app.worker = PlanningWorker(plan_joint_snapshot)
     app.planning = asyncio.create_task(Application.planning_loop(app))
     app.request_plan("synthetic_initial")
     accepted = await eventual(lambda: app.accepted, 12)
     assert accepted["valid"] and accepted["admission"]["passed"]
+    assert (accepted.get("planning_model") == "v5_joint") is v5
     assert instant(accepted["adopted_at"]) >= origin and "execution_handover" not in accepted
     decision = app.store.decision(accepted["id"])
     assert decision["snapshot"]["observation"]["house_kw"] == pytest.approx(.6)

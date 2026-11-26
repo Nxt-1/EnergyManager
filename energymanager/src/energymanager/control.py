@@ -15,6 +15,7 @@ from .deadline_execution import DeadlineExecution, required_energy
 from .goe import GoEReadings, GoEControl, RESUME_DELAY_SECONDS
 from .execution import requested_mode
 from .ess_delivery import EssDelivery
+from .ess_reserve import EssReserve
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,8 @@ class FastControl:
         self.appliance_peak_limit: float | None = None
         self.peak = LivePeak(capabilities, policy)
         self.ess_delivery = EssDelivery()
+        self.ess_export_delivery = EssDelivery()
+        self.ess_reserve = EssReserve()
         self.deadline_execution = DeadlineExecution()
         self.ev_task = {**task, "execution_key": tuple(task["execution_key"])} if task else None
         self.peak_evidence: dict[str, Any] = {}
@@ -88,6 +91,15 @@ class FastControl:
         elif fresh and not require_direct:
             measured_ess_kw = o.ess_power_kw
         self.ess_delivery.observe(at, measured_ess_kw, p.measurement_max_age_seconds)
+        if direct and measured_ess_kw is not None:
+            self.ess_reserve.observe(at, direct.ess_kwh, c.ess_automatic_kwh,
+                                     max(0., measured_ess_kw - direct.pv_dc_kw * c.ac_discharge_efficiency))
+        measured_export_kw = None
+        if fresh and measured_ess_kw is not None:
+            residual = max(0., o.house_kw + max(0., o.ev_power_kw) - o.pv_ac_kw)
+            # Only converter output beyond local demand can count toward export.
+            measured_export_kw = max(0., measured_ess_kw - residual - o.pv_dc_kw * c.ac_discharge_efficiency)
+        self.ess_export_delivery.observe(at, measured_export_kw, p.measurement_max_age_seconds)
         if require_direct and (direct is None or not fresh):
             self.last_ev_kw = 0.0
             if direct is None:
@@ -104,6 +116,8 @@ class FastControl:
             discharge, target = self.peak.reserve(at, None, None, baseline, baseline, direct, 0., 0., 0., support)
             self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": prefix,
                                   "import_kw": direct.import_kw, "protection_target_kw": target}
+            if discharge:
+                self.ess_reserve.requested(at, p.measurement_max_age_seconds)
             return Command(generation, None, at, 0, discharge or 0., o.ev_phases, 0, target,
                            "Direct P1 peak protection while household inputs are uncertain")
         if not fresh:
@@ -130,7 +144,8 @@ class FastControl:
             if plan
             else None
         )
-        planned_ev = planned_ess = 0.0
+        joint = bool(plan and plan.get("planning_model") == "v5_joint")
+        planned_ev = planned_ess = planned_export = export_request = 0.0
         floor = c.ess_automatic_kwh
         phases = o.ev_phases
         conditional = False
@@ -169,8 +184,12 @@ class FastControl:
                 )
                 - 0.02
             ]
+            ev_sources = ("pv_ev", "grid_ev", "solar_dis_ev", "grid_dis_ev") if joint else (
+                "pv_ev", "grid_ev", "solar_dis_ev")
+            metered_ev = f["grid_ev"][position] + (f["induced_grid_ev"][position] if joint else 0.)
+            planned_export = sum(f[name][position] for name in ("solar_dis_export", "grid_dis_export")) if joint else 0.
             planned_ev = (
-                (f["pv_ev"][position] + f["grid_ev"][position] + f["solar_dis_ev"][position])
+                sum(f[name][position] for name in ev_sources)
                 if ev_valid
                 else 0
             )
@@ -179,6 +198,7 @@ class FastControl:
                     f["solar_dis_ev"][position]
                     + f["solar_dis_house"][position]
                     + f["grid_dis_house"][position]
+                    + (f["grid_dis_ev"][position] + planned_export if joint else 0.)
                     + f["dc_invert"][position] * c.ac_discharge_efficiency
                     - f["pv_store"][position]
                     - f["grid_store"][position]
@@ -221,7 +241,7 @@ class FastControl:
                 while task_end + 1 < len(plan["intervals"]) and (
                     f["one"][task_end + 1] + f["three"][task_end + 1] > .5
                     if plan.get("execution") else sum(f[name][task_end + 1]
-                    for name in ("pv_ev", "grid_ev", "solar_dis_ev")) > 1e-5):
+                    for name in ev_sources) > 1e-5):
                     task_end += 1
                 target = f["ev_energy"][task_end + 1]
                 end_at = plan["intervals"][task_end]["end"]
@@ -236,14 +256,16 @@ class FastControl:
                 if self.deadline_execution.active:
                     target = min(target, required_energy(plan["deadline_guard"], at))
                 source_slot = position
-                if plan.get("execution") and sum(f[name][position] for name in ("pv_ev", "grid_ev", "solar_dis_ev")) < 1e-6:
+                if plan.get("execution") and sum(f[name][position] for name in ev_sources) < 1e-6:
                     source_slot = next((t for t in range(position, task_end + 1)
-                        if sum(f[name][t] for name in ("pv_ev", "grid_ev", "solar_dis_ev")) > 1e-6), position)
-                grid_requested = f["grid_ev"][source_slot] > 1e-5
+                        if sum(f[name][t] for name in ev_sources) > 1e-6), position)
+                grid_requested = (f["grid_ev"][source_slot]
+                                  + (f["induced_grid_ev"][source_slot] if joint else 0.)) > 1e-5
                 self.ev_task = {"plan_id": plan["id"], "execution_key": execution_key,
                                 "target": target, "deadline": expiry, "scheduled_end": end_at,
                                 "power": planned_ev, "phases": phases, "grid": grid_requested}
-            elif self.ev_task and not self.ev_task.get("completed") and plan["intervals"][position]["available"]:
+            elif (not joint and self.ev_task and not self.ev_task.get("completed")
+                  and plan["intervals"][position]["available"]):
                 # Finish this task's remaining quantity after a late physical response.
                 # A later goal never raises this saved endpoint; a replacement is reviewed
                 # in the frozen planner and resets the task identity above.
@@ -266,7 +288,7 @@ class FastControl:
             ).total_seconds() <= p.forecast_max_age_seconds
             if (not forecast_fresh or not conditional_valid) and not eligible:
                 planned_ev = 0.0
-            if ev_valid and (f["grid_ev"][position] > 1e-5 or carried_grid or grid_requested):
+            if ev_valid and (metered_ev > 1e-5 or carried_grid or grid_requested):
                 limit = max(
                     [baseline, p.automatic_peak_kw]
                     + [
@@ -275,8 +297,8 @@ class FastControl:
                         if g["approval_state"] == "granted" and g["approval_revision"] == g["revision"]
                     ]
                 )
-            if ess_valid and f["grid_store"][position] > 1e-5 and any(
-                r["kind"] == "peak_precharge" for r in plan["reasons"]
+            if ess_valid and f["grid_store"][position] > 1e-5 and (
+                joint or any(r["kind"] == "peak_precharge" for r in plan["reasons"])
             ):
                 ess_limit = max(
                     [baseline, p.automatic_peak_kw]
@@ -286,7 +308,7 @@ class FastControl:
                         if g["state"] == "granted" and at < instant(g["deadline"]) <= at + timedelta(hours=24)
                     ]
                 )
-                limit = min(limit, ess_limit) if f["grid_ev"][position] > 1e-5 else ess_limit
+                limit = min(limit, ess_limit) if metered_ev > 1e-5 else ess_limit
         if self.appliance_peak_limit is not None:
             limit = max(limit,self.appliance_peak_limit)
         period_h = max(p.control_period_seconds, 1) / 3600
@@ -373,10 +395,21 @@ class FastControl:
             allowance_kw = allowance_kwh / window_h
             if planned_ess > 0:
                 if o.ess_kwh > c.ess_automatic_kwh:
-                    ess = min(allowance_kw, max(0., desired_ess), available_discharge)
+                    if planned_export and forecast_fresh and (not require_direct or direct is not None):
+                        export_left = self.ess_export_delivery.available(slot_start, slot_end, adopted, at, planned_export)
+                        export_request = min(export_left / max(window_h, (slot_end - at).total_seconds() / 3600),
+                                             max(0., c.grid_connection_kw - max(0., -desired_ess)))
+                    ess = min(allowance_kw, max(0., desired_ess) + export_request, available_discharge)
             else:
                 surplus = max(0., -net_house - max(ev, o.ev_power_kw if self.ev_enabled else 0.))
-                grid_kw = f["grid_store"][position]
+                grid_kw = f["grid_store"][position] + (f["reserve_induced_grid"][position]
+                                                       if joint and "reserve_induced_grid" in f else 0.)
+                if joint and "reserve_refill_grid" in f:
+                    slot_h = (slot_end - slot_start).total_seconds() / 3600
+                    refill_kw = f["reserve_refill_grid"][position] / c.ac_charge_efficiency / slot_h
+                    measured_deficit = max(0., c.ess_automatic_kwh - o.ess_kwh)
+                    reachable_kw = measured_deficit / c.ac_charge_efficiency / window_h
+                    grid_kw = max(0., grid_kw - refill_kw) + min(refill_kw, reachable_kw)
                 # Only the grid portion of a mixed allocation can use import headroom.
                 room = max(0., headroom - net_house - ev)
                 if direct:
@@ -417,7 +450,10 @@ class FastControl:
             ev = min(ev, measured_ev + extra)
             self.peak_evidence["import_kw"] = direct.import_kw
         # An optional task cannot purchase direct grid energy during a sustained source loss.
-        if (plan and position is not None and plan["flows"]["grid_ev"][position] < 1e-5
+        if joint and plan and position is not None and (metered_ev > 1e-5 or grid_requested):
+            ceiling = plan["ev_meter_ceiling_kwh"][position]
+            ev = min(ev, max(0., ceiling - o.ev_kwh) / c.ev_efficiency / period_h)
+        elif (plan and position is not None and plan["flows"]["grid_ev"][position] < 1e-5
                 and not carried_grid and not grid_requested):
             eligible_discharge = min(
                 available_discharge,
@@ -425,7 +461,11 @@ class FastControl:
                 * c.ac_discharge_efficiency
                 / period_h,
             )
-            solar_source = o.pv_ac_kw + direct_dc_ac + eligible_discharge
+            if joint:
+                eligible_discharge = min(available_discharge, max(0., measured_ess_kw or 0.))
+                solar_source = o.pv_ac_kw + eligible_discharge
+            else:
+                solar_source = o.pv_ac_kw + direct_dc_ac + eligible_discharge
             source_limit = max(0, solar_source - (0 if conditional else o.house_kw))
             source_limited = source_limit < max(ev, o.ev_power_kw - phases * c.voltage / 1000) - 1e-6
             ev = min(ev, source_limit)
@@ -456,13 +496,15 @@ class FastControl:
             and o.ev_phase_known and o.connected and progress_usable and manual_allowed and (forecast_fresh or eligible)
             and (conditional_valid or eligible or grid_requested or carried_grid))
         ev = amps * phases * c.voltage / 1000
-        # Recompute ESS after EV reductions; never intentionally export stored energy.
         if ess > 0:
-            ess = min(ess, max(0, net_house + (o.ev_power_kw if self.ev_enabled else 0)))
+            residual_demand = max(0., net_house + (o.ev_power_kw if self.ev_enabled else 0.))
+            ess = min(ess, residual_demand + export_request)
         if direct:
             peak_ess, target = self.peak.reserve(at, plan, position, limit, baseline, direct, ess,
                                                 o.ev_power_kw if ev_valid else 0., ev, physical_discharge)
             if peak_ess is not None:
+                if peak_ess > max(0., ess):
+                    self.ess_reserve.requested(at, p.measurement_max_age_seconds)
                 ess = peak_ess
                 emergency = True
             self.peak_evidence.update(protection_target_kw=target, ess_peak_override=peak_ess is not None)

@@ -106,19 +106,23 @@ or the referenced external checkpoint. Historical wording is not new authorizati
 - Scope is local implementation and offline verification of the whole package.
   Reference the current primary ARCHITECTURE and VERIFICATION documents. Release,
   migration and live device access are outside this task.
-- **Partial checkpoint, 26/11/2026.** The branch has immediate activation,
-  the application watchdog, ESS percentage limits, measured AC allowances,
-  P1 timing, and durable archive evidence for candidates checked before an
-  overrun. The phase-necessity rechecks pass. The legacy high-price running-task
-  case still exposes the rolling comparison gate.
-- The offline weighted planner joins finance, interruptions, bounded readiness
-  and battery care, and includes grid-origin ESS-to-EV and stored-ESS export.
-  The application still uses the legacy calculation path. Full acceptance needs
-  exact current and phase paths, the remaining source permissions, persistent
-  required-work credit, purposeful dispatch and reserve refill, activation of
-  the replacement, and the representative comparison. See the prior external
-  `checkpoints/v5-joint-planner-ess/REPORT.md` and current
-  `runs/v5-stage3/continued-checkpoint.md`. Keep this chat and worktree active.
+- **Partial checkpoint, 26/11/2026.** The staged V5 primary solve has an EV
+  command path with partial-interval delivery, a carried ramp clock and
+  continuous stop time, grid-source checks, and independently audited
+  incumbents. The fake installation exercises the real worker, admission,
+  measured dispatch, archive and restart with V5 explicitly selected. The
+  runtime default still uses legacy calculation.
+- Measured EV work credit survives replanning and restart within a connected
+  episode. ESS grid refill preserves the measured-use solar deadline and
+  prioritizes early headroom after accounting for feasible solar. Offline
+  fixtures cover moving flexible required EV work and keeping immovable EV
+  deadlines. Stored-ESS export and reserve refill have measured allowances.
+- Acceptance still needs pending EV acknowledgement and target supersession
+  paths, revision-aware required tranches, timing-error and runtime evidence,
+  operational activation and the representative paired 4.7.4 comparison. The
+  legacy high-price running-task failure is traced to its rolling comparison
+  gate. See `runs/v5-stage3/path-refill-checkpoint.md` in the external workspace.
+  Keep this chat and worktree active.
 
 ## Registered chats
 

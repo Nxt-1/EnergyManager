@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from .control import GuardedActuator
 from .domain import Snapshot, encode, json_data
 from .execution import execution_protocol
+from .validation import validate
 from .store import StorageUnavailable
 
 if TYPE_CHECKING:
@@ -117,6 +118,9 @@ class PlanRecovery:
         original = Snapshot.from_dict(decision["snapshot"])
         source = Snapshot.from_dict(self.plan["effective_snapshot"]) if self.plan.get("effective_snapshot") else original
         execution_protocol(source)  # Unsupported archived formats cannot silently regain runtime authority.
+        if self.plan.get("planning_model") == "v5_joint":
+            if execution_protocol(source) != 2 or validate(source, self.plan["flows"], joint_routes=True, exact_ev=True):
+                raise ValueError("Saved V5 plan failed protocol and source validation")
         return source
 
     def attempt(self) -> bool:

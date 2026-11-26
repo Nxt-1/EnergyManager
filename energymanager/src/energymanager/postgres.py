@@ -277,6 +277,12 @@ class PostgresStore(Store):
     def save_ev_task(self, task: Any) -> bool:
         return self._queue(RuntimeState("ev_task", encode(task)))
 
+    def save_ess_reserve_use(self, used_at: str | None) -> bool:
+        return self._queue(RuntimeState("ess_reserve_used_at", encode(used_at)))
+
+    def save_required_work(self, reference: dict[str, Any] | None) -> bool:
+        return self._queue(RuntimeState("ev_required_work", encode(reference)))
+
     def save_ev_progress(self, state: dict[str, Any]) -> bool:
         return self._queue(RuntimeState("ev_progress", encode(state)))
 

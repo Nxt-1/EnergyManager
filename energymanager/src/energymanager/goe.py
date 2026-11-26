@@ -198,6 +198,10 @@ class GoEControl:
     def planning_state(self, at: datetime, observation: Observation) -> dict[str, Any]:
         """Capture acknowledged state and submitted transitions without extending a command."""
         a = self.actuator
+        stopped_since = a.zero_since if (
+            self.stop_observed_at is not None and self.readings.issue(at) is None
+            and 0 <= (at - self.stop_observed_at).total_seconds() <= self.readings.maximum_age
+        ) else None
         acknowledged = ({1: 1, 2: 3}[self.readings.code("phase")]
                         if self.readings.issue(at) is None else observation.ev_phases)
         phase = acknowledged
@@ -213,7 +217,7 @@ class GoEControl:
         return {"phase": phase, "acknowledged_phase": acknowledged,
                 "current_a": self.readings.number("current") if self.readings.issue(at) is None else None,
                 "last_downward_at": self.last_downward_at.isoformat() if self.last_downward_at else None,
-                "stopped_since": a.zero_since.isoformat() if a.zero_since else None,
+                "stopped_since": stopped_since.isoformat() if stopped_since else None,
                 "ready_at": ready.isoformat(), "phase_committed": committed,
                 "pending": {key: {"value": value, "requested_at": when.isoformat()}
                             for key, (value, when) in self.pending.items()},

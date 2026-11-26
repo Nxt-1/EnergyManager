@@ -11,6 +11,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from .domain import instant
 from .execution import transition_trace
 from .validation import accounting
 
@@ -39,6 +40,18 @@ class JointScore:
 
     def __init__(self, model: JointModel) -> None:
         self.snapshot = model.snapshot
+        reference = (self.snapshot.execution or {}).get("required_work_reference") or {}
+        self.released_at = instant(reference.get("released_at", self.snapshot.intervals[0].start))
+        self.entered_stock = float(reference.get("initial_ev_kwh", self.snapshot.observation.ev_kwh))
+        self.entered_credit = float(reference.get("earned_kwh", 0.))
+        self.readiness_offset_eur = 0.
+        execution = self.snapshot.execution or {}
+        pending_phase = bool((execution.get("charger") or {}).get("phase_committed"))
+        ready = instant(execution.get("ready_at", self.snapshot.intervals[0].start))
+        self.confirmed_phase_work = [pending_phase and interval.start < ready for interval in self.snapshot.intervals]
+        self.initial_active = self.snapshot.intervals[0].available and (
+            self.snapshot.observation.ev_power_kw > .1 or pending_phase)
+        self.initial_seen = self.initial_active or self.entered_credit > TOL
         self.tranches = self.required_tranches()
         self.care_caps = self.required_care_caps()
         self.objective = defaultdict(float, model.economic)
@@ -62,7 +75,7 @@ class JointScore:
         tranches = []
         previous = 0.
         for k, target in sorted(targets.items()):
-            need = target + withdrawals[k] - s.observation.ev_kwh
+            need = target + withdrawals[k] - self.entered_stock
             if need > previous + TOL:
                 tranches.append(RequiredTranche(k, previous, need))
                 previous = need
@@ -91,8 +104,7 @@ class JointScore:
         active = [[(m.variables[name][t], 1.) for name in ("one", "three")] for t in range(n)]
         seen = m.variable("score_seen_work", n + 1, 1.)
         resumed = m.variable("score_interruption", n, 1.)
-        initial_active = float(s.observation.ev_power_kw > .1 and s.intervals[0].available)
-        m.equality([(seen[0], 1.)], initial_active)
+        m.equality([(seen[0], 1.)], float(self.initial_seen))
         for t, interval in enumerate(s.intervals):
             if not interval.available or not s.ev_known_at(t):
                 m.equality([(seen[t + 1], 1.)])
@@ -100,11 +112,13 @@ class JointScore:
                 continue
             now = active[t]
             previous = [(column, -coefficient) for column, coefficient in active[t - 1]] if t else []
+            occupied = float(self.confirmed_phase_work[t])
+            previous_occupied = float(self.confirmed_phase_work[t - 1] if t else self.initial_active)
             m.row([(seen[t + 1], 1.), (seen[t], -1.)], lower=0.)
-            m.row([(seen[t + 1], -1.), *now], upper=0.)
-            m.row([(seen[t + 1], -1.), (seen[t], 1.), *now], lower=0.)
+            m.row([(seen[t + 1], -1.), *now], upper=-occupied)
+            m.row([(seen[t + 1], -1.), (seen[t], 1.), *now], lower=-occupied)
             m.row([(resumed[t], -1.), (seen[t], 1.), *now, *previous],
-                  upper=1. if t else 1. + initial_active)
+                  upper=1. + previous_occupied - occupied)
             self.objective[resumed[t]] += INTERRUPTION_EUR
 
     def add_readiness(self, model: JointModel) -> None:
@@ -112,11 +126,16 @@ class JointScore:
             return
         s, m = self.snapshot, model.linear
         total = self.tranches[-1].cumulative_kwh
-        big = s.capabilities.ev_capacity_kwh + sum(i.withdrawal_kwh for i in s.intervals)
+        big = s.capabilities.ev_capacity_kwh + self.entered_credit + sum(i.withdrawal_kwh for i in s.intervals)
         start = s.intervals[0].start
         powers = m.variables["grid_cumulative"], m.variables["non_grid_cumulative"]
         for tranche in self.tranches:
-            window_h = (s.intervals[tranche.checkpoint - 1].end - start).total_seconds() / 3600
+            deadline = s.intervals[tranche.checkpoint - 1].end
+            window_h = (deadline - self.released_at).total_seconds() / 3600
+            remaining_h = (deadline - start).total_seconds() / 3600
+            already_credited = min(tranche.cumulative_kwh, self.entered_credit) - min(
+                tranche.previous_kwh, self.entered_credit)
+            self.readiness_offset_eur += MAX_READINESS_EUR * already_credited * remaining_h / (total * window_h)
             for cap, sign in ((tranche.cumulative_kwh, -1.), (tranche.previous_kwh, 1.)):
                 if cap <= TOL:
                     continue
@@ -124,8 +143,8 @@ class JointScore:
                 saturated = m.variable("score_credit_saturation", len(credits), 1., integer=True)
                 for k, (credit, at_cap) in enumerate(zip(credits, saturated)):
                     charged = [(flow[k], -1.) for flow in powers]
-                    m.row([(credit, 1.), *charged], upper=0.)
-                    m.row([(credit, 1.), (at_cap, big), *charged], lower=0.)
+                    m.row([(credit, 1.), *charged], upper=self.entered_credit)
+                    m.row([(credit, 1.), (at_cap, big), *charged], lower=self.entered_credit)
                     m.row([(credit, 1.), (at_cap, -cap)], lower=0.)
                     left_h = s.intervals[k - 1].hours if k else 0.
                     right_h = s.intervals[k].hours if k < tranche.checkpoint else 0.
@@ -166,13 +185,13 @@ class JointScore:
     def evaluate(self, flows: dict[str, list[float]]) -> dict[str, float]:
         """Recompute costs and preferences from delivery and stock, outside the solver."""
         s = self.snapshot
-        seen = previous = s.observation.ev_power_kw > .1 and s.intervals[0].available
+        seen, previous = self.initial_seen, self.initial_active
         interruptions = 0
-        charged = [0.]
+        charged = [self.entered_credit]
         care = 0.
         for t, interval in enumerate(s.intervals):
             if interval.available and s.ev_known_at(t):
-                active = flows["one"][t] + flows["three"][t] > .5
+                active = self.confirmed_phase_work[t] or flows["one"][t] + flows["three"][t] > .5
                 interruptions += int(active and seen and not previous)
                 seen, previous = seen or active, active
             else:
@@ -187,11 +206,12 @@ class JointScore:
         readiness = 0.
         if self.tranches:
             total = self.tranches[-1].cumulative_kwh
-            start = s.intervals[0].start
             for tranche in self.tranches:
-                window_h = (s.intervals[tranche.checkpoint - 1].end - start).total_seconds() / 3600
+                window_h = (s.intervals[tranche.checkpoint - 1].end - self.released_at).total_seconds() / 3600
                 cap = tranche.cumulative_kwh - tranche.previous_kwh
-                credits = [min(cap, max(0., kwh - tranche.previous_kwh)) for kwh in charged[:tranche.checkpoint + 1]]
+                prior = min(cap, max(0., self.entered_credit - tranche.previous_kwh))
+                credits = [min(cap, max(0., kwh - tranche.previous_kwh)) - prior
+                           for kwh in charged[:tranche.checkpoint + 1]]
                 readiness += sum(s.intervals[t].hours * (credits[t] + credits[t + 1]) / 2
                                  for t in range(tranche.checkpoint)) / (total * window_h)
         finance = accounting(s, flows)["comparison_eur"]
@@ -200,11 +220,12 @@ class JointScore:
                 "readiness_reward_eur": readiness * MAX_READINESS_EUR, "battery_care_eur": care,
                 "objective_eur": finance + interruptions * INTERRUPTION_EUR - readiness * MAX_READINESS_EUR + care}
 
-    def audit_timing(self, flows: dict[str, list[float]]) -> dict[str, float]:
+    def audit_timing(self, flows: dict[str, list[float]], *, full_intervals: bool = False) -> dict[str, float]:
         """Integrate credit and piecewise-linear care on the checked power trace."""
         s, c = self.snapshot, self.snapshot.capabilities
         trace = (
-            transition_trace(s, flows["amps_one"], flows["amps_three"], flows["ev_energy"])
+            transition_trace(s, flows["amps_one"], flows["amps_three"], None if full_intervals else flows["ev_energy"],
+                             continuous_off=full_intervals)
             if s.execution is not None
             else [[(interval.start, interval.end, sum(
                 flows[name][t] for name in ("grid_ev", "pv_ev", "solar_dis_ev", "grid_dis_ev") if name in flows
@@ -214,7 +235,9 @@ class JointScore:
         checkpoints = [(s.intervals[tranche.checkpoint - 1].end - horizon_start).total_seconds() / 3600
                        for tranche in self.tranches]
         work_total = self.tranches[-1].cumulative_kwh if self.tranches else 0.
-        care = readiness = charged = 0.
+        care = readiness = 0.
+        charged = self.entered_credit
+        pre_start_h = (horizon_start - self.released_at).total_seconds() / 3600
         for t, segments in enumerate(trace):
             stock = flows["ev_energy"][t]
             required = self.care_caps[t]
@@ -233,7 +256,7 @@ class JointScore:
                         end = min(hours, window_h - start_h, (tranche.cumulative_kwh - charged) / rate)
                         if end > begin:
                             lead_h = window_h - start_h - (begin + end) / 2
-                            readiness += rate * (end - begin) * lead_h / (work_total * window_h)
+                            readiness += rate * (end - begin) * lead_h / (work_total * (window_h + pre_start_h))
                 if known:
                     if rate > TOL:
                         points = [stock, *(cut for cut in care_cuts if stock < cut < stock + change), stock + change]

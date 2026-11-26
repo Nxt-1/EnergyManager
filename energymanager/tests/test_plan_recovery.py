@@ -12,6 +12,8 @@ from energymanager.control import GuardedActuator
 from energymanager.domain import Goal
 from energymanager.ev_faults import EVFaults
 from energymanager.hardware import HardwareControl
+from energymanager.execution import freeze_execution
+from energymanager.planner import Planner
 from energymanager.publication import admit
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
 from energymanager.store import Store
@@ -21,7 +23,7 @@ from test_publication_closed_loop import result_for, scheduled_flows
 
 
 class RecoveryFixture:
-    def __init__(self, directory, *, travel=False):
+    def __init__(self, directory, *, travel=False, v5=False):
         self.directory = directory
         self.charger = ChargerFixture()
         self.charger.set("force", 2)
@@ -45,7 +47,7 @@ class RecoveryFixture:
         source_app = configured_application(self.path, store)
         source_app.hardware = HardwareControl(source_app, ConfigurationFile(self.path, mode="configured"))
         policy = replace(source_app.policy, control_enabled=True)
-        base = tiny(hours=4, ev=24, ess=7)
+        base = tiny(hours=.25 if v5 else 4, ev=24, ess=7)
         shift = self.charger.at - timedelta(seconds=20) - base.observation.at
         intervals = tuple(replace(i, start=i.start + shift, end=i.end + shift,
                                   withdrawal_kwh=.1 if travel and t == 0 else 0)
@@ -53,14 +55,20 @@ class RecoveryFixture:
         self.snapshot = replace(base, policy=policy, capabilities=source_app.snapshot.capabilities,
                                 observation=replace(base.observation, at=base.observation.at + shift),
                                 forecast_at=base.forecast_at + shift, intervals=intervals,
-                                goals=(Goal("goal", "SYNTHETIC charge", intervals[-1].end, 41.8 if travel else 42),))
+                                goals=(Goal("goal", "SYNTHETIC charge", intervals[-1].end, 40.15 if v5 else 41.8 if travel else 42),))
         source_app.policy = policy
         source_app.goals = self.snapshot.goals
         store.put("goals", source_app.goals)
         rates = [1.38 if i.start < self.snapshot.observation.at + timedelta(hours=1) else 0
                  for i in intervals]
-        plan = result_for(self.snapshot, scheduled_flows(self.snapshot, rates))
-        plan["input_digest"] = self.snapshot.digest
+        if v5:
+            start = self.snapshot.intervals[0].start
+            self.snapshot = freeze_execution(self.snapshot, None, {"phase": 1, "ready_at": start.isoformat()})
+            plan = Planner(budget_seconds=4.).plan_joint(self.snapshot)
+            assert plan["valid"], plan.get("reason")
+        else:
+            plan = result_for(self.snapshot, scheduled_flows(self.snapshot, rates))
+            plan["input_digest"] = self.snapshot.digest
         live = replace(self.snapshot.observation, at=self.charger.at)
         self.plan, errors = admit(self.snapshot, plan, live, self.charger.at)
         assert not errors, errors
@@ -93,6 +101,22 @@ class RecoveryFixture:
         if self.app:
             await asyncio.gather(*self.app.protective_tasks, return_exceptions=True)
             self.app.store.close()
+
+
+async def test_restart_restores_admitted_v5_protocol_and_source_certificate(tmp_path):
+    fixture = RecoveryFixture(tmp_path, v5=True)
+    app = fixture.restart()
+    try:
+        source = app.plan_recovery.load()
+        assert source.digest == fixture.snapshot.digest
+        assert app.accepted["planning_model"] == "v5_joint"
+        await app.hardware.set_requested(True)
+        await asyncio.gather(*app.protective_tasks)
+        app.plan_recovery.attempt()
+        assert app.plan_recovery.state == "restored", app.plan_recovery.reason
+        assert app.accepted == fixture.plan and app.ess_valid
+    finally:
+        await fixture.close()
 
 
 async def test_restart_resumes_before_a_blocked_optimizer_and_shutdown_still_stops(tmp_path, monkeypatch):

@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 import math
 
 from .domain import Snapshot, instant
-from .execution import RESTART_SECONDS, CURRENT_STEP_SECONDS, execution_protocol, phase_switch_seconds
+from .execution import ACK_SECONDS, CURRENT_STEP_SECONDS, PHASE_STOP_FORECAST_SECONDS, RESTART_SECONDS
+from .execution import execution_protocol, phase_switch_seconds
 from .appliance_plan import resolved_power, selected_start
 
 TOL = 2e-5
@@ -75,6 +76,7 @@ def accounting(
 def validate(
     s: Snapshot, flows: dict[str, list[float]], service: dict[str, float] | None = None, *,
     joint_routes: bool = False,
+    exact_ev: bool = False,
 ) -> list[str]:
     c, p, o = s.capabilities, s.policy, s.observation
     try:
@@ -106,9 +108,13 @@ def validate(
         "amps_one",
         "amps_three",
     )
-    extra_routes = ("grid_dis_ev", "solar_dis_export", "grid_dis_export")
+    extra_routes = ("grid_dis_ev", "solar_dis_export", "grid_dis_export", "induced_grid_ev")
+    refill = bool(joint_routes and (s.execution or {}).get("ess_reserve_recovery")
+                  and o.ess_kwh < c.ess_automatic_kwh - TOL)
     if joint_routes:
         needed += extra_routes
+        if refill:
+            needed += ("reserve_refill_pv", "reserve_refill_grid")
     elif any(name in flows for name in extra_routes):
         return ["Extended routes require independent joint-route validation"]
     for name in needed:
@@ -140,6 +146,7 @@ def validate(
     interval_starts = [i.start for i in s.intervals]
     goal_indices = {g.deadline: s.checkpoint_index(g.deadline) for g in s.goals}
     grid_total = 0.0
+    meter_ceilings = s.metered_ev_ceilings_kwh() if joint_routes else []
     execution_phase = s.execution["initial_phase"] if s.execution else o.ev_phases
     execution_on = o.ev_power_kw > .1
     execution_waits: list[tuple[datetime, datetime]] = []
@@ -149,6 +156,11 @@ def validate(
     ramp_on = execution_on
     charger = (s.execution or {}).get("charger") or {}
     downward_at = instant(charger["last_downward_at"]) if charger.get("last_downward_at") else None
+    stopped_at = charger.get("stopped_since")
+    stopped_seconds = 0. if execution_on else (
+        max(0., (s.intervals[0].start - instant(stopped_at)).total_seconds()) if stopped_at is not None else RESTART_SECONDS
+    )
+    phase_stop_seconds = ACK_SECONDS + stopped_seconds if stopped_at is not None and not execution_on else 0.
     pending_current = (charger.get("pending") or {}).get("current")
     if pending_current and ramp_on:
         ramp_current = max(ramp_current, int(pending_current["value"]))
@@ -228,6 +240,16 @@ def validate(
         )
         check(discharge < TOL or solar_next + grid_next + s.ess_stock_origin_kwh >= c.ess_automatic_kwh - TOL,
               f"ESS automatic discharge floor {t}")
+        if refill:
+            deficit = c.ess_automatic_kwh - o.ess_kwh
+            initial = min(deficit, f["ess_solar"] + f["ess_grid"])
+            restored = min(deficit, solar_next + grid_next) - initial
+            pv_fill, grid_fill = f["reserve_refill_pv"], f["reserve_refill_grid"]
+            induced = min(f["pv_store"], f["grid_house"])
+            pv_available = ((f["pv_store"] - induced) * c.ac_charge_efficiency + f["dc_store"] * c.dc_efficiency)
+            grid_available = (f["grid_store"] + induced) * c.ac_charge_efficiency
+            check(close(restored, pv_fill + grid_fill) and pv_fill <= pv_available * interval.hours + TOL
+                  and grid_fill <= grid_available * interval.hours + TOL, f"ESS reserve source and stock {t}")
         check(solar_export + grid_export <= f["export"] + TOL, f"ESS export allocation {t}")
         check(ev_power < TOL or interval.available, f"Away charging {t}")
         amps1, amps3 = f["amps_one"], f["amps_three"]
@@ -249,9 +271,11 @@ def validate(
             phase = 3 if amps3 > TOL else 1 if on else execution_phase
             wait = 0.0
             if on and phase != execution_phase:
-                wait = phase_switch_seconds(s)
+                carried = min(phase_stop_seconds, PHASE_STOP_FORECAST_SECONDS) if exact_ev else 0.
+                wait = phase_switch_seconds(s) - carried
             elif on and not execution_on:
-                prior_off = s.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS
+                prior_off = (stopped_seconds if exact_ev else
+                             s.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS)
                 wait = max(0, RESTART_SECONDS - prior_off)
             if wait:
                 check(not execution_waits or interval.start >= execution_waits[-1][1],
@@ -262,9 +286,11 @@ def validate(
             fraction = max(0.0, 1 - lost / (interval.hours * 3600))
             check(not lost or on, f"EV transition request interrupted before readiness {t}")
             execution_phase, execution_on = phase, on
+            stopped_seconds = 0. if on else stopped_seconds + interval.hours * 3600
+            phase_stop_seconds = 0. if on else phase_stop_seconds + interval.hours * 3600
             expected_power *= fraction
             if protocol != 1:
-                if on and (t == 0 or flows["one"][t - 1] + flows["three"][t - 1] < .5):
+                if not exact_ev and on and (t == 0 or flows["one"][t - 1] + flows["three"][t - 1] < .5):
                     end = t + 1
                     while end < n and flows["one"][end] + flows["three"][end] > .5:
                         end += 1
@@ -342,7 +368,15 @@ def validate(
         )
         quarter = interval.start.replace(minute=interval.start.minute // 15 * 15, second=0, microsecond=0)
         quarters[quarter][0] += imp * interval.hours
-        quarters[quarter][1] += f["grid_ev"] * interval.hours
+        induced_ev_import = min(f["pv_ev"], f["grid_house"]) if joint_routes else 0.
+        metered_ev = f["grid_ev"] + induced_ev_import
+        if joint_routes:
+            check(close(f["induced_grid_ev"], induced_ev_import), f"EV meter source allocation {t}")
+        if joint_routes and metered_ev > TOL:
+            metered_energy = metered_ev * interval.hours * c.ev_efficiency
+            check(f["ev_energy"] + metered_energy <= meter_ceilings[t] + TOL,
+                  f"EV meter purchase exceeds its stock authority {t}")
+        quarters[quarter][1] += metered_ev * interval.hours
         induced_ess_import = min(f["pv_store"], f["grid_house"]) if joint_routes else 0.
         quarters[quarter][2] += (f["grid_store"] + induced_ess_import) * interval.hours
         source_prefix.append(
@@ -376,10 +410,11 @@ def validate(
         * max(i.hours for i in s.intervals)
         * c.minimum_current_a
     )
-    check(
-        grid_total <= max(0, causal_deficit) + (rounding if causal_deficit > TOL else 0) + TOL,
-        "Unnecessary direct EV grid purchase",
-    )
+    if not joint_routes:
+        check(
+            grid_total <= max(0, causal_deficit) + (rounding if causal_deficit > TOL else 0) + TOL,
+            "Unnecessary direct EV grid purchase",
+        )
     first_quarter = next(iter(quarters))
     quarters[first_quarter][0] += o.quarter_import_kwh
     initial_month = s.intervals[0].start.astimezone(ZoneInfo(p.timezone)).strftime("%Y-%m")

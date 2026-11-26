@@ -18,6 +18,7 @@ from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, PeakPermission, Policy, Snapshot, daily_goals, instant, json_data
 from .publication import admit
 from .ev_progress import EVProgress, progress_warning
+from .required_work import capture_required_work
 from .execution import freeze_execution
 from .demo_plant import DemoPlant
 from .forecasts import demo_snapshot
@@ -76,6 +77,7 @@ class Application:
             self.goals = tuple(g for g in self.snapshot.goals if g.kind != "daily")
         self.observation = self.snapshot.observation
         self.ev_progress = EVProgress(store)
+        self.required_work_reference: dict[str, Any] | None = store.get("ev_required_work")
         self.demo_season = "winter" if "winter" in self.snapshot.forecast_id else "mixed"
         self.demo_plant = DemoPlant(self.snapshot)
         self.current_command: Command | None = None
@@ -89,6 +91,9 @@ class Application:
         self.error: str | None = None
         self.controller = FastControl(self.snapshot.capabilities, self.snapshot.policy, store.get("ev_task"))
         self.saved_ev_task = json_data(self.controller.ev_task)
+        reserve_use = store.get("ess_reserve_used_at")
+        self.saved_reserve_used_at = reserve_use
+        self.controller.ess_reserve.used_at = instant(reserve_use) if reserve_use else None
         self.actuator: Actuator = FakeActuator()
         self.worker: PlanningWorker | None = None
         self.active_calculation: asyncio.Task[dict[str, Any]] | None = None
@@ -347,7 +352,24 @@ class Application:
             old = None  # A completed task cannot reappear as frozen positive delivery after a stock correction.
         if old and self.controller.deadline_execution.active:
             old = self.controller.deadline_execution.select(old, self.observation, at, self.ev_valid)
-        return freeze_execution(prepared, old, charger)
+        reserve = self.controller.ess_reserve.snapshot(at, prepared.observation.ess_kwh,
+                                                       prepared.capabilities.ess_automatic_kwh)
+        boundaries = (instant(reserve["solar_wait_until"]),) if reserve else ()
+        frozen = freeze_execution(prepared, old, charger, decision_boundaries=boundaries)
+        reference = capture_required_work(frozen, self.required_work_reference)
+        self.save_required_work(reference)
+        if frozen.execution is not None and (reference or reserve):
+            execution = dict(frozen.execution)
+            if reference:
+                execution["required_work_reference"] = reference
+            if reserve:
+                execution["ess_reserve_recovery"] = reserve
+            return replace(frozen, execution=execution)
+        return frozen
+
+    def save_required_work(self, reference: dict[str, Any] | None) -> None:
+        if reference != self.required_work_reference and self.store.save_required_work(reference):
+            self.required_work_reference = reference
 
     def configure_input_entities(self) -> None:
         ha = self.live_ha
@@ -1022,6 +1044,16 @@ class Application:
                 else:
                     command = self.phase_target(command, phase)
             self.save_ev_task()
+            used_at = self.controller.ess_reserve.used_at
+            reserve_use = used_at.isoformat() if used_at else None
+            if reserve_use != self.saved_reserve_used_at:
+                try:
+                    if self.store.save_ess_reserve_use(reserve_use):
+                        self.saved_reserve_used_at = reserve_use
+                        if self.accepted and self.accepted.get("planning_model") == "v5_joint":
+                            self.request_plan("ess_reserve_changed", restart=True)
+                except StorageUnavailable as exc:
+                    self.error = str(exc)
             if pushed and isinstance(self.actuator, GuardedActuator):
                 self.queue_dispatch(command)
             else:
@@ -1266,6 +1298,8 @@ class Application:
                 self.demo_plant.unknown_return = False
         if not live:
             self.store.event("observed", observation)
+        if connection_known and not observation.connected:
+            self.save_required_work(None)
         if previous.connected != observation.connected:
             self.changed(
                 "reconnected" if observation.connected else "disconnected",

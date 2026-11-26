@@ -16,8 +16,9 @@ from .domain import Capabilities, Interval, Snapshot, encode, instant
 ACK_SECONDS = 30.0
 RESTART_SECONDS = 30.0
 CURRENT_STEP_SECONDS = 5.0
-PHASE_SWITCH_SECONDS = ACK_SECONDS + 60.0 + ACK_SECONDS + ACK_SECONDS + 30.0
 MINIMUM_PHASE_SWITCH_SECONDS = 60.0
+PHASE_STOP_FORECAST_SECONDS = ACK_SECONDS + MINIMUM_PHASE_SWITCH_SECONDS
+PHASE_SWITCH_SECONDS = PHASE_STOP_FORECAST_SECONDS + ACK_SECONDS + ACK_SECONDS + RESTART_SECONDS
 
 
 def execution_protocol(snapshot: Snapshot) -> int:
@@ -48,7 +49,8 @@ def execution_identity(plan: dict[str, Any]) -> str:
     return sha256(encode({"input_digest": plan.get("input_digest"),
         "intervals": plan["intervals"], "goals": plan["goals"],
         "flows": {name: flows[name] for name in
-                  ("one", "three", "amps_one", "amps_three", "grid_ev", "pv_ev", "solar_dis_ev", "ev_energy")},
+                  ("one", "three", "amps_one", "amps_three", "grid_ev", "pv_ev", "solar_dis_ev", "ev_energy",
+                   "induced_grid_ev", "grid_dis_ev") if name in flows},
         "peak_permissions": plan.get("peak_permissions", [])}).encode()).hexdigest()
 
 
@@ -163,7 +165,7 @@ def running_context(snapshot: Snapshot, plan: dict[str, Any] | None, phase: int,
 
 
 def freeze_execution(snapshot: Snapshot, plan: dict[str, Any] | None,
-                     charger: dict[str, Any]) -> Snapshot:
+                     charger: dict[str, Any], *, decision_boundaries: tuple[datetime, ...] = ()) -> Snapshot:
     """Start at calculation time and freeze only actual charger readiness constraints."""
     execution_protocol(snapshot)  # Unknown explicit formats cannot become current authority.
     start = snapshot.intervals[0].start
@@ -171,7 +173,7 @@ def freeze_execution(snapshot: Snapshot, plan: dict[str, Any] | None,
     ready = max(start, instant(charger.get("ready_at", start.isoformat())))
     initial_phase = int(charger.get("phase", snapshot.observation.ev_phases))
     running = running_context(snapshot, plan, initial_phase, charger)
-    boundaries = {ready}
+    boundaries = {ready, *decision_boundaries}
     if running:
         if running["finish_at"]:
             boundaries.add(instant(running["finish_at"]))
@@ -196,24 +198,32 @@ def freeze_execution(snapshot: Snapshot, plan: dict[str, Any] | None,
                               "commitment_until": ready.isoformat(), "commitments": commitments,
                               "charger": charger, "running_task": running})
 
-def wait_events(snapshot: Snapshot, modes: list[int]) -> list[tuple[int, float]]:
+def wait_events(snapshot: Snapshot, modes: list[int], *, continuous_off: bool = False) -> list[tuple[int, float]]:
     """Derive physical interruptions from requested modes, including partial slots."""
     if snapshot.execution is None:
         return []
     phase = snapshot.execution["initial_phase"]
     previous_on = snapshot.observation.ev_power_kw > .1
+    stopped_at = (snapshot.execution.get("charger") or {}).get("stopped_since")
+    stopped = (max(0., (snapshot.intervals[0].start - instant(stopped_at)).total_seconds())
+               if stopped_at is not None else RESTART_SECONDS) if not previous_on else 0.
+    phase_stop = ACK_SECONDS + stopped if stopped_at is not None and not previous_on else 0.
     events = []
     for t, mode in enumerate(modes):
         if mode:
             if mode != phase:
-                events.append((t, phase_switch_seconds(snapshot)))
+                carried = min(phase_stop, PHASE_STOP_FORECAST_SECONDS) if continuous_off else 0.
+                events.append((t, phase_switch_seconds(snapshot) - carried))
             elif not previous_on:
-                prior_off = snapshot.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS
+                prior_off = (stopped if continuous_off else
+                             snapshot.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS)
                 remaining = max(0, RESTART_SECONDS - prior_off)
                 if remaining:
                     events.append((t, remaining))
             phase = mode
         previous_on = mode > 0
+        stopped = 0. if mode else stopped + snapshot.intervals[t].hours * 3600
+        phase_stop = 0. if mode else phase_stop + snapshot.intervals[t].hours * 3600
     return events
 
 
@@ -226,7 +236,7 @@ def delivery_fraction(snapshot: Snapshot, t: int, events: list[tuple[int, float]
 
 
 def transition_trace(snapshot: Snapshot, one: list[float], three: list[float],
-                     stocks: list[float] | None = None) -> list[list[tuple[datetime, datetime, float]]]:
+                     stocks: list[float] | None = None, *, continuous_off: bool = False) -> list[list[tuple[datetime, datetime, float]]]:
     """Integrate a fixed candidate's coalesced live ramp over the original interval grid.
 
     Phase/start waits use the shared conservative forecast allowance. Current readback
@@ -237,7 +247,7 @@ def transition_trace(snapshot: Snapshot, one: list[float], three: list[float],
     c, o = snapshot.capabilities, snapshot.observation
     historical = execution_protocol(snapshot) == 1
     modes = [3 if b > .5 else 1 if a > .5 else 0 for a, b in zip(one, three)]
-    waits = wait_events(snapshot, modes)
+    waits = wait_events(snapshot, modes, continuous_off=continuous_off)
     blocked = [(snapshot.intervals[k].start, snapshot.intervals[k].start + timedelta(seconds=seconds))
                for k, seconds in waits]
     phase = (snapshot.execution or {}).get("initial_phase", o.ev_phases)
@@ -299,11 +309,12 @@ def transition_trace(snapshot: Snapshot, one: list[float], three: list[float],
 
 
 def transition_power(snapshot: Snapshot, one: list[float], three: list[float],
-                     stocks: list[float] | None = None) -> list[tuple[float, float]]:
+                     stocks: list[float] | None = None, *, continuous_off: bool = False) -> list[tuple[float, float]]:
     """Average and peak of the fixed candidate's interval-integrated transition template."""
     return [(sum((end - start).total_seconds() * power for start, end, power in segments)
              / (interval.hours * 3600), max((power for _, _, power in segments), default=0.))
-            for interval, segments in zip(snapshot.intervals, transition_trace(snapshot, one, three, stocks))]
+            for interval, segments in zip(snapshot.intervals, transition_trace(
+                 snapshot, one, three, stocks, continuous_off=continuous_off))]
 
 
 def delivery_endpoint(snapshot: Snapshot, flows: dict[str, list[float]], index: int, battery_kwh: float) -> datetime:

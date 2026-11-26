@@ -117,6 +117,14 @@ class Store:
         self.put("ev_task", task)
         return True
 
+    def save_ess_reserve_use(self, used_at: str | None) -> bool:
+        self.put("ess_reserve_used_at", used_at)
+        return True
+
+    def save_required_work(self, reference: dict[str, Any] | None) -> bool:
+        self.put("ev_required_work", reference)
+        return True
+
     def save_ev_progress(self, state: dict[str, Any]) -> bool:
         self.put("ev_progress", state)
         return True

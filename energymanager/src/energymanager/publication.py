@@ -6,10 +6,11 @@ from copy import deepcopy
 from datetime import datetime
 from typing import Any
 
+from .appliance_plan import resolved_power
 from .domain import Observation, Snapshot, instant, json_data
 from .deadline_audit import validate_certificate
 from .validation import validate, rolling_comparison_errors
-from .execution import execution_identity
+from .execution import execution_identity, execution_protocol
 
 
 def admit(
@@ -17,7 +18,24 @@ def admit(
     previous_plan: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Preserve the calculated schedule; current readings gate authority, not its economics."""
-    errors = validate(snapshot, result["flows"], result.get("service"))
+    joint = result.get("planning_model") == "v5_joint"
+    errors = validate(snapshot, result["flows"], result.get("service"), joint_routes=joint, exact_ev=joint)
+    if joint:
+        if execution_protocol(snapshot) != 2 or result.get("input_digest") != snapshot.digest:
+            errors.append("V5 candidate does not match its protocol-2 snapshot")
+        ceilings = snapshot.metered_ev_ceilings_kwh()
+        if result.get("ev_meter_ceiling_kwh") != ceilings:
+            errors.append("V5 meter authority does not match the input requirements")
+        if not errors:
+            intervals = json_data(snapshot.intervals)
+            if snapshot.appliance:
+                for interval, power in zip(intervals, resolved_power(snapshot, result["flows"])):
+                    interval.update(background_kw=interval["house_kw"], dishwasher_kw=power,
+                                    house_kw=interval["house_kw"] + power)
+            if result.get("intervals") != intervals or result.get("execution") != snapshot.execution:
+                errors.append("V5 dispatch grid or protocol differs from the audited snapshot")
+            if result.get("peak_permissions") != json_data(snapshot.peak_permissions):
+                errors.append("V5 peak permissions differ from the audited snapshot")
     if snapshot.execution is not None and snapshot.execution.get("protocol") == 1:
         errors.append("Historical execution protocol 1 is audit-only; freeze current protocol 2 before publication")
     guard = result.get("deadline_guard", {})
@@ -82,7 +100,7 @@ def execution_source(plan: dict[str, Any], at: datetime) -> dict[str, Any]:
     """Retain only dispatch evidence; do not nest obsolete calculations indefinitely."""
     keys = ("id", "execution_id", "intervals", "flows", "goals", "sessions", "reservations", "reasons",
             "conditional_tasks", "forecast_at", "deadline_guard", "execution", "peak_permissions",
-            "running_allowance", "polish_reference_summary")
+            "running_allowance", "polish_reference_summary", "planning_model", "ev_meter_ceiling_kwh")
     source = {key: deepcopy(plan[key]) for key in keys if key in plan}
     handover = plan.get("execution_handover")
     if handover and at < instant(handover["until"]):
