@@ -10,14 +10,26 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
 from energymanager import __version__
+from energymanager.domain import Snapshot, json_data
+from energymanager.planner import plan_snapshot
 from energymanager.service import Application
 from energymanager.store import Store
+from energymanager.validation import validate
 from energymanager.web import create_web
 from energymanager.worker import PlanningOverrun, PlanningWorker
 from test_first_slice import tiny
 
 
-def synthetic_calculation(data, progress):
+def synthetic_calculation(data, progress, *, wall_deadline=None, on_checked=None):
+    if data.get("stall_after_checked"):
+        assert on_checked is not None
+
+        def stall(witness):
+            on_checked(witness)
+            progress("checked_before_stall")
+            sleep(30)
+
+        return plan_snapshot(data["snapshot"], progress, wall_deadline=wall_deadline, on_checked=stall)
     progress("synthetic_started")
     if data.get("crash"):
         os._exit(7)  # Deliberately crash only this synthetic child process.
@@ -52,16 +64,27 @@ async def test_request_deadline_reaps_overrunning_worker_and_retains_accepted_pl
     children_before = {child.pid for child in active_children()}
 
     async def calculate(current, request_id, deadline):
-        return await worker.run({"seconds": 30}, lambda _: worker_started.set())
+        return await worker.run({"stall_after_checked": True, "snapshot": json_data(current)},
+                                lambda stage: worker_started.set() if stage == "checked_before_stall" else None,
+                                deadline=deadline)
 
     monkeypatch.setattr(app, "calculate_plan", calculate)
     with pytest.raises(PlanningOverrun):
-        await app.run_calculation(snapshot, monotonic() + 3)
+        await app.run_calculation(snapshot, monotonic() + 5)
     assert worker_started.is_set()
     assert worker.process is None
     assert {child.pid for child in active_children()} == children_before
     assert app.accepted == {"id": "synthetic-existing"}
+    witness = worker.checked_candidate
+    assert witness and witness["validation"]["passed"]
+    await app.planning_overrun(snapshot, "Synthetic overrun")
+    archive = app.store.decision(witness["id"])
+    assert archive["disposition"] == "expired_candidate"
+    assert archive["result"] == witness
+    assert not validate(Snapshot.from_dict(archive["snapshot"]), archive["result"]["flows"])
+    assert not app.store.get("accepted")
     assert (await worker.run({}, lambda _: None))["synthetic"]
+    assert worker.checked_candidate is None
 
 
 @pytest.mark.parametrize("failure", ["error", "crash"])

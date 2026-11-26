@@ -5,7 +5,7 @@ from datetime import timedelta
 
 import pytest
 
-from energymanager.domain import Goal
+from energymanager.domain import Goal, Interval
 from energymanager.execution import PHASE_SWITCH_SECONDS, freeze_execution
 from energymanager.optimization import JointModel
 from energymanager.validation import validate
@@ -54,6 +54,27 @@ def test_replacement_snapshot_starts_now_without_committing_the_previous_schedul
     assert snapshot.execution["commitment_until"] == start.isoformat()
     assert all(snapshot.ev_commitment(t) is None for t in range(len(snapshot.intervals)))
     assert snapshot.execution["running_task"]["plan_id"] == old["id"]
+
+def test_necessary_phase_can_begin_in_first_partial_interval_and_cross_later_split():
+    s = tiny(hours=.25, ev=20., ess=2.8, house=0.)
+    at = s.observation.at
+    boundaries = [at + timedelta(seconds=seconds) for seconds in (0, 10, 90, 310)]
+    s = replace(
+        s,
+        intervals=tuple(Interval(left, right, 0., 0., 0.) for left, right in zip(boundaries, boundaries[1:])),
+        observation=replace(s.observation, monthly_peak_kw=8.),
+        goals=(Goal("synthetic-phase", "SYNTHETIC boundary goal", boundaries[-1], 20.13 / 60 * 100),),
+        capabilities=replace(s.capabilities, phases=(3,), maximum_current_a=6),
+    )
+    s = freeze_execution(s, None, {"phase": 1, "ready_at": at.isoformat()})
+    result = JointModel(s).run(4.)
+    assert result["feasible"], result["status"]
+    flows = result["flows"]
+    assert flows["amps_three"] == [6., 6., 6.]
+    assert flows["grid_ev"][:2] == [0., 0.]
+    assert flows["ev_energy"][-1] - s.observation.ev_kwh == pytest.approx(4.14 * 130 / 3600 * .9)
+    assert not validate(s, flows)
+
 
 def test_initial_pending_phase_readiness_is_zero_delivery_commitment():
     s = tiny()

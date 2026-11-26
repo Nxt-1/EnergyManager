@@ -18,6 +18,7 @@ from .charging_candidates import fixed_grid_reference, reachable_deadline_bounds
 from .deadline_guard import deadline_certificate
 from .charging_continuity import ChargingContinuity, ChargingWindow
 from .incumbent import seed
+from .joint_score import COST_SCALE, JointScore
 from .appliance_plan import plan_evidence, resolved_power
 from .solar_capture import SolarCapture
 from .optimization import JointModel
@@ -30,9 +31,11 @@ from .session_attribution import attribute_ev_sessions
 
 class Planner:
     def __init__(self, progress: Callable[[str], None] | None = None, budget_seconds: float | None = None,
-                 *, wall_deadline: float | None = None) -> None:
+                 *, wall_deadline: float | None = None,
+                 on_checked: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.budget_seconds = budget_seconds
         self.wall_deadline = wall_deadline
+        self.on_checked = on_checked
         self.started = 0.0
         self.deadline = 0.0
         self.stages: list[dict[str, Any]] = []
@@ -506,6 +509,66 @@ class Planner:
             result["seconds"] = monotonic() - self.started
         return result
 
+    def plan_joint(self, snapshot: Snapshot) -> dict[str, Any]:
+        """Run the single weighted objective on the current, restricted physical model.
+
+        This entry point is available to offline comparison while the complete
+        transition formulation, source routes, and durable work references are
+        integrated. A restricted search cannot establish full infeasibility.
+        """
+        self.started = monotonic()
+        budget = min(snapshot.policy.planning_budget_seconds, self.budget_seconds or float("inf"), 120.)
+        self.deadline = min(self.started + budget, self.wall_deadline or float("inf"))
+        compiled_at = monotonic()
+        model = JointModel(snapshot, optional=True, joint_routes=True)
+        score = JointScore(model)
+        self.stages = [{"name": "joint_construction", "seconds": monotonic() - compiled_at}]
+        if self.progress:
+            self.progress("joint_primary")
+        remaining = self.deadline - monotonic()
+        if remaining <= .25:
+            return self.failure(snapshot, "unresolved", "Joint model construction exhausted the request budget")
+        result = model.run(remaining - .25, objective=score.coefficients)
+        self.stages.append({"name": "joint_primary",
+                            **{key: value for key, value in result.items() if key not in ("flows", "values")}})
+        if not result["feasible"]:
+            return self.failure(snapshot, "unresolved", "Restricted joint search returned no checked incumbent")
+        flows = result["flows"]
+        audited_at = monotonic()
+        errors = validate(snapshot, flows, joint_routes=True)
+        self.stages.append({"name": "joint_validation", "seconds": monotonic() - audited_at, "errors": errors})
+        if errors:
+            return self.failure(snapshot, "invalid_solution", "; ".join(errors))
+        evaluated = score.evaluate(flows)
+        event_score = score.audit_timing(flows)
+        model_score = model.value(score.coefficients, result["values"]) / COST_SCALE
+        financials = accounting(snapshot, flows)
+        p, o = snapshot.policy, snapshot.observation
+        peak_baselines = max(p.billing_floor_kw, o.monthly_peak_kw) + (len(model.months) - 1) * p.billing_floor_kw
+        fixed_finance = financials["stored_start_eur"] - peak_baselines * p.capacity_eur_kw_month
+        if abs(evaluated["objective_eur"] - (model_score + fixed_finance)) > 1e-5:
+            return self.failure(snapshot, "invalid_solution", "Solver score disagrees with the trajectory score")
+        native_bound = result["bound"]
+        candidate = {
+            "id": uuid4().hex, "snapshot_id": snapshot.id, "revision": snapshot.revision,
+            "valid": True, "status": result["status"], "summary": financials, "stages": self.stages,
+            "flows": flows, "input_digest": snapshot.digest, "intervals": json_data(snapshot.intervals),
+            "ess_stock_origin_kwh": snapshot.ess_stock_origin_kwh, "seconds": monotonic() - self.started,
+        }
+        candidate["joint_objective"] = {
+            **evaluated, **event_score, "protocol_model": "existing joint model with fixed-profile transition correction",
+            "solver_cost_scale": COST_SCALE,
+            "quadrature": "interval endpoint trapezoids for required credit and battery care",
+            "readiness_scope": "current snapshot known-state envelope",
+            "bound_eur": native_bound / COST_SCALE + fixed_finance if native_bound is not None else None,
+            "gap": result["gap"], "status": result["status"],
+        }
+        if monotonic() >= self.deadline:
+            return self.failure(snapshot, "unresolved", "Checked joint candidate exceeded the request budget")
+        if self.on_checked:
+            self.on_checked({**candidate, "validation": {"passed": True, "scope": "offline_joint_routes"}})
+        return candidate
+
     def manual_plan(self, snapshot: Snapshot) -> dict[str, Any]:
         # One seed and one refined full-joint calculation share the original wall
         # deadline. The uncapped seed is provenance, never executable authority.
@@ -804,6 +867,15 @@ class Planner:
         errors = self.validate_candidate(s, reference["flows"], service)
         if errors:
             return self.failure(snapshot, "invalid_solution", "; ".join(errors))
+        if self.on_checked and s == snapshot and not service:
+            # Checkpoint the independently verified physical and required-service
+            # witness before the remaining legacy economic and admission stages.
+            flows = reference["flows"]
+            witness = self.failure(snapshot, "checked_required_candidate", "Required goals and physical path verified")
+            witness.update(input_digest=snapshot.digest, flows=flows, summary=accounting(snapshot, flows),
+                           validation={"passed": True, "scope": "required_service"})
+            if monotonic() < self.deadline:
+                self.on_checked(witness)
         self.guard_reserve = min(12., self.remaining() * .18)
         for goal in sorted(s.goals, key=lambda g: (-g.priority, g.deadline)):
             achieved_energy = service.get(goal.id, goal.target(s.capabilities, s.policy))
@@ -1590,6 +1662,7 @@ class Planner:
 
 
 def plan_snapshot(data: dict[str, Any], progress: Callable[[str], None] | None = None, *,
-                  wall_deadline: float | None = None) -> dict[str, Any]:
+                  wall_deadline: float | None = None,
+                  on_checked: Callable[[dict[str, Any]], None] | None = None) -> dict[str, Any]:
     """Spawn-safe worker entry point; imports no HA client or controller."""
-    return Planner(progress, wall_deadline=wall_deadline).plan(Snapshot.from_dict(data))
+    return Planner(progress, wall_deadline=wall_deadline, on_checked=on_checked).plan(Snapshot.from_dict(data))

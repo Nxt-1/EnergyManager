@@ -246,8 +246,10 @@ def review_running(planner: Planner, model: JointModel, selected: dict[str, Any]
                 high = cut
             else:
                 record["suffix_optimality"] = "unverified beyond checked prefix"
-                if low == 0:
+                if low == 0 and record["phase_necessity"]["status"] != "Infeasible":
                     return None, record
+                # A timed-out prefix search cannot exclude an independently
+                # checked required-service path after necessity was proven.
                 break
         record["held_prefix_intervals"] = low
     tail = tail or anchor

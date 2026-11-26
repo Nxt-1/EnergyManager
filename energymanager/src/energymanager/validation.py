@@ -73,7 +73,8 @@ def accounting(
 
 
 def validate(
-    s: Snapshot, flows: dict[str, list[float]], service: dict[str, float] | None = None
+    s: Snapshot, flows: dict[str, list[float]], service: dict[str, float] | None = None, *,
+    joint_routes: bool = False,
 ) -> list[str]:
     c, p, o = s.capabilities, s.policy, s.observation
     try:
@@ -83,7 +84,7 @@ def validate(
         return [str(exc)]
     errors: list[str] = []
     n = len(s.intervals)
-    needed = (
+    needed: tuple[str, ...] = (
         "ev_energy",
         "ess_solar",
         "ess_grid",
@@ -105,6 +106,11 @@ def validate(
         "amps_one",
         "amps_three",
     )
+    extra_routes = ("grid_dis_ev", "solar_dis_export", "grid_dis_export")
+    if joint_routes:
+        needed += extra_routes
+    elif any(name in flows for name in extra_routes):
+        return ["Extended routes require independent joint-route validation"]
     for name in needed:
         values = flows.get(name, [])
         if len(values) != n + (name in ("ev_energy", "ess_solar", "ess_grid")) or any(
@@ -151,27 +157,25 @@ def validate(
     quarters: dict[datetime, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
     for t, interval in enumerate(s.intervals):
         f = {name: flows[name][t] for name in needed}
-        ev_power = f["pv_ev"] + f["grid_ev"] + f["solar_dis_ev"]
+        grid_to_ev = f.get("grid_dis_ev", 0.)
+        solar_export, grid_export = f.get("solar_dis_export", 0.), f.get("grid_dis_export", 0.)
+        ess_to_ev = f["solar_dis_ev"] + grid_to_ev
+        ess_to_load_or_grid = f["solar_dis_house"] + f["grid_dis_house"] + solar_export + grid_export
+        ev_power = f["pv_ev"] + f["grid_ev"] + ess_to_ev
         ac_in = f["pv_store"] + f["grid_store"]
-        ac_out = (
-            f["solar_dis_ev"]
-            + f["solar_dis_house"]
-            + f["grid_dis_house"]
-            + f["dc_invert"] * c.ac_discharge_efficiency
-        )
+        ac_out = ess_to_ev + ess_to_load_or_grid + f["dc_invert"] * c.ac_discharge_efficiency
         check(ac_in <= c.ac_charge_kw + TOL and ac_out <= c.ac_discharge_kw + TOL, f"Converter limit {t}")
         check(ac_in < TOL or ac_out < TOL, f"Converter direction {t}")
-        check(f["pv_store"] < TOL or f["grid_house"] < TOL, f"AC ESS source relabelling {t}")
-        if s.appliance and f["grid_store"]>TOL:
+        if not joint_routes:
+            check(f["pv_store"] < TOL or f["grid_house"] < TOL, f"AC ESS source relabelling {t}")
+        if s.appliance and not joint_routes and f["grid_store"] > TOL:
             support = any(interval.start<future.start<=interval.start+timedelta(hours=24)
                           and future.house_kw+dishwasher[j]-future.pv_ac_kw>max(p.billing_floor_kw,o.monthly_peak_kw if future.start.astimezone(ZoneInfo(p.timezone)).strftime("%Y-%m")==s.intervals[0].start.astimezone(ZoneInfo(p.timezone)).strftime("%Y-%m") else 0)
                           for j,future in enumerate(s.intervals[t:],t))
             support = support or any(interval.start<g.deadline<=interval.start+timedelta(hours=24) for g in s.goals)
             check(support,"ESS precharge lacks selected dishwasher/household support within 24 hours")
         charge = ac_in * c.ac_charge_efficiency + f["dc_store"] * c.dc_efficiency
-        discharge = (
-            f["solar_dis_ev"] + f["solar_dis_house"] + f["grid_dis_house"]
-        ) / c.ac_discharge_efficiency
+        discharge = (ess_to_ev + ess_to_load_or_grid) / c.ac_discharge_efficiency
         check(
             charge <= c.battery_charge_kw + TOL and discharge <= c.battery_discharge_kw + TOL,
             f"Battery rate {t}",
@@ -185,7 +189,7 @@ def validate(
         check(
             close(
                 f["pv_ev"] + f["pv_house"] + f["pv_store"] + f["export"] + f["curtail"],
-                interval.pv_ac_kw + f["dc_invert"] * c.ac_discharge_efficiency,
+                interval.pv_ac_kw + f["dc_invert"] * c.ac_discharge_efficiency + solar_export + grid_export,
             ),
             f"Solar conservation {t}",
         )
@@ -208,13 +212,14 @@ def validate(
             + (
                 f["pv_store"] * c.ac_charge_efficiency
                 + f["dc_store"] * c.dc_efficiency
-                - (f["solar_dis_ev"] + f["solar_dis_house"]) / c.ac_discharge_efficiency
+                - (f["solar_dis_ev"] + f["solar_dis_house"] + solar_export) / c.ac_discharge_efficiency
             )
             * interval.hours
         )
         grid_next = (
             f["ess_grid"]
-            + (f["grid_store"] * c.ac_charge_efficiency - f["grid_dis_house"] / c.ac_discharge_efficiency)
+            + (f["grid_store"] * c.ac_charge_efficiency
+               - (f["grid_dis_house"] + grid_to_ev + grid_export) / c.ac_discharge_efficiency)
             * interval.hours
         )
         check(
@@ -223,6 +228,7 @@ def validate(
         )
         check(discharge < TOL or solar_next + grid_next + s.ess_stock_origin_kwh >= c.ess_automatic_kwh - TOL,
               f"ESS automatic discharge floor {t}")
+        check(solar_export + grid_export <= f["export"] + TOL, f"ESS export allocation {t}")
         check(ev_power < TOL or interval.available, f"Away charging {t}")
         amps1, amps3 = f["amps_one"], f["amps_three"]
         for amps, phase in ((amps1, 1), (amps3, 3)):
@@ -303,10 +309,11 @@ def validate(
                     elapsed = (point - interval.start).total_seconds() / 3600
                     ev_hours = delivered / expected_power / 3600 if expected_power > TOL else 0.
                     solar_at = f["ess_solar"] + elapsed * (f["dc_store"] * c.dc_efficiency
-                        + f["pv_store"] * c.ac_charge_efficiency - f["solar_dis_house"] / c.ac_discharge_efficiency)
+                        + f["pv_store"] * c.ac_charge_efficiency - (f["solar_dis_house"] + solar_export) / c.ac_discharge_efficiency)
                     solar_at -= ev_hours * f["solar_dis_ev"] / c.ac_discharge_efficiency
                     grid_at = f["ess_grid"] + elapsed * (f["grid_store"] * c.ac_charge_efficiency
-                        - f["grid_dis_house"] / c.ac_discharge_efficiency)
+                        - (f["grid_dis_house"] + grid_export) / c.ac_discharge_efficiency)
+                    grid_at -= ev_hours * grid_to_ev / c.ac_discharge_efficiency
                     check(solar_at >= -TOL and grid_at >= -TOL
                           and solar_at + grid_at <= c.ess_capacity_kwh - s.ess_stock_origin_kwh + TOL,
                           f"EV transition event stock {t}")
@@ -321,10 +328,10 @@ def validate(
                 check(f["pv_ev"] / fraction + f["pv_house"] + f["pv_store"]
                       <= interval.pv_ac_kw + f["dc_invert"] * c.ac_discharge_efficiency + TOL,
                       f"Instantaneous EV solar supply {t}")
-                check(f["solar_dis_ev"] / fraction + f["solar_dis_house"] + f["grid_dis_house"]
+                check(ess_to_ev / fraction + ess_to_load_or_grid
                       + f["dc_invert"] * c.ac_discharge_efficiency <= c.ac_discharge_kw + TOL,
                       f"Instantaneous EV converter supply {t}")
-                check((f["solar_dis_ev"] / fraction + f["solar_dis_house"] + f["grid_dis_house"])
+                check((ess_to_ev / fraction + ess_to_load_or_grid)
                       / c.ac_discharge_efficiency <= c.battery_discharge_kw + TOL,
                       f"Instantaneous EV battery supply {t}")
         check(close(ev_power, expected_power), f"EV mode power {t}")
@@ -336,9 +343,10 @@ def validate(
         quarter = interval.start.replace(minute=interval.start.minute // 15 * 15, second=0, microsecond=0)
         quarters[quarter][0] += imp * interval.hours
         quarters[quarter][1] += f["grid_ev"] * interval.hours
-        quarters[quarter][2] += f["grid_store"] * interval.hours
+        induced_ess_import = min(f["pv_store"], f["grid_house"]) if joint_routes else 0.
+        quarters[quarter][2] += (f["grid_store"] + induced_ess_import) * interval.hours
         source_prefix.append(
-            source_prefix[-1] + (f["pv_ev"] + f["solar_dis_ev"]) * interval.hours * c.ev_efficiency
+            source_prefix[-1] + (f["pv_ev"] + ess_to_ev) * interval.hours * c.ev_efficiency
         )
         charged_prefix.append(charged_prefix[-1] + ev_power * interval.hours * c.ev_efficiency)
         withdrawal_prefix.append(withdrawal_prefix[-1] + interval.withdrawal_kwh)

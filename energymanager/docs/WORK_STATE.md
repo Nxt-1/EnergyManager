@@ -106,17 +106,19 @@ or the referenced external checkpoint. Historical wording is not new authorizati
 - Scope is local implementation and offline verification of the whole package.
   Reference the current primary ARCHITECTURE and VERIFICATION documents. Release,
   migration and live device access are outside this task.
-- **Partial checkpoint, 26/11/2026.** Immediate activation, the application
-  worker watchdog, ESS percentage settings, measured AC allowances and P1 timing
-  are implemented locally. See external `checkpoints/v5-joint-planner-ess/REPORT.md`
-  and `runs/v5-stage3/` for focused tests and the synthetic reserve comparison.
-  The ordinary solver still uses the released multi-stage formulation. Complete
-  the replacement objective, all routes and exact protocol transitions, persistent
-  required-work credit, purposeful export/refill and pre-timeout candidate retention
-  before acceptance. Several legacy running-task tests expose the interaction
-  between immediate activation and the old solver's phase/cost review. Keep
-  this chat and worktree active. Final representative comparison and release
-  checks are pending.
+- **Partial checkpoint, 26/11/2026.** The branch has immediate activation,
+  the application watchdog, ESS percentage limits, measured AC allowances,
+  P1 timing, and durable archive evidence for candidates checked before an
+  overrun. The phase-necessity rechecks pass. The legacy high-price running-task
+  case still exposes the rolling comparison gate.
+- The offline weighted planner joins finance, interruptions, bounded readiness
+  and battery care, and includes grid-origin ESS-to-EV and stored-ESS export.
+  The application still uses the legacy calculation path. Full acceptance needs
+  exact current and phase paths, the remaining source permissions, persistent
+  required-work credit, purposeful dispatch and reserve refill, activation of
+  the replacement, and the representative comparison. See the prior external
+  `checkpoints/v5-joint-planner-ess/REPORT.md` and current
+  `runs/v5-stage3/continued-checkpoint.md`. Keep this chat and worktree active.
 
 ## Registered chats
 

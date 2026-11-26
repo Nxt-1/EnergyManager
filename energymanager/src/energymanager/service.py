@@ -571,6 +571,8 @@ class Application:
         if deadline is None:
             deadline = monotonic() + MAX_REQUEST_SECONDS
         request_id = self.planning_request_id
+        if self.worker:
+            self.worker.checked_candidate = None
         self.calculating_revision = snapshot.revision
         self.planning_activity.update(state="calculating", started_at=self.now(), finished_at=None, stage="inputs")
         work = asyncio.create_task(self.calculate_plan(snapshot, request_id, deadline))
@@ -584,6 +586,7 @@ class Application:
                 await asyncio.gather(work, return_exceptions=True)
                 if self.worker:
                     await self.worker.close()
+                await self.archive_checked_candidate(snapshot, "superseded_candidate")
                 self.store.event("planning_cancelled", {"request_id": request_id, "snapshot_id": snapshot.id,
                                                         "revision": snapshot.revision,
                                                         "replacement_request_id": self.planning_request_id})
@@ -641,6 +644,7 @@ class Application:
             except WorkerExited as exc:
                 self.status, self.error = "solver_error", str(exc)
                 self.finish_planning("error")
+                await self.archive_checked_candidate(snapshot, "interrupted_candidate")
                 self.store.event("worker_restarted", {"reason": str(exc)})
                 await self.planning_retry_failed(self.error)
                 await asyncio.sleep(1)
@@ -650,6 +654,7 @@ class Application:
             except (RuntimeError, ValueError, OSError) as exc:
                 self.status, self.error = "solver_error", str(exc)
                 self.finish_planning("error")
+                await self.archive_checked_candidate(snapshot, "interrupted_candidate")
                 self.store.event("solver_error", {"type": type(exc).__name__, "reason": str(exc)})
                 await self.planning_retry_failed(self.error)
                 continue
@@ -680,6 +685,7 @@ class Application:
                 await self.planning_overrun(snapshot, "Planning request expired during admission", result)
                 continue
             if errors:
+                await self.archive_checked_candidate(snapshot, "rejected_request_candidate")
                 if result.get("appliance_conflict"):
                     self.appliance_runs.accepted(result)
                 result["publication_errors"] = errors
@@ -743,7 +749,17 @@ class Application:
         self.store.event("planning_overrun", {"reason": reason, "snapshot_id": snapshot.id})
         if result is not None:
             await self.record_decision(snapshot, result, "expired")
+        else:
+            await self.archive_checked_candidate(snapshot, "expired_candidate")
         await self.planning_retry_failed(reason)
+
+    async def archive_checked_candidate(self, snapshot: Snapshot, disposition: str) -> None:
+        if not self.worker or (witness := self.worker.checked_candidate) is None:
+            return
+        self.worker.checked_candidate = None
+        if (witness.get("input_digest") == snapshot.digest and witness.get("snapshot_id") == snapshot.id
+                and witness.get("validation", {}).get("passed")):
+            await self.record_decision(snapshot, witness, disposition)
 
     async def record_decision(self, snapshot: Snapshot, result: dict[str, Any], disposition: str) -> bool:
         try:

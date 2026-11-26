@@ -151,8 +151,8 @@ def seed(model: JointModel, peak_limit_kw: float | None = None,
             committed_kw, phases = commitment
             amps = round(committed_kw * 1000 / (phases * c.voltage)) if interval.available else 0
             power = amps * phases * c.voltage / 1000
-        if (interval.start - s.intervals[0].start).total_seconds() < 15 and phases != (
-                s.execution["initial_phase"] if s.execution else o.ev_phases):
+        if (s.execution is None and (interval.start - s.intervals[0].start).total_seconds() < 15
+                and phases != o.ev_phases):
             amps = 0
             power = 0
         if power == 0:

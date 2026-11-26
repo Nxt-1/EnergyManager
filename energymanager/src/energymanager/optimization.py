@@ -142,9 +142,15 @@ class JointModel:
         relaxed_service: bool = False,
         ev_total_limit: float | None = None,
         tight_ceilings: bool = False,
+        joint_routes: bool = False,
     ) -> None:
         execution_protocol(snapshot)
         self.snapshot = snapshot
+        self.joint_routes = joint_routes
+        self.ess_ev_sources = ("solar_dis_ev", "grid_dis_ev") if joint_routes else ("solar_dis_ev",)
+        self.ess_export_sources = ("solar_dis_export", "grid_dis_export") if joint_routes else ()
+        self.ev_sources = ("pv_ev", "grid_ev", *self.ess_ev_sources)
+        self.ess_other_sources = ("solar_dis_house", "grid_dis_house", *self.ess_export_sources)
         self.deadline_bounds: dict[str, int] | None = None
         self.linear = LinearModel()
         self.optional = optional
@@ -190,6 +196,9 @@ class JointModel:
             "dc_invert",
         ):
             m.variable(name, n, c.grid_connection_kw + c.dc_charge_kw)
+        if self.joint_routes:
+            for name in ("grid_dis_ev", *self.ess_export_sources):
+                m.variable(name, n, c.ac_discharge_kw)
         ev = m.variable("ev_energy", n + 1, s.ev_ceiling_kwh)
         solar = m.variable("ess_solar", n + 1, c.ess_capacity_kwh - s.ess_stock_origin_kwh)
         grid = m.variable("ess_grid", n + 1, c.ess_capacity_kwh - s.ess_stock_origin_kwh)
@@ -268,7 +277,7 @@ class JointModel:
                 return v[name][t]
 
             power_terms = [(get("amps_one"), c.voltage / 1000), (get("amps_three"), c.voltage * 3 / 1000)]
-            charge_terms = [(get(name), 1) for name in ("pv_ev", "grid_ev", "solar_dis_ev")]
+            charge_terms = [(get(name), 1) for name in self.ev_sources]
             if s.execution is None:
                 m.equality(charge_terms + [(index, -coef) for index, coef in power_terms])
             for phase, phase_allowed in (("one", 1 in c.phases), ("three", 3 in c.phases)):
@@ -277,10 +286,9 @@ class JointModel:
                 m.row([(amps, 1), (phase_active, -c.minimum_current_a)], lower=0)
                 if not phase_allowed or not interval.available:
                     m.upper[phase_active] = 0
-                if (interval.start - s.intervals[0].start).total_seconds() < 15 and (phase == "three") != (
-                    (s.execution["initial_phase"] if s.execution else o.ev_phases) == 3
-                ):
-                    m.upper[phase_active] = 0
+                if s.execution is None and (interval.start - s.intervals[0].start).total_seconds() < 15:
+                    if (phase == "three") != (o.ev_phases == 3):
+                        m.upper[phase_active] = 0
             m.row([(get("one"), 1), (get("three"), 1)], upper=1)
             commitment = s.ev_commitment(t)
             if commitment is not None:
@@ -293,13 +301,9 @@ class JointModel:
                     m.equality([(get(f"amps_{mode}"), 1)], amps if hold_active else 0)
             # The converter direction is separate from net battery direction.
             ac_charge = [(get("pv_store"), 1), (get("grid_store"), 1)]
-            battery_dis = [
-                (get(name), 1 / c.ac_discharge_efficiency)
-                for name in ("solar_dis_ev", "solar_dis_house", "grid_dis_house")
-            ]
-            converter_out: list[tuple[int, float]] = [
-                (get(name), 1) for name in ("solar_dis_ev", "solar_dis_house", "grid_dis_house")
-            ]
+            discharge_sources = (*self.ess_ev_sources, *self.ess_other_sources)
+            battery_dis = [(get(name), 1 / c.ac_discharge_efficiency) for name in discharge_sources]
+            converter_out: list[tuple[int, float]] = [(get(name), 1) for name in discharge_sources]
             converter_out.append((get("dc_invert"), c.ac_discharge_efficiency))
             m.row(ac_charge + [(get("converter_charge"), -c.ac_charge_kw)], upper=0)
             m.row(converter_out + [(get("converter_charge"), c.ac_discharge_kw)], upper=c.ac_discharge_kw)
@@ -327,7 +331,7 @@ class JointModel:
                     (get("dc_store"), -dt * c.dc_efficiency),
                     (get("solar_dis_ev"), dt / c.ac_discharge_efficiency),
                     (get("solar_dis_house"), dt / c.ac_discharge_efficiency),
-                ]
+                ] + ([(get("solar_dis_export"), dt / c.ac_discharge_efficiency)] if self.joint_routes else [])
             )
             m.equality(
                 [
@@ -335,19 +339,23 @@ class JointModel:
                     (grid[t], -1),
                     (get("grid_store"), -dt * c.ac_charge_efficiency),
                     (get("grid_dis_house"), dt / c.ac_discharge_efficiency),
-                ]
+                ] + ([(get(name), dt / c.ac_discharge_efficiency)
+                      for name in ("grid_dis_export", "grid_dis_ev")] if self.joint_routes else [])
             )
             m.equality(
                 [(get(name), 1) for name in ("pv_ev", "pv_house", "pv_store", "export", "curtail")]
-                + [(get("dc_invert"), -c.ac_discharge_efficiency)],
+                + [(get("dc_invert"), -c.ac_discharge_efficiency)]
+                + [(get(name), -1) for name in self.ess_export_sources],
                 interval.pv_ac_kw,
             )
-            # Canonical AC provenance: household imports cannot hide nominally solar ESS precharging.
-            m.row([(get("pv_store"), 1), (get("pv_store_mode"), -c.ac_charge_kw)], upper=0)
-            m.row(
-                [(get("grid_house"), 1), (get("pv_store_mode"), c.grid_connection_kw if s.appliance else interval.house_kw)],
-                upper=c.grid_connection_kw if s.appliance else interval.house_kw
-            )
+            if self.joint_routes:
+                m.row([(get(name), 1) for name in self.ess_export_sources] + [(get("export"), -1)], upper=0)
+                m.row([(get("pv_store"), 1), (get("pv_store_mode"), -c.ac_charge_kw)], upper=0)
+            else:
+                # Preserve the historical source allocation rule for its replay model.
+                m.row([(get("pv_store"), 1), (get("pv_store_mode"), -c.ac_charge_kw)], upper=0)
+                house_limit = c.grid_connection_kw if s.appliance else interval.house_kw
+                m.row([(get("grid_house"), 1), (get("pv_store_mode"), house_limit)], upper=house_limit)
             m.equality(
                 [(get(name), 1) for name in ("pv_house", "grid_house", "solar_dis_house", "grid_dis_house")]
                 + ([(get("dishwasher_power"),-1)] if s.appliance else []),
@@ -365,7 +373,7 @@ class JointModel:
                     (v["non_grid_cumulative"][t], -1),
                     (get("pv_ev"), -dt * c.ev_efficiency),
                     (get("solar_dis_ev"), -dt * c.ev_efficiency),
-                ]
+                ] + ([(get("grid_dis_ev"), -dt * c.ev_efficiency)] if self.joint_routes else [])
             )
             m.equality(
                 [
@@ -396,9 +404,9 @@ class JointModel:
                     position=bisect_right(times,interval.start)
                     if position<len(times) and times[position]<=interval.start+timedelta(hours=24):
                         support_columns.append(column)
-            if not grid_ess or not (ordinary_support or support_columns):
+            if not self.joint_routes and (not grid_ess or not (ordinary_support or support_columns)):
                 m.upper[get("grid_store")] = 0
-            elif not ordinary_support:
+            elif not self.joint_routes and not ordinary_support:
                 m.row([(get("grid_store"),1)]+[(column,-c.ac_charge_kw) for column in support_columns],upper=0)
             imp = [(get(name), 1) for name in ("grid_ev", "grid_house", "grid_store")]
             m.row(imp + [(get("grid_direction"), -c.grid_connection_kw)], upper=0)
@@ -479,7 +487,7 @@ class JointModel:
             deficits.append((k, target + withdrawals - o.ev_kwh))
             deficit_slacks.append(slack)
         energy_need = max([0.0] + [value for _, value in deficits])
-        if self.optional and energy_need <= 1e-7:
+        if self.optional and not self.joint_routes and energy_need <= 1e-7:
             for t in range(n):
                 elapsed = 0.0
                 k = t
@@ -575,6 +583,12 @@ class JointModel:
                     [(v[resource][t], s.intervals[t].hours) for t in slots] + [(controlled, -big_quarter)],
                     upper=0,
                 )
+                if self.joint_routes and resource == "grid_store":
+                    # PV can supply storage while the house imports. This
+                    # allocation cannot bypass the ESS quarter permission.
+                    for t in slots:
+                        m.row([(v["grid_house"][t], 1.), (v["pv_store_mode"][t], c.grid_connection_kw),
+                               (controlled, -c.grid_connection_kw)], upper=c.grid_connection_kw)
                 extensions: list[tuple[int, float]] = []
                 if resource == "grid_ev":
                     for g in eligible:
@@ -620,7 +634,7 @@ class JointModel:
                         extensions.append((appliance_grant,-(task["approved_peak_kw"]-automatic)*.25))
                 if extensions:
                     m.row([(index, 1) for index, _ in extensions], upper=1)
-                allowed = automatic if (eligible or resource == "grid_store" and grid_ess) else baseline
+                allowed = automatic if (eligible or resource == "grid_store" and (grid_ess or self.joint_routes)) else baseline
                 # Uncontrollable house demand may exceed permission, but controlled purchases cannot add to it.
                 m.row(
                     terms + [(controlled, big_quarter)] + extensions,
@@ -824,7 +838,7 @@ class JointModel:
             while first_event < len(events) and (s.intervals[events[first_event][0]].start
                     + timedelta(seconds=events[first_event][2]) <= interval.start):
                 first_event += 1
-            power: list[tuple[int, float]] = [(v[name][t], 1) for name in ("pv_ev", "grid_ev", "solar_dis_ev")]
+            power: list[tuple[int, float]] = [(v[name][t], 1) for name in self.ev_sources]
             power += [(v["amps_one"][t], -c.voltage / 1000),
                       (v["amps_three"][t], -3 * c.voltage / 1000)]
             overlapping = []
@@ -855,11 +869,7 @@ class JointModel:
                           (v["grid_store"][t], 1)], c.grid_connection_kw),
                         ([(v["pv_ev"][t], 1 / fraction), (v["pv_house"][t], 1),
                           (v["pv_store"][t], 1), (v["dc_invert"][t], -c.ac_discharge_efficiency)], interval.pv_ac_kw),
-                        ([(v["solar_dis_ev"][t], 1 / fraction), (v["solar_dis_house"][t], 1),
-                          (v["grid_dis_house"][t], 1), (v["dc_invert"][t], c.ac_discharge_efficiency)], c.ac_discharge_kw),
-                        ([(v["solar_dis_ev"][t], 1 / fraction / c.ac_discharge_efficiency),
-                          (v["solar_dis_house"][t], 1 / c.ac_discharge_efficiency),
-                          (v["grid_dis_house"][t], 1 / c.ac_discharge_efficiency)], c.battery_discharge_kw),
+                        *self.ess_instantaneous_limits(t, 1 / fraction),
                     ]
                     for terms, upper in limits:
                         bound = sum(max(0, coefficient) * m.upper[index] for index, coefficient in terms)
@@ -870,6 +880,15 @@ class JointModel:
         m.execution_check = self.execution_corrections
         m.variables.pop("_execution_product", None)
         m.variables["execution_loss"] = [product for product, _, _ in self.execution_products]
+
+    def ess_instantaneous_limits(self, t: int, ev_ratio: float) -> list[tuple[list[tuple[int, float]], float]]:
+        v, c = self.linear.variables, self.snapshot.capabilities
+        power = ([(v[name][t], ev_ratio) for name in self.ess_ev_sources]
+                 + [(v[name][t], 1.) for name in self.ess_other_sources])
+        return [
+            (power + [(v["dc_invert"][t], c.ac_discharge_efficiency)], c.ac_discharge_kw),
+            ([(column, weight / c.ac_discharge_efficiency) for column, weight in power], c.battery_discharge_kw),
+        ]
 
     def execution_corrections(self, values: list[float]) -> tuple[list[int], list[float]]:
         """Candidate-local ramp energy, leaving the released optimization horizon unchanged."""
@@ -920,11 +939,7 @@ class JointModel:
                 ([(v["grid_ev"][t], ratio), (v["grid_house"][t], 1), (v["grid_store"][t], 1)], c.grid_connection_kw),
                 ([(v["pv_ev"][t], ratio), (v["pv_house"][t], 1), (v["pv_store"][t], 1),
                   (v["dc_invert"][t], -c.ac_discharge_efficiency)], s.intervals[t].pv_ac_kw),
-                ([(v["solar_dis_ev"][t], ratio), (v["solar_dis_house"][t], 1), (v["grid_dis_house"][t], 1),
-                  (v["dc_invert"][t], c.ac_discharge_efficiency)], c.ac_discharge_kw),
-                ([(v["solar_dis_ev"][t], ratio / c.ac_discharge_efficiency),
-                  (v["solar_dis_house"][t], 1 / c.ac_discharge_efficiency),
-                  (v["grid_dis_house"][t], 1 / c.ac_discharge_efficiency)], c.battery_discharge_kw),
+                *self.ess_instantaneous_limits(t, ratio),
             ]
             for terms, upper in limits:
                 model.addRow(-INF, upper, len(terms), np.asarray([i for i, _ in terms], dtype=np.int32),
@@ -941,6 +956,10 @@ class JointModel:
                          (v["solar_dis_ev"][t], -ev_hours / c.ac_discharge_efficiency)]
                 restricted = [(v["ess_grid"][t], 1), (v["grid_store"][t], elapsed * c.ac_charge_efficiency),
                               (v["grid_dis_house"][t], -elapsed / c.ac_discharge_efficiency)]
+                if self.joint_routes:
+                    solar.append((v["solar_dis_export"][t], -elapsed / c.ac_discharge_efficiency))
+                    restricted.extend(((v["grid_dis_export"][t], -elapsed / c.ac_discharge_efficiency),
+                                       (v["grid_dis_ev"][t], -ev_hours / c.ac_discharge_efficiency)))
                 for terms, lower, upper in ((solar, 0., INF), (restricted, 0., INF),
                         (solar + restricted, 0., c.ess_capacity_kwh - s.ess_stock_origin_kwh)):
                     model.addRow(lower, upper, len(terms), np.asarray([i for i, _ in terms], dtype=np.int32),
@@ -1181,7 +1200,9 @@ class JointModel:
             warm = self.canonical_values(warm)
             model.setSolution(len(warm), np.arange(len(warm), dtype=np.int32), np.asarray(warm))
         model.setOptionValue("time_limit", max(0.001, seconds - (monotonic() - before)))
+        native_at = monotonic()
         model.run()
+        native_seconds = monotonic() - native_at
         info = model.getInfo()
         status = model.modelStatusToString(model.getModelStatus())
         feasible = info.primal_solution_status == highspy.SolutionStatus.kSolutionStatusFeasible
@@ -1189,6 +1210,7 @@ class JointModel:
             "status": status,
             "feasible": feasible,
             "seconds": monotonic() - before,
+            "native_seconds": native_seconds,
             "columns": model.getNumCol(),
             "rows": model.getNumRow(),
             "integers": len(m.integer),
@@ -1215,14 +1237,22 @@ class JointModel:
                     [proposed[i] for i in m.variables["amps_one"]], [proposed[i] for i in m.variables["amps_three"]],
                     [proposed[i] for i in m.variables["ev_energy"]])
                 if any(abs(x) > 1e-7 for x in corrections) or any(len(segments) > 1 for segments in trace):
-                    remaining = seconds - (monotonic() - before)
-                    if remaining <= .001 or not self.reconcile_transition(model, proposed, remaining):
-                        return {**result, "raw_search_status": result["status"], "repair_status": model.modelStatusToString(model.getModelStatus()),
-                                "feasible": False, "status": "Transition candidate unresolved", "bound": None, "gap": None,
+                    repair_at = monotonic()
+                    remaining = seconds - (repair_at - before)
+                    repaired = remaining > .001 and self.reconcile_transition(model, proposed, remaining)
+                    result.update(
+                        raw_search_status=result["status"],
+                        repair_status=model.modelStatusToString(model.getModelStatus()) if remaining > .001
+                        else "Skipped: time budget exhausted",
+                        repair_seconds=monotonic() - repair_at,
+                        bound=None,
+                        gap=None,
+                        transition_scope="fixed integer profile; joint source/stock/peak reallocation",
+                    )
+                    if not repaired:
+                        return {**result, "feasible": False, "status": "Transition candidate unresolved",
                                 "seconds": monotonic() - before}
-                    result.update(raw_search_status=result["status"], repair_status=model.modelStatusToString(model.getModelStatus()),
-                                  status="Transition candidate checked", bound=None, gap=None,
-                                  transition_scope="fixed integer profile; joint source/stock/peak reallocation")
+                    result["status"] = "Transition candidate checked"
             values = self.canonical_values(list(model.getSolution().col_value))
             result["canonical_objective"] = self.value(
                 objective if objective is not None else self.economic, values

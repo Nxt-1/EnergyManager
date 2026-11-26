@@ -5,11 +5,10 @@ from __future__ import annotations
 import os
 import asyncio
 from collections.abc import Callable
-from functools import partial
 from multiprocessing import parent_process, get_context
 from multiprocessing.process import BaseProcess
 from threading import Thread
-from time import sleep
+from time import monotonic, sleep
 from traceback import format_exc
 from typing import Any, Protocol
 
@@ -17,7 +16,12 @@ from .planner import plan_snapshot
 
 MAX_REQUEST_SECONDS = 120.0
 
-Calculation = Callable[[dict[str, Any], Callable[[str], None]], dict[str, Any]]
+class Calculation(Protocol):
+    def __call__(
+        self, data: dict[str, Any], progress: Callable[[str], None], *,
+        wall_deadline: float | None = None,
+        on_checked: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]: ...
 
 
 class PlanningOverrun(RuntimeError):
@@ -36,11 +40,13 @@ class WorkerPipe(Protocol):
     def close(self) -> None: ...
 
 
-def calculate_in_process(data: dict[str, Any], sender: WorkerPipe, calculate: Calculation) -> None:
+def calculate_in_process(data: dict[str, Any], sender: WorkerPipe, calculate: Calculation,
+                         deadline: float | None) -> None:
     """Send real stage changes and the result over the private parent pipe."""
     watch_parent()
     try:
-        result = calculate(data, lambda stage: sender.send(("stage", stage)))
+        result = calculate(data, lambda stage: sender.send(("stage", stage)), wall_deadline=deadline,
+                           on_checked=lambda witness: sender.send(("checked", witness)))
         sender.send(("result", result))
     except Exception:
         sender.send(("error", format_exc()[-8000:]))
@@ -73,6 +79,7 @@ class PlanningWorker:
         self.process: BaseProcess | None = None
         self.receiver: WorkerPipe | None = None
         self.cleanup: asyncio.Task[None] | None = None
+        self.checked_candidate: dict[str, Any] | None = None
 
     async def run(self, data: dict[str, Any], progress: Callable[[str], None], *,
                   deadline: float | None = None) -> dict[str, Any]:
@@ -80,10 +87,8 @@ class PlanningWorker:
             raise RuntimeError("A planning worker is already active")
         context = get_context("spawn")
         receiver, sender = context.Pipe(duplex=False)
-        calculation = self.calculate
-        if calculation is plan_snapshot and deadline is not None:
-            calculation = partial(plan_snapshot, wall_deadline=deadline)
-        process = context.Process(target=calculate_in_process, args=(data, sender, calculation), daemon=True)
+        self.checked_candidate = None
+        process = context.Process(target=calculate_in_process, args=(data, sender, self.calculate, deadline), daemon=True)
         self.process, self.receiver = process, receiver
         launch = asyncio.create_task(asyncio.to_thread(process.start))
         try:
@@ -96,6 +101,9 @@ class PlanningWorker:
                     raise WorkerExited("The planning worker exited without a result") from exc
                 if kind == "stage":
                     progress(body)
+                elif kind == "checked":
+                    if deadline is None or monotonic() < deadline:
+                        self.checked_candidate = body
                 elif kind == "result":
                     return body
                 else:
