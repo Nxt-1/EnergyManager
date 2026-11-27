@@ -161,7 +161,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 now = datetime.fromisoformat(row["last_reported"])
             return {"s": row["state"], "a": row["attributes"], "lu": now.timestamp()}
 
-        initial_at = datetime.now(UTC)
+        initial_at = issued - timedelta(hours=3)
         rows = {entity: compressed(entity, initial_at) for entity in entities}
         await ws.send_json({"type": "event", "id": subscription_id, "event": {"a": rows}})
 
@@ -465,6 +465,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 vehicle = current["charger"]["vehicle_charging"]
                 assert vehicle["configured"] and vehicle["state"] == "IN_PROGRESS"
                 assert vehicle["vehicle_observed_at"] is None and vehicle["attributes"]["chargingStatus"] == "IN_PROGRESS"
+                assert datetime.fromisoformat(vehicle["reported_at"]) == issued - timedelta(hours=3)
                 assert not calls  # Startup and planning do not enable hardware.
                 baseline_control_max = max(application.response_seconds, default=0)
                 baseline_ticks = len(application.response_seconds)
@@ -539,7 +540,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     "version": current["version"],
                     "startup_recovery_seconds": recovery_seconds,
                     "provenance": current["provenance"],
-                    "accepted_seconds": monotonic() - before,
+                    "accepted_seconds": current["planning_activity"]["elapsed_seconds"],
+                    "fixture_seconds": monotonic() - before,
                     "intervals": len(current["accepted"]["intervals"]),
                     "planning_route": accepted["planning_route"],
                     "planning_budget_seconds": application.policy.planning_budget_seconds,
@@ -565,7 +567,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         "persisted measured household baseline; no prepared forecast endpoint",
                         "separate P1 powers, kW quarter demand and go-e selector readback",
                         "daily import/export use synthetic cumulative P1 counters and midnight HA history",
-                        "all HA states carry three-hour-old report metadata; validated input reads still drive forecasting/control",
+                        "the initial state has three-hour-old HA metadata; current push deltas drive updates",
                         "go-e numeric states, advancing seconds heartbeat and current/force/phase readbacks on fake HA",
                         "configured optional vehicle status and bounded attributes from fake HA; vehicle measurement age remains unknown",
                         "hardware-off stop confirmed by new device and zero-power observations before injecting preview faults",
