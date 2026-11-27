@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import timedelta
 from time import monotonic
 from typing import TYPE_CHECKING
 
-from .domain import instant
+from .domain import Snapshot, instant
 from .execution import CURRENT_STEP_SECONDS, EVPhaseClock, initial_ev_phase_clock
+from .required_work import required_envelope
 
 if TYPE_CHECKING:
     from .optimization import JointModel
@@ -48,16 +50,9 @@ def advance(
     return ChargerState(timing, current, max(0., next_down - duration)), area, peak
 
 
-def add_ev_path(model: JointModel, deadline: float, *, ev_off_from: int | None = None) -> None:
-    """Link a deterministic state path to EV energy and peak source constraints.
-
-    The command selector is integer. Arc flows can be continuous because the
-    initial state and selected command determine exactly one successor.
-    """
-    s, m = model.snapshot, model.linear
-    assert s.execution is not None
+def initial_charger_state(s: Snapshot) -> ChargerState:
     c, o = s.capabilities, s.observation
-    charger = s.execution.get("charger") or {}
+    charger = (s.execution or {}).get("charger") or {}
     timing = initial_ev_phase_clock(s)
     phase = timing.phase
     current = charger.get("current_a")
@@ -71,7 +66,70 @@ def add_ev_path(model: JointModel, deadline: float, *, ev_off_from: int | None =
     if pending and active:
         current = max(current, pending["value"])
         down = CURRENT_STEP_SECONDS
-    initial = ChargerState(timing, int(current) if active else 0, down)
+    return ChargerState(timing, int(current) if active else 0, down)
+
+
+def continued_service_path(s: Snapshot) -> list[tuple[int, int]] | None:
+    """Propose a quantized continuation using forecast household and meter headroom."""
+    c, o, p = s.capabilities, s.observation, s.policy
+    state = initial_charger_state(s)
+    phase = state.timing.selector or state.timing.phase
+    goals = required_envelope(s, o.ev_kwh)
+    if not state.delivering_a or not goals or phase not in c.phases:
+        return None
+    deadline, need = goals[0]
+    goal_index = 0
+    delivered, stock = 0., o.ev_kwh
+    meter_ceiling = s.metered_ev_ceilings_kwh()
+    allowance = max(p.billing_floor_kw, o.monthly_peak_kw, p.automatic_peak_kw) * .25
+    imported = o.quarter_import_kwh
+    quarter = s.intervals[0].start.replace(minute=s.intervals[0].start.minute // 15 * 15, second=0, microsecond=0)
+    path = []
+    for t, interval in enumerate(s.intervals):
+        quarter_end = quarter + timedelta(minutes=15)
+        if interval.start >= quarter_end:
+            quarter = interval.start.replace(minute=interval.start.minute // 15 * 15, second=0, microsecond=0)
+            quarter_end = quarter + timedelta(minutes=15)
+            imported = 0.
+        seconds = interval.hours * 3600
+        house = interval.house_kw - interval.pv_ac_kw
+        room = min(c.grid_connection_kw, max(0., allowance - imported) * 3600
+                   / (quarter_end - interval.start).total_seconds()) - house
+        command = (0, 0)
+        next_state, area, _ = advance(state, *command, seconds)
+        if (interval.available and interval.ev_state_known and s.ev_known_at(t)
+                and not s.ev_commitment(t) and delivered < goals[-1][1] - 1e-8):
+            for amps in range(c.maximum_current_a, c.minimum_current_a - 1, -1):
+                candidate, amp_seconds, peak = advance(state, phase, amps, seconds)
+                power_factor = phase * c.voltage / 1000
+                gain = amp_seconds * power_factor * c.ev_efficiency / 3600
+                if (peak * power_factor <= room + 1e-8
+                        and stock + gain <= min(meter_ceiling[t], s.ev_ceiling_kwh) + 1e-8):
+                    command, next_state, area = (phase, amps), candidate, amp_seconds
+                    break
+        power_area = area * command[0] * c.voltage / 1000
+        gain = power_area * c.ev_efficiency / 3600
+        imported += max(0., house * seconds + power_area) / 3600
+        stock += gain - interval.withdrawal_kwh
+        delivered += gain
+        path.append(command)
+        state = next_state
+        if goal_index < len(goals) and interval.end >= deadline:
+            if delivered < need - 1e-8:
+                return None
+            goal_index += 1
+            if goal_index < len(goals):
+                deadline, need = goals[goal_index]
+    return path
+
+
+def add_ev_path(
+    model: JointModel, deadline: float, *, ev_off_from: int | None = None,
+    ev_commands: list[tuple[int, int]] | None = None,
+) -> None:
+    """Link exact timed command paths to EV energy and instantaneous source limits."""
+    s, m, c = model.snapshot, model.linear, model.snapshot.capabilities
+    initial = initial_charger_state(s)
     incoming: dict[ChargerState, list[int]] = {initial: []}
     all_commands = [(0, 0)] + [(mode, amps) for mode in c.phases
                                 for amps in range(c.minimum_current_a, c.maximum_current_a + 1)]
@@ -82,6 +140,8 @@ def add_ev_path(model: JointModel, deadline: float, *, ev_off_from: int | None =
         commands = all_commands if interval.available and interval.ev_state_known and s.ev_known_at(t) else [(0, 0)]
         if ev_off_from is not None and t >= ev_off_from:
             commands = [(0, 0)]
+        if ev_commands is not None:
+            commands = [ev_commands[t]] if ev_commands[t] in commands else []
         commitment = s.ev_commitment(t)
         if commitment is not None:
             kw, committed_phase = commitment

@@ -14,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from energymanager import __version__
 from energymanager.domain import Snapshot, json_data
 from energymanager.execution import freeze_execution
-from energymanager.planner import plan_joint_snapshot, plan_snapshot
+from energymanager.planner import Planner, plan_joint_snapshot, plan_snapshot
 from energymanager.service import Application
 from energymanager.store import StorageUnavailable, Store
 from energymanager.validation import validate
@@ -229,6 +229,113 @@ async def test_superseded_generation_cannot_commit_activation(tmp_path, monkeypa
     assert store.decision(checked["id"]) is None
     assert any(row["disposition"] == "adoption_candidate" for row in store.decisions())
     store.close()
+
+
+@pytest.mark.parametrize("mode", ["manual", "manual_advisory", "bosch", "bosch_conflict"])
+async def test_default_worker_publishes_ordinary_and_guarded_routes(tmp_path, monkeypatch, mode):
+    from datetime import timedelta
+    from test_appliance_planning import task
+    from test_ev_feedback import confirm, goal, manual_update
+    from test_ev_progress import C, P, update
+    from test_manual_planning import context
+    from energymanager.ev_progress import EVProgress
+
+    if mode == "manual_advisory":
+        store, _, snapshot = context(tmp_path)
+    elif mode == "manual":
+        store = Store(tmp_path / "manual.sqlite")
+        progress = EVProgress(store)
+        update(progress, 0, 100)
+        requirement = confirm(progress, soc=49.9, g=goal(3600))
+        observation = manual_update(progress, 0, 100, requirement)
+        base = tiny(hours=1)
+        shift = observation.at - base.observation.at
+        snapshot = replace(base, observation=observation, capabilities=replace(C, phases=(3,)),
+                           policy=replace(P, planning_budget_seconds=6), goals=(requirement,),
+                           forecast_at=observation.at,
+                           intervals=tuple(replace(i, start=i.start+shift, end=i.end+shift) for i in base.intervals))
+    else:
+        store = Store(tmp_path / "bosch.sqlite")
+        snapshot = tiny(hours=2, house=2 if mode == "bosch_conflict" else .4,
+                        planning_budget_seconds=10, automatic_peak_kw=2.5)
+        if mode == "bosch_conflict":
+            snapshot = replace(snapshot, appliance=task(snapshot,
+                deadline=(snapshot.observation.at+timedelta(minutes=30)).isoformat(), points=[{"seconds":0,"power_w":2000},
+                {"seconds":1800,"power_w":0}], mean_duration_seconds=1800),
+                intervals=tuple(replace(i,pv_ac_kw=3 if i.start>=snapshot.observation.at+timedelta(hours=1) else 0)
+                                for i in snapshot.intervals))
+        else:
+            snapshot = replace(snapshot, appliance=task(snapshot))
+    at = snapshot.intervals[0].start
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()},
+                                carry_ev_acknowledgements=mode.startswith("bosch"))
+    app = Application(store, policy=snapshot.policy, snapshot=snapshot, demo=False)
+    if snapshot.appliance:
+        app.appliance_runs.saved["run"] = {
+            "id": snapshot.appliance["id"], "revision": snapshot.appliance["revision"],
+            "phase": "queued", "approved_peak_kw": None,
+        }
+    monkeypatch.setattr(app, "build_snapshot", lambda: snapshot)
+    monkeypatch.setattr(app, "now", lambda: at)
+    app.planning = asyncio.create_task(app.planning_loop())
+    app.request_plan("synthetic_default")
+    try:
+        async with asyncio.timeout(15):
+            while app.accepted is None and app.error is None:
+                await asyncio.sleep(.02)
+        plan = app.accepted
+        assert plan and plan["admission"]["passed"], app.error
+        assert store.decision(plan["id"])["disposition"] == "accepted"
+        assert plan["input_digest"] == snapshot.digest
+        if mode == "bosch":
+            assert plan["planning_route"] == "v5_ordinary"
+            assert plan["planning_model"] == "v5_joint" and plan["appliance"]["planned_start"]
+        elif mode == "bosch_conflict":
+            assert plan["planning_route"] == "guarded_appliance_conflict"
+            assert plan["appliance_conflict"]["on_time"] and plan["appliance_conflict"]["later"]
+            assert plan["appliance"]["planned_start"] is None
+            assert app.appliance_runs.run["phase"] == "queued"
+            assert app.appliance_runs.run["planned_start"] is None
+            assert app.appliance_runs.run["approved_peak_kw"] is None
+        else:
+            assert plan["planning_route"] == "manual_completion_and_advisory"
+            if mode == "manual":
+                assert plan["manual_refinement"]["status"] == "checked"
+                assert max(plan["flows"]["ev_energy"]) == pytest.approx(snapshot.ev_ceiling_kwh)
+            else:
+                assert plan["manual_advisory"]["status"] == "checked"
+                assert not plan["manual_advisory"]["executable"]
+    finally:
+        await app.close()
+        store.close()
+
+
+def test_default_required_peak_proposal_keeps_original_authority():
+    from energymanager.domain import Goal
+    from energymanager.publication import admit
+
+    snapshot = tiny(hours=1, ev=24., house=.4, planning_budget_seconds=12, automatic_peak_kw=4.)
+    at = snapshot.intervals[0].start
+    snapshot = replace(snapshot, capabilities=replace(snapshot.capabilities, phases=(3,)),
+                       observation=replace(snapshot.observation, ev_phases=3),
+                       goals=(Goal("urgent", "SYNTHETIC urgent", snapshot.intervals[-1].end, 47.),))
+    snapshot = freeze_execution(snapshot, None, {"phase": 3, "ready_at": at.isoformat()},
+                                carry_ev_acknowledgements=True)
+    plan = Planner().plan_default(snapshot)
+    assert plan["planning_route"] == "guarded_required_peak"
+    assert plan["valid"] and plan["permission_proposals"]
+    assert plan["goals"][0]["shortfall_kwh"] > .1
+    assert plan["peak_permissions"] == []
+    effective = Snapshot.from_dict(plan["effective_snapshot"])
+    assert not admit(effective, plan, snapshot.observation, at)[1]
+
+
+def test_ordinary_timeout_does_not_trigger_guarded_paths(monkeypatch):
+    def timed_out(self, snapshot):
+        return {"status": "unresolved", "valid": False, "stages": []}
+    monkeypatch.setattr(Planner, "plan_joint", timed_out)
+    result = Planner().plan_default(tiny())
+    assert result == {"status": "unresolved", "valid": False, "stages": [], "planning_route": "v5_ordinary"}
 
 
 @pytest.mark.parametrize("failure", ["error", "crash"])

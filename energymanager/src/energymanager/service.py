@@ -34,7 +34,7 @@ from .trip_calendar import TripCalendar
 from .ev_faults import EVFaults
 from .daily_estimates import DailyEstimates
 from .plan_recovery import PlanRecovery
-from .planner import plan_joint_snapshot
+from .planner import plan_default_snapshot, plan_joint_snapshot
 from .measurements import HousePowerMismatch
 from .live_peak import DirectPeak
 from .replanning import ReplanningEvidence
@@ -154,7 +154,7 @@ class Application:
             self.hardware.start()
         if self.calendars:
             self.calendars.start()
-        self.worker = PlanningWorker()
+        self.worker = PlanningWorker(plan_default_snapshot)
         self.control_task = asyncio.create_task(self.control_loop())
         self.feedback_notifications = asyncio.create_task(self.feedback_notification_loop())
         self.planning = asyncio.create_task(self.planning_loop())
@@ -355,7 +355,8 @@ class Application:
             old = self.controller.deadline_execution.select(old, self.observation, at, self.ev_valid)
         reserve = self.controller.ess_reserve.snapshot(at, prepared.observation.ess_kwh,
                                                        prepared.capabilities.ess_automatic_kwh)
-        v5 = self.worker is not None and self.worker.calculate is plan_joint_snapshot
+        v5 = (self.worker is None or self.worker.calculate in (plan_default_snapshot, plan_joint_snapshot))
+        v5 = v5 and not manual.get("enabled")
         previous_work = self.required_work_reference or {}
         boundaries = tuple(instant(item["reference_deadline"])
                            for item in previous_work.get("origins", ())) if v5 else ()
@@ -589,7 +590,7 @@ class Application:
 
     async def calculate_plan(self, snapshot: Snapshot, request_id: str, deadline: float) -> dict[str, Any]:
         if self.worker is None:
-            self.worker = PlanningWorker()
+            self.worker = PlanningWorker(plan_default_snapshot)
 
         def progress(stage: str) -> None:
             if request_id == self.planning_request_id:
@@ -728,7 +729,7 @@ class Application:
                 )
                 await self.reject_plan(result, errors)
                 continue
-            if result.get("planning_model") == "v5_joint":
+            if result.get("planning_model") == "v5_joint" or result.get("planning_route"):
                 if not await self.record_admission(snapshot, result, deadline, input_epoch, effective):
                     continue
             else:

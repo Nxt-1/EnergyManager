@@ -140,12 +140,12 @@ async def test_p1_split_powers_and_goe_selector_over_local_http():
             timestamps["ev_soc"] = at
             adapter.options = replace(options, quarter_source="fixed_quarter_average")
             assert (await adapter.observe(Capabilities(), at=at)).quarter_import_kwh == pytest.approx(0.8)
-            # Auto is not an observed phase count, but fresh ESS balancing remains usable.
+            # Auto is not an observed phase count. The shared powers remain measured.
             values["phase_selector"] = ("0", None)
             unknown = await adapter.observe(Capabilities(), at=at)
             assert not unknown.ev_phase_known and unknown.quality == "measured"
             command = FastControl(Capabilities(), Policy()).tick(unknown, at, None, 1)
-            assert command.ev_kw == 0 and command.ess_kw < 0
+            assert command.ev_kw == 0 and command.ess_kw == 0  # No ESS delivery allowance without a plan.
             assert "phase" in command.reason.lower()
             values["phase_selector"] = ("unavailable", None)
             assert not (await adapter.observe(Capabilities(), at=at)).ev_phase_known

@@ -146,6 +146,7 @@ class JointModel:
         joint_routes: bool = False,
         exact_ev_deadline: float | None = None,
         ev_off_from: int | None = None,
+        ev_commands: list[tuple[int, int]] | None = None,
     ) -> None:
         execution_protocol(snapshot)
         self.snapshot = snapshot
@@ -178,7 +179,7 @@ class JointModel:
         self.operations.update({index: 10.0 for index in restarts})
         if self.exact_ev:
             assert exact_ev_deadline is not None
-            add_ev_path(self, exact_ev_deadline, ev_off_from=ev_off_from)
+            add_ev_path(self, exact_ev_deadline, ev_off_from=ev_off_from, ev_commands=ev_commands)
         elif snapshot.execution is not None:
             self.add_execution_limits()
 

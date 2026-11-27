@@ -7,7 +7,10 @@ from types import SimpleNamespace
 import pytest
 
 from energymanager.appliance_runs import ApplianceRuns
-from energymanager.domain import Policy
+from energymanager.domain import Policy, instant
+from energymanager.execution import freeze_execution
+from energymanager.planner import Planner
+from energymanager.publication import admit
 from test_bosch import bosch as bosch_fixture, cycle, ECO, INTENSIVE
 from test_first_slice import tiny
 
@@ -101,6 +104,33 @@ async def test_scheduled_start_is_one_attempt_and_restart_waits_for_feedback(man
     app.now=lambda:before+timedelta(seconds=40)
     await app.appliance_profiles.bosch.poll()
     assert restored.run["phase"]=="finished" and restored.peak_limit() is None
+
+
+async def test_default_v5_bosch_start_reaches_the_fake_home_connect_service(managed):
+    manager = managed
+    app = manager.app
+    await ready(manager)
+    at = app.now()
+    base = tiny(hours=1, planning_budget_seconds=4)
+    shift = at - base.intervals[0].start
+    snapshot = replace(base, observation=replace(app.observation, at=at), forecast_at=at, revision=app.revision,
+                       intervals=tuple(replace(i, start=i.start + shift, end=i.end + shift) for i in base.intervals),
+                       appliance=manager.context())
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()},
+                                carry_ev_acknowledgements=True)
+    plan = Planner().plan_default(snapshot)
+    assert plan["valid"] and plan["planning_route"] == "v5_ordinary"
+    accepted, errors = admit(snapshot, plan, snapshot.observation, at)
+    assert not errors
+    app.accepted = accepted
+    manager.accepted(accepted)
+    planned_start = instant(manager.run["planned_start"])
+    app.now = lambda: planned_start
+    app.observation = replace(app.observation, at=planned_start)
+    await app.appliance_profiles.bosch.poll()
+    assert manager.run["phase"] == "starting"
+    assert len(app.ha.calls) == 1
+    assert manager.run.get("started_at") is None
 
 
 async def test_door_reopening_retains_request_and_closing_replans_without_new_ready(managed):

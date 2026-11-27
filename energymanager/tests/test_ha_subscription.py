@@ -17,7 +17,7 @@ from energymanager.control import GuardedActuator
 from energymanager.domain import Interval, Policy, Snapshot, instant
 from energymanager.graph_history import graph_values
 from energymanager.measurements import MeasurementOptions
-from energymanager.planner import plan_joint_snapshot
+from energymanager.planner import plan_snapshot
 from energymanager.service import Application
 from energymanager.store import Store
 from energymanager.worker import PlanningWorker
@@ -161,8 +161,8 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
                                .6, 0., 0.) for t in range(2))
     app.snapshot = Snapshot("synthetic-push-to-ess", app.revision, app.observation, origin, "synthetic-flat",
                             intervals, (), app.snapshot.capabilities, app.policy)
-    if v5:
-        app.worker = PlanningWorker(plan_joint_snapshot)
+    if not v5:
+        app.worker = PlanningWorker(plan_snapshot)
     app.planning = asyncio.create_task(Application.planning_loop(app))
     app.request_plan("synthetic_initial")
     accepted = await eventual(lambda: app.accepted, 12)

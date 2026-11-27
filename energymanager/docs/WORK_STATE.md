@@ -117,11 +117,17 @@ or the referenced external checkpoint. Historical wording is not new authorizati
   Offline tests cover expiry on either side of the candidate commit, lost
   activation acknowledgement, and supersession. The retained ARCH-008 cases
   continue to exercise the PV window and both competing-load outcomes.
-- The six-case full-horizon comparison and follow-up timing runs are in the
-  external `runs/v5-stage3/window-activation-checkpoint.md` report. Full
-  acceptance is open for checked results on the unresolved long-horizon
-  cases and operational default selection. The runtime default still uses
-  the legacy planner. Keep this chat and worktree active.
+- **Offline default-selection acceptance, 27/11/2026.** V5 is the ordinary
+  default. Manual completion/advisory and guarded appliance-conflict and
+  required-peak workflows retain their established entry points. A V5 timeout
+  preserves prior valid authority. It does not select an exception route.
+- The full-horizon active-ramp case passes with the quantized continuation seed
+  and unrestricted primary search. All four eligible synthetic 168-hour cases
+  return checked plans on both versions. Both historical-derived inputs remain
+  unresolved on both versions and have incomplete original charger and quarter
+  context. Evidence and remaining checks are recorded in the external
+  `runs/v5-stage3/default-selection-checkpoint.md`. Live installation,
+  migration and release remain separately authorized work.
 
 ## Registered chats
 

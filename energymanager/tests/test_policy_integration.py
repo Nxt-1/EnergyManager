@@ -158,7 +158,7 @@ async def test_ha_measurements_and_actuator_calls_against_local_http_server():
 
             command = FastControl(s.capabilities, s.policy).tick(unknown, unknown.at, None, 2)
             assert command.ev_kw == 0
-            assert command.ess_kw < 0  # fresh shared powers still permit useful solar balancing
+            assert command.ess_kw == 0  # Fresh shared power does not grant an ESS allowance.
 
 
 async def test_goal_edit_approval_delete_round_trip_api_and_same_origin(tmp_path):

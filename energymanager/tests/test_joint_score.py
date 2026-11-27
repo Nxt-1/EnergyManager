@@ -9,6 +9,7 @@ import pytest
 from energymanager.control import FastControl
 from energymanager.domain import Goal, Interval
 from energymanager.execution import freeze_execution
+from energymanager.ev_path import continued_service_path
 from energymanager.joint_score import COST_SCALE, JointScore
 from energymanager.optimization import JointModel
 from energymanager.planner import Planner
@@ -17,6 +18,28 @@ from energymanager.required_work import capture_required_work
 from energymanager.store import Store
 from energymanager.validation import validate
 from test_first_slice import tiny
+
+
+@pytest.mark.parametrize("metered_prefix", [0., 1.25])
+def test_continued_service_seed_obeys_remaining_quarter_headroom(metered_prefix):
+    snapshot = tiny(hours=.25, house=.5, ev=24., ess=2.8, automatic_peak_kw=4.95)
+    at = snapshot.observation.at
+    snapshot = replace(
+        snapshot,
+        observation=replace(snapshot.observation, ev_power_kw=3.68, quarter_import_kwh=metered_prefix),
+        goals=(Goal("due", "SYNTHETIC active goal", snapshot.intervals[-1].end, 40.8),),
+    )
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "current_a": 16, "ready_at": at.isoformat()})
+    commands = continued_service_path(snapshot)
+    if metered_prefix:
+        assert commands is None
+        return
+    assert commands is not None and commands[0] == (1, 16) and commands[-1] == (0, 0)
+    model = JointModel(snapshot, optional=True, joint_routes=True,
+                       exact_ev_deadline=monotonic() + 3, ev_commands=commands)
+    result = model.run(2., objective={})
+    assert result["feasible"]
+    assert not validate(snapshot, result["flows"], joint_routes=True, exact_ev=True)
 
 
 def test_single_objective_reports_separate_finance_and_preferences():
