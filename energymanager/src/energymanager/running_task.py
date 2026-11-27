@@ -117,17 +117,27 @@ def review_running(planner: Planner, model: JointModel, selected: dict[str, Any]
                 rolling = rolling_comparison_errors(s, reference, result["flows"])
                 # Add the same joint rolling constraints used by the ordinary
                 # planner, then re-solve within this attempt's existing allowance.
-                if rolling and until-monotonic() > .35 and planner.remaining() > .5:
-                    indexes = {i.start.isoformat():t for t,i in enumerate(s.intervals)}
-                    origins = {indexes[e.rsplit(" at ",1)[-1]] for e in rolling if e.rsplit(" at ",1)[-1] in indexes}
+                indexes = {interval.start.isoformat(): t for t, interval in enumerate(s.intervals)}
+                while rolling and until - monotonic() > .35 and planner.remaining() > .5:
+                    # Correcting one origin can move energy to another audited window.
+                    # Add only newly violated rows and retain the original attempt cutoff.
+                    origins = {indexes[origin] for error in rolling
+                               if (origin := error.rsplit(" at ", 1)[-1]) in indexes}
+                    origins.difference_update(base.rolling_metadata)
+                    if not origins:
+                        break
                     base.add_rolling_limits(reference, origins=origins)
-                    result = planner.run_model(name+"_rolling", base, min(until-monotonic(),planner.remaining()-.2),
-                        base.warm_from(result["flows"]), objective=base.economic)
-                    if result["feasible"]:
-                        errors = planner.validate_candidate(s,result["flows"],model.service)
-                        if not base.linear.accepts(base.warm_from(result["flows"])):
-                            errors.append("Restricted rolling rows reject candidate")
-                        rolling = rolling_comparison_errors(s,reference,result["flows"])
+                    remaining = min(until - monotonic(), planner.remaining() - .2)
+                    if remaining <= .02:
+                        break
+                    result = planner.run_model(name + "_rolling", base, remaining,
+                                               base.warm_from(result["flows"]), objective=base.economic)
+                    if not result["feasible"]:
+                        break
+                    errors = planner.validate_candidate(s, result["flows"], model.service)
+                    if not base.linear.accepts(base.warm_from(result["flows"])):
+                        errors.append("Restricted rolling rows reject candidate")
+                    rolling = rolling_comparison_errors(s, reference, result["flows"])
                 errors += rolling
         evidence = {"name":name, "status":result["status"], "feasible":result["feasible"], "errors":errors}
         if result["feasible"] and not errors:

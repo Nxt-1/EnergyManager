@@ -1,3 +1,3 @@
-"""EnergyManager 4 joint planning and independent control application."""
+"""EnergyManager 5 joint planning and independent control application."""
 
-__version__ = "4.7.4"
+__version__ = "5.0.0"

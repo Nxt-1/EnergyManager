@@ -83,6 +83,168 @@ Existing SQLite remains the default until a separate cutover. Installation
 retention configuration, existing history migration and the V5 release remain
 deployment and integration work.
 
+### V5 joint planning and activation
+
+V5 is the ordinary EV, ESS and appliance planner. It uses one primary score
+with the agreed energy and inventory economics, charging continuity, time to
+required service and battery care. Goal, source, peak and device permissions
+remain hard constraints. The established manual charging and guarded approval
+workflows retain their own triggers. A V5 timeout does not select those routes.
+
+The timed EV model accounts for the forecast acknowledgement clocks, current
+ramp, partial intervals and measured progress. A feasible continuation seed
+can be retained independently before the primary search completes. Preparation,
+solves, audit and admission share one 120-second request deadline.
+
+Only a checked candidate whose archive acknowledgement was received in time
+can be activated. The activation record and recovery reference commit together.
+Late or unconfirmed candidates are diagnostic evidence. Recovery checks the
+generation, input validity and actual device state before dispatch.
+
+See [V5 verification](VERIFICATION.md#v5-joint-planner-and-ess-acceptance).
+
+
+### V5 live Home Assistant subscriptions
+
+Pushed updates are the default for live HA inputs across EnergyManager. Use one
+backend subscription to the configured entities. Establish a complete initial
+state, apply entity changes to a shared validated cache, and rebuild it on
+reconnect. Forecast work and historical queries run independently of this feed.
+Native HA display, app display, control, diagnostics, counters and appliance
+capture use the push path appropriate to their inputs. An explicit current-state
+read can still initialize, resynchronize or verify a specific operation.
+
+The user confirmed that each decision requires its own evidence. P1 alone
+establishes actual grid import and measured billing peaks. Use its direct import
+and imported energy so far for immediate quarter protection, even while derived
+household demand is uncertain. Credit extra charging headroom from an actuator
+change only once fresh P1 evidence shows it. Existing permissions, source and
+actuator limits still apply. Combine grid, EV, ESS and PV readings for household
+estimation only when their measurement times make the result usable. Exclude
+unreliable combinations from planning and learning.
+
+Input availability follows the current HA subscription state. A valid reading
+remains usable while HA reports it as available, including an unchanged value
+of zero. Missing, removed, unknown, unavailable or invalid readings count as
+absent for the decisions that require them. Use a connection-level heartbeat
+to detect silent disconnects. Input availability needs no per-entity counters
+or expiry timers. Each action still needs its own evidence.
+
+When an ESS action loses a required input, its fallback is a 0 W setpoint.
+Send it when the command path is available. On complete connection loss, revoke
+command authority from the old cache and treat the physical ESS response as
+unknown until observed. The inverter's local fallback remains to be verified
+for the configured setpoint. Resume from a newly validated subscription state.
+Interpret 0 W here as the ESS AC power target. Verify the actuator mapping can
+express ESS idle. A Victron grid target of 0 W requests zero grid exchange,
+which can cause the battery to supply household load.
+
+Proposed execution contract:
+
+- Keep device timestamps and the app's receipt times separately. Validate known
+  actuator transitions and independently arriving meter updates against the evidence
+  each action requires.
+- Trigger fast control on relevant input and accepted-plan changes, with timers for
+  phase and ramp deadlines, quarter rollover and health checks. The ESS can dispatch
+  while an EV command is pending. A structural change such as EV reconnection can
+  request a new solve. Ordinary power changes inform the next planning snapshot.
+- Store the canonical measurements once under ARCH-029 and keep exact decision
+  inputs and meaningful execution events. Sample-and-hold consumers such as appliance
+  capture retain durations and mark gaps. History and forecast work stay off the
+  control path.
+
+Verify delayed and out-of-order meter/inverter updates, a quiet healthy stream,
+required-input loss with a working command path, complete disconnect and reconnect,
+and slow EV writes. Measure HA event receipt to ESS command and command to measured
+ESS response separately.
+
+### V5 ESS dispatch during planned idle
+
+The accepted plan specifies ESS charge, discharge or idle intent and the allowed
+energy sources and destinations. Honor planned idle during ordinary household
+import. If no plan is usable, default to ESS idle. The fast controller can override
+idle for a qualifying quarter-hour peak
+using the evidence in the [v5 live input contract](#v5-live-home-assistant-subscriptions-pending).
+Limit the intervention to the remaining quarter's need and the available physical
+power and energy. Account for actual battery use in subsequent control and plans.
+Peak intervention authority and a standing reserve for unplanned peaks are separate
+decisions. Evaluate a reserve against a baseline that has the same protection and
+uses ESS stock available at the instant of the event (ARCH-008).
+
+For ordinary dispatch, convert the plan's average power and interval duration
+to an energy target. Let the controller vary instantaneous power within that
+interval, subject to the energy allocation, intended purpose, live power and
+battery limits, source permissions and the quarter import budget. Keep real
+elapsed battery use in the accounting. Routine household support can finish
+below its allocation if the expected demand is absent. Catch-up cannot create
+an unplanned export or grid charge. Material shortfalls that affect required
+work inform the next planning decision.
+
+An allowance for household support is an upper bound. Explicit actions such
+as a reserve refill or export to create PV headroom have a delivery target
+and a time window. Keep measured delivered energy separate from pending
+commands. Recheck the actuator when the remaining allowance is due to run
+out, even if HA reports no further changes. Account for response delay at
+exhaustion and at the interval boundary. Preserve actual energy already spent
+at plan handover. A replacement plan allocates only its remaining period.
+Keep instantaneous limits and the P1 quarter budget authoritative throughout.
+
+After reserve use, replenish the measured deficit to the automatic minimum.
+Allow up to three hours from reserve use for expected surplus PV. Replanning
+does not restart that window. Use grid power at the earliest feasible opportunity
+for the deficit that PV cannot cover within the window. Give due refill priority
+over the ordinary weighted schedule. Move flexible work, including required EV
+charging, to free earlier import headroom even if this worsens the weighted
+score, provided all required deadlines, source permissions, physical limits
+and the authorized peak remain satisfied. Refill can continue beyond three
+hours when those constraints limit delivery.
+
+Protect against unexpected excess above the quarter's intended peak. If the
+accepted plan legitimately schedules a higher quarter, include that planned
+outcome in the protection target for that quarter. Reserve discharge can address
+an unexpected increase above it. An ordinary replan responding to the deviation
+does not itself grant a higher peak.
+
+Reduce controllable loads, including EV charging, where their permissions and
+physical limits allow it. Use peak reserve for the remaining need. The ESS can
+bridge the measured response delay when waiting for the load reduction would
+put the quarter at risk.
+
+Proposed timing rule: compare the P1 energy already imported plus projected
+remaining imports with the quarter's energy budget. Wait through a brief
+excursion while a later response can still recover the projected excess. Act
+once the excess is reasonably persistent or another measurement-and-response
+cycle would leave too little time or deliverable power. Include the inverter's
+available power, remaining battery energy and response delay. Count measured
+EV and ESS response as delivered and account for pending action delay in the
+projection. Retest on new P1 readings and release the reserve when justified.
+
+For the timing check, start with a provisional 2 kW of sustained AC output per
+available Victron unit. Apply any lower known inverter, battery or shared system
+limit. Count only additional power beyond the ESS output already included in
+the projection. This estimate determines when to act. Actual dispatch remains
+subject to the installed power limits and measured response.
+
+The v5 reserve design distinguishes the automatic operating minimum from the true
+lower discharge limit. Configure, store and display both as state-of-charge
+percentages. Use the configured ESS capacity to convert them to kWh where the
+planner or controller needs an energy quantity. These limits govern actions.
+A valid measured state of charge remains valid below either limit. Preserve it
+as the initial stock for the planner and controller. At or below the true lower
+limit, allow recovery charging and block battery discharge. At or below the
+automatic minimum, clear any ordinary discharge request at the ESS actuator.
+Discharge between the two limits requires an active quarter-hour peak protection
+decision supported by P1. Clear that discharge request when its justification
+ends. Use the idle target unless an authorized charging action is active. The
+controller enforces both limits in its commands even when the inverter also has
+its own lower limit. Check measurement availability, type, units and the battery's
+possible measurement range separately from dispatch authority.
+
+Verify a previous discharge request is cleared as SoC reaches the automatic
+minimum, a P1 peak override can use the reserve, and that override clears when
+the peak threat ends or the true lower limit is reached. For installation
+acceptance, verify the command mapping and measured response.
+
 ### Appliance profiles (ARCH-005;4.5.0)
 
 The standalone and managed native HA dashboards have an Appliances page. Supported

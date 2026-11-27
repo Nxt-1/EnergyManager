@@ -2,7 +2,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -87,9 +87,14 @@ async def test_confirmed_in_progress_vehicle_keeps_existing_non_delivery_reboot_
     assert "FAULT" in f.readings.reboot_issue(f.at)
 
 
-def test_vehicle_read_age_is_separate_from_unknown_cloud_measurement_age():
+@pytest.mark.parametrize("pushed", [False, True])
+def test_vehicle_read_age_is_separate_from_unknown_cloud_measurement_age(pushed):
     f = vehicle_fixture("FAULT")
     vehicle = f.readings.vehicle
+    if pushed:
+        row = dict(vehicle.row)
+        row["last_updated"] = datetime.fromisoformat(row["last_updated"])
+        vehicle.update(row, f.at)
     assert vehicle.fault(f.at)
     view = vehicle.view(f.at)
     assert view["reported_at"] < view["read_at"] and view["vehicle_observed_at"] is None

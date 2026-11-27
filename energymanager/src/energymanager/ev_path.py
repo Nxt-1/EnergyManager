@@ -70,12 +70,12 @@ def initial_charger_state(s: Snapshot) -> ChargerState:
 
 
 def continued_service_path(s: Snapshot) -> list[tuple[int, int]] | None:
-    """Propose a quantized continuation using forecast household and meter headroom."""
+    """Propose a quantized path in the selected phase using forecast meter headroom."""
     c, o, p = s.capabilities, s.observation, s.policy
     state = initial_charger_state(s)
     phase = state.timing.selector or state.timing.phase
     goals = required_envelope(s, o.ev_kwh)
-    if not state.delivering_a or not goals or phase not in c.phases:
+    if not goals or phase not in c.phases:
         return None
     deadline, need = goals[0]
     goal_index = 0

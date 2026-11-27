@@ -1,3 +1,11 @@
+## 5.0.0 - Joint planning, pushed inputs and shared storage
+
+- Use the V5 EV, ESS and appliance planner for ordinary runs. Keep manual charging and approval workflows.
+- Use pushed Home Assistant inputs for responsive control and keep plan evidence and activation separate.
+- Track ESS delivery and peak reserve refill against measured energy and existing permissions.
+- Add optional shared PostgreSQL storage alongside Home Assistant Recorder. Configure it with the app's
+  PostgreSQL connection string field or the standalone environment setting. SQLite remains available.
+
 ## 4.7.4 — Guarded EV setpoint actuator
 
 - Ramp live current reductions through acknowledged1A steps at least5s apart; allow direct increases and stopped settings.

@@ -21,7 +21,7 @@ from .settings import ConfigurationFile
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="EnergyManager 4: joint EV/ESS planning and control")
+    parser = argparse.ArgumentParser(description="EnergyManager 5: joint EV/ESS planning and control")
     parser.add_argument("--version", action="version", version=f"EnergyManager {__version__}")
     parser.add_argument("--port", type=int, default=8100)
     parser.add_argument("--data", type=Path, default=Path("runtime/energymanager-v4.sqlite3"))
@@ -38,8 +38,13 @@ def main() -> None:
     parser.add_argument("--solve", type=Path, help="Save one complete offline decision and exit")
     args = parser.parse_args()
     configuration_path: Path | None = args.config
+    dsn = os.environ.get("ENERGYMANAGER_POSTGRES_DSN")
     if args.addon:
         options = json.loads(Path("/data/options.json").read_text(encoding="utf-8"))
+        postgres_option = options.get("postgres_dsn")
+        if postgres_option is not None and not isinstance(postgres_option, str):
+            parser.error("The PostgreSQL connection string must be text")
+        dsn = postgres_option or dsn
         args.budget = float(options.get("planning_budget_seconds", 120))
         configuration_path = Path(options.get("configuration_file", "/config/energymanager.json"))
         if options.get("mode") == "configured":
@@ -86,8 +91,9 @@ def main() -> None:
             "Edit it in Settings before using configured inputs. Hardware control is disabled.",
             flush=True,
         )
+    if dsn and not dsn.strip():
+        parser.error("The PostgreSQL connection string contains only whitespace")
     args.data.parent.mkdir(parents=True, exist_ok=True)
-    dsn = os.environ.get("ENERGYMANAGER_POSTGRES_DSN")
     store: Store
     if dsn:
         from .postgres import PostgresStore

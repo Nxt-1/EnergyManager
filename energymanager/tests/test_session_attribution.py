@@ -76,9 +76,13 @@ def conserved(sessions):
         assert sum(row["energy_kwh"] for row in a["targets"]) <= session["energy_kwh"] + 1e-8
 
 
-def test_eight_kwh_is_assigned_to_two_actual_trips_not_every_later_goal():
+@pytest.mark.parametrize("from_grid_stock", [False, True])
+def test_eight_kwh_is_assigned_to_two_actual_trips_not_every_later_goal(from_grid_stock):
     goals = [goal("first", 1, 6), goal("second", 3, 2), goal("later", 5, 8, "daily")]
     s, flows, sessions = fixture([8, 0, 0, 0, 0, 0], goals)
+    if from_grid_stock:
+        flows["grid_dis_ev"] = flows["grid_ev"]
+        flows["grid_ev"] = [0] * len(flows["grid_dis_ev"])
     original = deepcopy(flows)
     attribute_ev_sessions(s, flows, sessions)
     assert rows(sessions[0], "driving") == pytest.approx({"first": 6, "second": 2})

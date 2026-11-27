@@ -29,7 +29,8 @@ from .running_task import phase_lock, review_running
 from .validation import TOL, accounting, rolling_comparison_errors, validate
 from .reservations import reservations
 from .reserve_refill import prioritize_refill
-from .session_attribution import attribute_ev_sessions
+from .required_work import required_envelope
+from .session_attribution import EV_CHARGING_ROUTES, attribute_ev_sessions
 
 
 class Planner:
@@ -619,14 +620,14 @@ class Planner:
 
         warm = None
         partial_warm = None
-        last_service = max((snapshot.checkpoint_index(goal.deadline) for goal in snapshot.goals
-                            if goal.deadline <= snapshot.intervals[-1].end
-                            and snapshot.ev_known_at(snapshot.checkpoint_index(goal.deadline))), default=0)
-        # Try a service-only EV path when required work ends early in a long
-        # horizon. The full joint objective below still considers every EV slot.
+        envelope = required_envelope(snapshot, o.ev_kwh)
+        last_service = snapshot.checkpoint_index(envelope[-1][0]) if envelope else 0
+        # Try a service-only EV path when the last increment of required work
+        # is due early. Later checkpoints can depend on charge already delivered.
+        # The full joint objective still considers every EV slot.
         execution = snapshot.execution or {}
         seed_prefix = None
-        if (0 < last_service < len(snapshot.intervals) // 2 and len(snapshot.intervals) * .0015 >= 1.
+        if (last_service < len(snapshot.intervals) // 2 and len(snapshot.intervals) * .0015 >= 1.
                 and not execution.get("ess_reserve_recovery")):
             seed_prefix = last_service
         if model.exact_ev and (execution.get("running_task") or seed_prefix is not None):
@@ -669,7 +670,10 @@ class Planner:
                             if seed_model is model:
                                 warm = seed["values"]
                             else:
-                                hint_names = seed_model.linear.variables if commands else ("amps_one", "amps_three")
+                                # The restricted path changes the order and count of internal EV arcs.
+                                hint_names = (tuple(name for name in seed_model.linear.variables
+                                                    if not name.startswith("_ev_"))
+                                              if commands else ("amps_one", "amps_three"))
                                 partial_warm = {
                                     column: seed["values"][hint]
                                     for flow in hint_names
@@ -1639,7 +1643,7 @@ class Planner:
                         "start": s.intervals[left].start.isoformat(),
                         "end": s.intervals[t - 1].end.isoformat(),
                         "energy_kwh": sum(
-                            sum(flows[name][k] for name in ("pv_ev", "grid_ev", "solar_dis_ev", "grid_dis_ev")
+                            sum(flows[name][k] for name in EV_CHARGING_ROUTES
                                 if name in flows)
                             * s.intervals[k].hours
                             * s.capabilities.ev_efficiency

@@ -136,6 +136,63 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
             entities.extend(["sensor.synthetic_dishwasher", "sensor.synthetic_washing_machine", *bosch_entities.values()])
         return web.json_response([state_row(entity) for entity in entities])
 
+    async def websocket(request: web.Request) -> web.WebSocketResponse:
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        await ws.send_json({"type": "auth_required"})
+        assert await ws.receive_json() == {
+            "type": "auth", "access_token": "synthetic-supervisor-credential",
+        }
+        await ws.send_json({"type": "auth_ok"})
+        subscription = await ws.receive_json()
+        assert subscription["type"] == "subscribe_entities"
+        subscription_id = subscription["id"]
+        entities = [entity for entity in subscription["entity_ids"] if entity == "zone.home" or entity.split(".", 1)[-1] in values]
+        assert set(config["measurements"].values()) - {""} <= set(entities)
+        await ws.send_json({"type": "result", "success": True, "id": subscription_id})
+
+        def compressed(entity: str, now: datetime) -> dict:
+            if entity == "zone.home":
+                return {"s": "0", "a": {"latitude": 50, "longitude": 4}, "lu": now.timestamp()}
+            row = state_row(entity)
+            key = entity.split(".", 1)[-1]
+            if ((active_fault == "quarter" and key == "quarter_import_kwh")
+                    or (active_fault == "stale" and key == "pv_ac_kw")):
+                now = datetime.fromisoformat(row["last_reported"])
+            return {"s": row["state"], "a": row["attributes"], "lu": now.timestamp()}
+
+        initial_at = datetime.now(UTC)
+        rows = {entity: compressed(entity, initial_at) for entity in entities}
+        await ws.send_json({"type": "event", "id": subscription_id, "event": {"a": rows}})
+
+        async def push_changes() -> None:
+            while not ws.closed:
+                await asyncio.sleep(.1)
+                if active_fault == "read_failure":
+                    await ws.close()
+                    return
+                now = datetime.now(UTC)
+                changes = {}
+                for entity in entities:
+                    row = compressed(entity, now)
+                    old = rows[entity]
+                    if row["s"] != old["s"] or row["a"] != old["a"]:
+                        rows[entity] = row
+                        changes[entity] = {"+": row}
+                if changes:
+                    await ws.send_json({"type": "event", "id": subscription_id, "event": {"c": changes}})
+
+        sender = asyncio.create_task(push_changes())
+        try:
+            async for message in ws:
+                data = message.json()
+                assert data["type"] == "ping"
+                await ws.send_json({"type": "pong", "id": data["id"]})
+        finally:
+            sender.cancel()
+            await asyncio.gather(sender, return_exceptions=True)
+        return ws
+
     async def services(request: web.Request) -> web.Response:
         return web.json_response([{"domain": "notify", "services": {
             "mobile_app_verification_phone": {"name": "Verification phone"}}}])
@@ -214,6 +271,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         return web.Response(text="BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + events + "END:VCALENDAR\r\n")
     fake.add_routes(
         [
+            web.get("/core/websocket", websocket),
             web.get("/core/api/states/{key}", state),
             web.get("/core/api/history/period/{start}", meter_history),
             web.get("/core/api/states", states),
@@ -241,9 +299,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         config["allow_remote"] = False
         config["ev_diagnostics"] = {key: f"sensor.{key}" for key in
                                     ("ev_status", "charger_status", "charger_error", "heartbeat", "charge_allowed", "vehicle_charging")}
-        config["policy"]["planning_budget_seconds"] = 15
         if calendar_fixture:
-            config["policy"]["planning_budget_seconds"] = 60
             config["calendars"] = [{"id": name, "label": f"SYNTHETIC {name}",
                                      "url": f"https://calendar.example/{name}",
                                      **({"routing": True} if routing_fixture else {})} for name in ("referee", "second")]
@@ -357,7 +413,10 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     assert response.status == 202
                     replacement = (await response.json())["planning_activity"]["request_id"]
                     assert replacement != cancelled_request
-                while monotonic() - before < (240 if calendar_fixture else 60) and (
+                # Let the replacement use the same whole-request budget as the
+                # shipped configuration. Application admission still enforces it.
+                deadline = monotonic() + application.policy.planning_budget_seconds + 5
+                while monotonic() < deadline and (
                         application.accepted is None or routing_fixture and (
                             application.accepted["revision"] != application.revision
                             or application.journeys.needs_attention)):
@@ -368,6 +427,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 assert abs(energy["kwh"]["export"] - .75) < 1e-9
                 assert not energy["channels"]["import"]["partial"]
                 response = await client.get("/api/state")
+                assert response.status == 200, await response.text()
                 current = await response.json()
                 assert current["observation"]["ev_state_known"]
                 assert current["observation"]["ev_progress"]["usable"]
@@ -440,7 +500,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 assert accepted["valid"] and accepted["admission"]["passed"]
                 assert accepted["admission"]["input_digest"] == frozen.digest
                 assert accepted["intervals"] == (accepted.get("effective_snapshot") or decision["snapshot"])["intervals"]
-                assert not validate(frozen, accepted["flows"], accepted.get("service"))
+                assert accepted["planning_route"] == "v5_ordinary"
+                assert accepted["planning_model"] == "v5_joint"
+                assert not validate(frozen, accepted["flows"], accepted.get("service"), joint_routes=True, exact_ev=True)
                 assert "adoption_snapshot" not in accepted and "publication_repair" not in accepted
                 # Reconcile a cloned synthetic archive without starting an input, solver or actuator task.
                 recovery_store = Store(stem.with_name(stem.name + "-recovery").with_suffix(".sqlite"))
@@ -479,6 +541,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     "provenance": current["provenance"],
                     "accepted_seconds": monotonic() - before,
                     "intervals": len(current["accepted"]["intervals"]),
+                    "planning_route": accepted["planning_route"],
+                    "planning_budget_seconds": application.policy.planning_budget_seconds,
                     "control_max_seconds": max(application.response_seconds, default=0),
                     "baseline_control_max_seconds": baseline_control_max,
                     "switch_control_max_seconds": max(application.response_seconds[baseline_ticks:], default=0),
@@ -494,7 +558,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     "result": "passed",
                     "normalization": asdict(application.ha.options),
                     "checks": [
-                        "configured JSON and automatic Supervisor connection with local fake DNS/auth",
+                        "configured JSON and authenticated Supervisor WebSocket subscription",
                         "no hardware calls before the Overview switch; immediate enable and stop/clear on disable",
                         "phone notification action delivered only to local fake HA",
                         "built-in Open-Meteo pipeline with four original planes and correction tables",

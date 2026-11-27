@@ -35,6 +35,127 @@ tests and hit a Windows `tasklist` process-detection failure also reproduced on
 published 4.7.4. Ruff, mypy and the local wheel check passed. The fixture scripts,
 logs and backup evidence are in the external `research/arch-029-recorder/` workspace.
 
+## V5 pushed HA inputs acceptance
+
+26/11/2026, offline acceptance of `80b07fb` above PostgreSQL checkpoint
+`42b2ea5`. The synthetic WebSocket fixture delivered five P1 changes to the
+fake ESS service with EV service, forecast, history and solver work stalled.
+Event receipt to command was 1.524 ms median and 1.850 ms maximum. Fake service
+to readback was 60.077 ms median and 61.303 ms maximum. These are fixture
+timings, with installed response still to be measured.
+
+Quiet zero, missing and removed inputs, silent disconnect, resubscription, old
+connection data, sensor skew, independent EV and ESS errors, structural
+replanning and an appliance capture gap passed. Ordinary power changes left
+the planning revision and request state unchanged. Isolated PostgreSQL kept
+control progress and plan-state writes moving while the archive writer was
+locked, then stored the newest state.
+
+Ruff, mypy and JavaScript syntax checks passed. The full suite passed 935 tests
+and had a single Windows tasklist failure reproduced on unchanged 4.7.4.
+The evidence and verified Git bundle are in the external
+`checkpoints/v5-pushed-ha-inputs/` workspace. Live Supervisor wiring, installed
+setpoint mapping, physical response and communications-loss fallback remain
+installation checks.
+
+## V5 joint planner and ESS acceptance
+
+27/11/2026, offline acceptance of `33bfadd` above pushed HA inputs `80b07fb`
+and PostgreSQL `42b2ea5`. V5 is the ordinary planner in this checkpoint,
+including guarded Bosch starts. The manual EV quantity and non-executable
+advisory route, the queued dishwasher conflict with on-time and later options,
+and the explicit required-peak proposal route passed offline checks. An ordinary
+timeout retains valid prior authority. The real worker, independent admission,
+atomic activation, fake dispatch and reopened recovery were exercised. Tests
+also cover pending EV acknowledgements, original measured-work credit across
+revisions and trips, archive/activation failures and both ESS refill priority cases.
+
+The six 168-hour pairs used identical frozen inputs on 4.7.4 and V5. Both
+versions returned checked plans on all four synthetic inputs. Times in seconds
+were 112.278 / 114.685 for active ramp, 34.995 / 2.535 for ESS export headroom,
+88.178 / 102.299 for partial PV and 86.057 / 20.309 for replaceable PV. The two
+cases derived from history remained unresolved on both versions. Their original
+charger readback and final-quarter pricing were incomplete.
+
+The active-ramp case published through the V5 application in 115.574 seconds
+and recovered the accepted plan after reopening storage. Modeled interruptions
+dropped from six to zero. Stock-adjusted cost improved by €0.014, with a €0.941
+higher forecast bill and 3.2 kWh more terminal ESS stock. The solver reached its
+limit with a loose bound. ESS export reduced the forecast bill by €0.099 at equal
+terminal stocks. Each PV case improved stock-adjusted finance by €4.077, with a
+€0.609 higher forecast bill and 13.8 kWh more terminal EV stock.
+
+The final focused suite passed 358 tests. Ruff and mypy passed. The earlier full
+suite had 982 passes and five failures. The final focus passed the three corrected
+V5 cases. Windows tasklist access and a legacy rolling-cost rejection remain known
+failures. Reports and paired data are in external `runs/v5-stage3/`, starting with
+`default-selection-checkpoint.md` and `default-selection-paired-summary.json`.
+These checks establish local software behavior on the tested inputs. Hardware
+response, the integrated release and realized household savings remain unverified.
+
+## V5 integrated PostgreSQL acceptance
+
+27/11/2026, synthetic end-to-end check of `33bfadd` with native PostgreSQL 18.7
+and real HA Recorder 2026.11.1 (schema 53) sharing one fresh database. The
+fixture sent the same synthetic P1 readings to Recorder and a local fake HA
+WebSocket. A pushed 0.6 kW reading reached the ordinary V5 worker. The application
+validated, archived and activated the plan in PostgreSQL. The fixture observed
+scheduled ESS discharge and an idle command to the fake EV endpoint. The
+read-only interface joined the Recorder reading to the accepted decision,
+its frozen forecast and recorded commands.
+
+A PostgreSQL table lock blocked the candidate insert, confirmed in
+`pg_stat_activity`. During the lock, a new 3.8 kW P1 reading triggered a
+2,500 W discharge request at the fake ESS service in 0.779 ms from sending
+the update. The blocked request expired and the prior activation remained
+durable. A new application instance reopened PostgreSQL and recovered the
+same plan after complete synthetic startup input and charger readbacks. The
+test did not create a SQLite database. It used a short deterministic forecast
+and fake devices, so the timing measures the test path through the service
+call and contains no physical inverter response.
+
+Fixture and report are in external `runs/v5-integrated-33bfadd/`, with the
+passing result at `case-423afe60b3/report.json`. The isolated PostgreSQL server
+was shut down after the run.
+
+## V5 ESS reserve historical screen (ARCH-008)
+
+22/11/2026, read-only screen of the saved full-history SQLite export. Checked
+2,792 of 2,846 quarter boundaries for valid peak readings in the first minute
+after the boundary. Used the separate P1 peak records where present and complete
+measured snapshots otherwise. Found six new highs above the existing billable
+baseline in the observed part of November. October starts at an established
+5.490 kW peak and shows no further increases in the covered portion.
+
+In five of the six November quarters, measured ESS charge stayed at 20%
+(3.072 kWh). In all six, EnergyManager requested discharge, HA recorded successful
+service calls, and measured ESS discharge stayed at or below 0.010 kW. One
+quarter showed the lack of discharge at 22% as well. The history does not
+identify why the inverter delivered so little power or prove that the peaks
+were all unplanned or avoidable.
+
+Three consecutive increases on 06/11 ended at 3.884, 4.880 and 4.950 kW. Holding
+the recorded import profile to the preceding 3.481 kW peak across all three
+quarters would require at least 0.818 kWh at the meter, or 0.861 kWh stored at
+95% discharge efficiency. This is an energy-only bound for the recorded load.
+Whether the reserve can deliver in time, under the actual inverter limits,
+remains unverified.
+
+Follow-up sampled 17 half-hour windows, keeping observations with both PV inputs
+at or below 50 W and sustained negative writes to the same GX number entity. In the 06/11
+evening trace, the ESS was delivering approximately 1 kW when SoC reached
+20% at 18:10. About ten seconds later it was delivering essentially zero
+while the requested discharge continued. The same entity also received
+requests while measured discharge exceeded 2 kW at 22%. This supports a
+device-side restriction near 20%. It does not identify the effective native
+limit or explain every higher-SoC nonresponse.
+
+The entity name matches the AC power setpoint described in the
+[Victron MQTT topic reference](https://tomer-w.github.io/victron_mqtt/).
+That metric targets grid exchange in ESS Mode 2. A separate VE.Bus metric
+controls power in Mode 3. Verify the installed entity's integration and target
+semantics before assuming how an idle or fallback command behaves.
+
 ## 4.7.3 — EV switch acknowledgement
 
 Native synthetic HA-contract timeout test exposed a successful save followed by a

@@ -1,5 +1,5 @@
 name: Energy Manager
-version: "4.7.4"
+version: "5.0.0"
 slug: energy_manager
 description: Joint EV/ESS planning and responsive control for Home Assistant
 url: https://github.com/Nxt-1/EnergyManager
@@ -25,3 +25,4 @@ schema:
   mode: list(demo|configured)
   planning_budget_seconds: int(10,600)
   configuration_file: str
+  postgres_dsn: "password?"

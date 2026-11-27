@@ -117,17 +117,13 @@ or the referenced external checkpoint. Historical wording is not new authorizati
   Offline tests cover expiry on either side of the candidate commit, lost
   activation acknowledgement, and supersession. The retained ARCH-008 cases
   continue to exercise the PV window and both competing-load outcomes.
-- **Offline default-selection acceptance, 27/11/2026.** V5 is the ordinary
-  default. Manual completion/advisory and guarded appliance-conflict and
-  required-peak workflows retain their established entry points. A V5 timeout
-  preserves prior valid authority. It does not select an exception route.
-- The full-horizon active-ramp case passes with the quantized continuation seed
-  and unrestricted primary search. All four eligible synthetic 168-hour cases
-  return checked plans on both versions. Both historical-derived inputs remain
-  unresolved on both versions and have incomplete original charger and quarter
-  context. Evidence and remaining checks are recorded in the external
-  `runs/v5-stage3/default-selection-checkpoint.md`. Live installation,
-  migration and release remain separately authorized work.
+- **V5 release candidate.** The accepted chain ends at `33bfadd225a7c675ef89ae7e8919ae839441a8b4`.
+  Native PostgreSQL 18.7 and synthetic Home Assistant Recorder integration passed
+  on that checkpoint. The scoped 5.0.0 release changes add the optional masked
+  `postgres_dsn` HA app field and keep the standalone and SQLite paths.
+  See [integrated verification](VERIFICATION.md#v5-integrated-postgresql-acceptance)
+  and [database setup and cutover](RUNBOOK.md#prepare-a-shared-postgresql-database-for-v5).
+  Published results belong in the external release checkpoint.
 
 ## Registered chats
 

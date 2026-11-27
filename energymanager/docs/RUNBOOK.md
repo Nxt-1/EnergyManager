@@ -278,6 +278,139 @@ reapply database-specific login settings when restoring into a differently named
 database. Compare source rows and the accepted decision against the archive before
 considering any installation procedure.
 
+### Prepare a shared PostgreSQL database for V5
+
+Use one database with separate logins for HA Recorder and EnergyManager.
+On Proxmox, a separate Debian guest is one way to host it. Give it a stable
+private address reachable from the HA VM and enable its startup with Proxmox.
+Run the Linux and SQL commands in the **database guest**. Use its address for
+`DB_IP` and the HA VM's address for `HA_VM_IP`. This preparation leaves both
+applications using their existing databases. V5 continues to use SQLite
+when no PostgreSQL connection string is configured.
+
+#### Install PostgreSQL and create the database
+
+PostgreSQL 18 matches the V5 verification. On Debian 12 or 13, use these
+commands. If PostgreSQL 18 is already installed, skip to `psql`.
+[PostgreSQL Debian packages](https://www.postgresql.org/download/linux/debian/)
+
+~~~bash
+sudo apt update
+sudo apt install postgresql-common
+sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
+sudo apt update
+sudo apt install postgresql-18
+pg_lsclusters
+sudo -u postgres psql -v ON_ERROR_STOP=1
+~~~
+
+Each `\password` command prompts twice. Generate a different password for
+each login. EnergyManager can read Recorder tables. Each login writes its
+own schema.
+
+~~~sql
+CREATE ROLE em_recorder LOGIN;
+\password em_recorder
+CREATE ROLE em_app LOGIN;
+\password em_app
+CREATE DATABASE energy_manager TEMPLATE template0 ENCODING 'UTF8';
+\connect energy_manager
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA ha_recorder AUTHORIZATION em_recorder;
+CREATE SCHEMA energy_manager AUTHORIZATION em_app;
+CREATE SCHEMA energy_analysis AUTHORIZATION em_app;
+ALTER ROLE em_recorder IN DATABASE energy_manager SET search_path = ha_recorder, pg_catalog;
+GRANT USAGE ON SCHEMA ha_recorder TO em_app;
+GRANT SELECT ON ALL TABLES IN SCHEMA ha_recorder TO em_app;
+ALTER DEFAULT PRIVILEGES FOR ROLE em_recorder IN SCHEMA ha_recorder GRANT SELECT ON TABLES TO em_app;
+\quit
+~~~
+
+#### Allow the HA VM to connect
+
+Find the configuration files with `sudo -u postgres psql -Atc 'SHOW config_file'`
+and `sudo -u postgres psql -Atc 'SHOW hba_file'`. Set
+`listen_addresses = 'localhost,DB_IP'` in `postgresql.conf` with the
+database guest's address. Add this rule to `pg_hba.conf` before any rule
+that would already match these clients. In the firewall, allow TCP 5432
+from the HA VM's address. Keep the server on the private network.
+[PostgreSQL connection settings](https://www.postgresql.org/docs/18/runtime-config-connection.html) ·
+[PostgreSQL client authentication](https://www.postgresql.org/docs/18/auth-pg-hba-conf.html)
+
+~~~text
+host    energy_manager    em_recorder,em_app    HA_VM_IP/32    scram-sha-256
+~~~
+
+Restart and test both logins locally. If the cluster differs from
+`18/main`, use the version and cluster name shown by `pg_lsclusters`.
+
+~~~bash
+sudo systemctl restart postgresql@18-main
+psql -h 127.0.0.1 -U em_recorder -d energy_manager -W -c 'SELECT current_user, current_schema()'
+psql -h 127.0.0.1 -U em_app -d energy_manager -W -c 'SELECT current_user, current_database()'
+~~~
+
+Expect `em_recorder | ha_recorder` and `em_app | energy_manager`.
+This completes database preparation.
+
+#### Connect HA and EnergyManager during cutover
+
+Before switching, save a restorable HA backup and consistent copies of the
+Recorder database and EnergyManager JSON and SQLite files. Retain the
+InfluxDB stores. Rehearse rollback using copies and decide how to retain or
+import old history. HA does not provide a supported automatic Recorder
+migration between database engines. EnergyManager's PostgreSQL state also
+starts fresh unless populated by a separate migration. Keep hardware control
+disabled during the cutover.
+[Home Assistant Recorder databases](https://www.home-assistant.io/integrations/recorder/)
+
+Put the Recorder connection string in the HA configuration directory's
+`secrets.yaml`. Merge `db_url` into the existing `recorder:` block in
+`configuration.yaml` and retain its other settings. Percent-encode any
+characters that have a special meaning in a URL password.
+[Home Assistant secrets](https://www.home-assistant.io/docs/configuration/secrets/) ·
+[PostgreSQL connection URIs](https://www.postgresql.org/docs/18/libpq-connect.html#LIBPQ-CONNSTRING)
+
+~~~yaml
+# secrets.yaml
+energy_manager_recorder_url: 'postgresql://em_recorder:RECORDER_PASSWORD@DB_IP:5432/energy_manager'
+# configuration.yaml
+recorder:
+  db_url: !secret energy_manager_recorder_url
+~~~
+
+Validate the HA configuration and restart Core. Stop the Energy Manager V5 app.
+Open **Settings → Apps → Energy Manager → Configuration**, enter the following
+value in **PostgreSQL connection string** and save. The YAML key is `postgres_dsn`.
+For standalone EnergyManager, set `ENERGYMANAGER_POSTGRES_DSN` to this value.
+If both are set in an HA app environment, the nonempty app option takes
+precedence. An unset or empty option uses the environment setting. If neither
+is set, EnergyManager uses SQLite. A configured connection that fails prevents startup until corrected.
+
+~~~text
+postgresql://em_app:APP_PASSWORD@DB_IP:5432/energy_manager
+~~~
+
+Start EnergyManager with hardware control disabled. In the database guest,
+open `sudo -u postgres psql -d energy_manager` and confirm that Recorder and
+EnergyManager initialized their tables. Verify the installed Victron setpoint,
+limits, response and communications-loss behavior before enabling ESS reserve.
+
+~~~sql
+SELECT max(schema_version) FROM ha_recorder.schema_changes;
+SELECT version FROM energy_manager.storage_version;
+SELECT m.entity_id, to_timestamp(s.last_updated_ts) AS recorded_at
+FROM ha_recorder.states s JOIN ha_recorder.states_meta m USING (metadata_id)
+ORDER BY s.state_id DESC LIMIT 5;
+~~~
+
+For rollback, disable control and stop EnergyManager. Restore the original
+Recorder configuration and restart HA against its original database. Restore
+the previous app options, including an empty PostgreSQL field when returning
+to SQLite. Restore the pre-cutover EnergyManager version, configuration and
+database before resuming control. Preserve the PostgreSQL data for diagnosis
+and history.
+
 ## Planning dataset through Diagnostics (4.7.1 / ARCH-030)
 
 Open **Diagnostics** in either the standalone or managed native HA dashboard. Select

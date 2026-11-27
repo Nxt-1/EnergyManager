@@ -127,3 +127,72 @@ def test_configuration_creation_error_is_reported_before_service_start(
     assert error.value.code == 2
     assert "Cannot create configuration at" in capsys.readouterr().err
     assert parent.read_text(encoding="utf-8") == "keep this"
+
+@pytest.mark.parametrize(
+    ("addon", "option", "environment", "expected"),
+    [
+        (True, "host=ha.invalid", "host=env.invalid", "host=ha.invalid"),
+        (True, "", "host=env.invalid", "host=env.invalid"),
+        (True, None, None, None),
+        (False, "host=ha.invalid", "host=env.invalid", "host=env.invalid"),
+        (False, None, "", None),
+    ],
+)
+def test_postgres_backend_selection(tmp_path, monkeypatch, addon, option, environment, expected):
+    from energymanager import postgres
+
+    options = tmp_path / "options.json"
+    configuration = tmp_path / "energymanager.json"
+    options.write_text(json.dumps({"configuration_file": str(configuration), "postgres_dsn": option}), encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "Path", lambda value: options if str(value) == "/data/options.json" else Path(value))
+    if environment is None:
+        monkeypatch.delenv("ENERGYMANAGER_POSTGRES_DSN", raising=False)
+    else:
+        monkeypatch.setenv("ENERGYMANAGER_POSTGRES_DSN", environment)
+    data = tmp_path / "state.sqlite"
+    argv = ["energymanager", "--data", str(data)]
+    if addon:
+        argv.append("--addon")
+    monkeypatch.setattr(sys, "argv", argv)
+    selected = []
+    monkeypatch.setattr(postgres, "PostgresStore", lambda dsn, path: selected.append((dsn, path)))
+    monkeypatch.setattr(entrypoint, "Store", lambda path: selected.append((None, path)))
+    monkeypatch.setattr(entrypoint, "Application", lambda *args, **kwargs: None)
+    monkeypatch.setattr(entrypoint, "create_web", lambda *args, **kwargs: None)
+    monkeypatch.setattr(entrypoint.web, "run_app", lambda *args, **kwargs: None)
+
+    entrypoint.main()
+
+    assert selected == [(expected, data)]
+    assert "postgres_dsn" not in configuration.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("mode", ["malformed", "unreachable", "whitespace"])
+def test_addon_postgres_failure_is_redacted_and_never_opens_sqlite(tmp_path, monkeypatch, capsys, mode):
+    import socket
+
+    secret = "synthetic-not-a-real-password"
+    with socket.socket() as endpoint:
+        endpoint.bind(("127.0.0.1", 0))
+        port = endpoint.getsockname()[1]
+        options = tmp_path / "options.json"
+        dsn = {
+            "malformed": f"password={secret} INVALID",
+            "unreachable": f"host=127.0.0.1 port={port} dbname=synthetic password={secret}",
+            "whitespace": "   ",
+        }[mode]
+        options.write_text(
+            json.dumps({"postgres_dsn": dsn, "configuration_file": str(tmp_path / "energymanager.json")}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(entrypoint, "Path", lambda value: options if str(value) == "/data/options.json" else Path(value))
+        data = tmp_path / "state.sqlite"
+        monkeypatch.setattr(sys, "argv", ["energymanager", "--addon", "--data", str(data)])
+        with pytest.raises(SystemExit) as failure:
+            entrypoint.main()
+
+    captured = capsys.readouterr()
+    assert failure.value.code == 2
+    assert "PostgreSQL" in captured.err
+    assert secret not in captured.out + captured.err
+    assert not data.exists()

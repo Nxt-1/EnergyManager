@@ -57,10 +57,13 @@ class VehicleCharging:
             if isinstance(value, float) and not math.isfinite(value):
                 continue
             selected[key] = value[:256] if isinstance(value, str) else value
+        reported_at = self.row.get("last_reported") or self.row.get("last_updated")
+        if isinstance(reported_at, datetime):
+            reported_at = reported_at.isoformat()
         return {"configured": bool(self.entity), "entity_id": self.entity,
                 "state": str(self.row.get("state", "unknown"))[:256],
                 "read_at": self.at.isoformat() if self.at else None,
-                "reported_at": self.row.get("last_reported") or self.row.get("last_updated"),
+                "reported_at": reported_at,
                 # A successful HA/cloud read does not establish the vehicle measurement time.
                 "vehicle_observed_at": None, "attributes": selected,
                 "issue": self.issue(at), "error": self.fault(at)}

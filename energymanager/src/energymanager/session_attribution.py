@@ -10,6 +10,7 @@ from typing import Any
 from .domain import Goal, Snapshot, instant
 
 EPSILON = 1e-8
+EV_CHARGING_ROUTES = ("pv_ev", "grid_ev", "solar_dis_ev", "grid_dis_ev")
 
 
 @dataclass
@@ -127,6 +128,7 @@ def attribute_ev_sessions(
 ) -> None:
     """Attach explanatory planned allocations without changing any trajectory or permission."""
     ledger = SessionEnergyLedger(snapshot, sessions)
+    source_power = [flows[name] for name in EV_CHARGING_ROUTES if name in flows]
     starts = [interval.start for interval in snapshot.intervals]
     owners: dict[int, str] = {}
     for session in ledger.sessions.values():
@@ -167,7 +169,7 @@ def attribute_ev_sessions(
         if not ledger.known or not interval.ev_state_known:
             ledger.unknown()
             continue
-        incoming = sum(flows[name][t] for name in ("pv_ev", "grid_ev", "solar_dis_ev"))
+        incoming = sum(power[t] for power in source_power)
         ledger.charge(owners.get(t), incoming * interval.hours * snapshot.capabilities.ev_efficiency)
         remaining = interval.withdrawal_kwh
         for trip in sorted(departures[t], key=lambda item: item.id):

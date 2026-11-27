@@ -1,11 +1,11 @@
 FROM python:3.13-slim
-ARG BUILD_VERSION=4.0.10
+ARG BUILD_VERSION=5.0.0
 ARG BUILD_ARCH=amd64
 LABEL io.hass.version="${BUILD_VERSION}" \
       io.hass.type="app" \
       io.hass.arch="${BUILD_ARCH}" \
       org.opencontainers.image.source="https://github.com/Nxt-1/EnergyManager" \
-      org.opencontainers.image.description="EnergyManager 4 joint EV/ESS planning and control"
+      org.opencontainers.image.description="EnergyManager 5 joint EV/ESS planning and control"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
 COPY pyproject.toml /app/pyproject.toml
