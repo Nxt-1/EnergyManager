@@ -1,3 +1,7 @@
+## 5.0.1 - Checked starting plan for late EV service
+
+- Retain a checked continuation on large cold-start grids with late required EV service while the joint optimizer searches the full grid.
+
 ## 5.0.0 - Joint planning, pushed inputs and shared storage
 
 - Use the V5 EV, ESS and appliance planner for ordinary runs. Keep manual charging and approval workflows.

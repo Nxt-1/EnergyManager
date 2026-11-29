@@ -89,6 +89,35 @@ def test_primary_uses_last_checked_incumbent_when_solver_returns_no_final_candid
     assert not validate(snapshot, plan["flows"], joint_routes=True, exact_ev=True)
 
 
+def test_late_required_service_seed_survives_unresolved_primary(monkeypatch):
+    snapshot = tiny(hours=56)
+    intervals = tuple(replace(i, available=t >= len(snapshot.intervals) - 12)
+                      for t, i in enumerate(snapshot.intervals))
+    goal = Goal("late", "SYNTHETIC late required charge", intervals[-1].end, 41)
+    snapshot = replace(snapshot, intervals=intervals, goals=(goal,))
+    snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": intervals[0].start.isoformat()})
+    checked = []
+    run = JointModel.run
+
+    def interrupted_primary(model, seconds, **kwargs):
+        if kwargs.get("on_candidate") is None:
+            return run(model, seconds, **kwargs)
+        assert kwargs["partial_warm"] and kwargs["objective"]
+        return {"feasible": False, "status": "Time limit reached", "bound": None, "gap": None}
+
+    monkeypatch.setattr(JointModel, "run", interrupted_primary)
+    plan = Planner(on_checked=checked.append).plan_default(snapshot)
+    assert plan["valid"], plan.get("reason")
+    assert plan["planning_route"] == "v5_ordinary"
+    assert plan["status"] == "Checked joint incumbent retained"
+    assert checked[0]["validation"]["scope"] == "joint_feasibility_seed"
+    assert checked[0]["flows"] == plan["flows"]
+    assert plan["joint_objective"]["bound_eur"] is None
+    assert plan["flows"]["ev_energy"][-1] >= goal.target(snapshot.capabilities, snapshot.policy)
+    _, errors = admit(snapshot, plan, snapshot.observation, snapshot.observation.at)
+    assert not errors, errors
+
+
 def test_interruptions_count_resume_once_and_do_not_penalize_a_phase_change():
     snapshot = tiny(hours=.5, ev=24.)
     model = JointModel(snapshot, optional=True)

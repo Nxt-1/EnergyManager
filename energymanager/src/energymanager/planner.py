@@ -627,19 +627,28 @@ class Planner:
         # The full joint objective still considers every EV slot.
         execution = snapshot.execution or {}
         seed_prefix = None
-        if (last_service < len(snapshot.intervals) // 2 and len(snapshot.intervals) * .0015 >= 1.
-                and not execution.get("ess_reserve_recovery")):
+        recovery = execution.get("ess_reserve_recovery")
+        running_task = execution.get("running_task")
+        large_grid = len(snapshot.intervals) * .0015 >= 1.
+        if large_grid and last_service < len(snapshot.intervals) // 2 and not recovery:
             seed_prefix = last_service
-        if model.exact_ev and (execution.get("running_task") or seed_prefix is not None):
-            seed_seconds = min(20. if seed_prefix is not None else 12., remaining * .255)
-            seed_cutoff = monotonic() + seed_seconds
-            continued = continued_service_path(snapshot) if not execution.get("ess_reserve_recovery") else None
-            attempts: list[tuple[str, list[tuple[int, int]] | None]] = [("joint_feasibility_seed", None)]
+        # For late required work on a large cold-start grid, fix only the
+        # continuation commands and optimize the rest of the seed trajectory.
+        late_service_seed = large_grid and last_service >= len(snapshot.intervals) // 2 and not running_task and not recovery
+        if model.exact_ev and (running_task or seed_prefix is not None or late_service_seed):
+            seed_limit = 20. if seed_prefix is not None or late_service_seed else 12.
+            seed_seconds = min(seed_limit, remaining * .255)
+            seed_cutoff = min(monotonic() + seed_seconds, self.deadline - finalization_seconds)
+            continued = continued_service_path(snapshot) if not recovery else None
+            attempts: list[tuple[str, list[tuple[int, int]] | None]] = []
             if continued:
-                attempts.insert(0, ("joint_continued_service_seed", continued))
+                attempts.append(("joint_continued_service_seed", continued))
+            if not late_service_seed:
+                attempts.append(("joint_feasibility_seed", None))
             for name, commands in attempts:
                 seed_started = monotonic()
-                seed_deadline = min(seed_cutoff, seed_started + 8.) if commands else seed_cutoff
+                idle_ess = commands is not None and not late_service_seed
+                seed_deadline = min(seed_cutoff, seed_started + 8.) if idle_ess else seed_cutoff
                 if seed_deadline - seed_started <= .1:
                     break
                 if self.progress:
@@ -652,7 +661,7 @@ class Planner:
                 except TimeoutError:
                     seed = {"status": "Construction time limit reached", "feasible": False}
                 else:
-                    if commands is not None:
+                    if idle_ess:
                         # This candidate leaves ESS stock alone and uses available PV
                         # directly. A zero-objective seed otherwise permits avoidable
                         # storage losses or curtailment. The primary model stays open.
@@ -661,8 +670,9 @@ class Planner:
                         for route in idle_routes:
                             for column in seed_model.linear.variables[route]:
                                 seed_model.linear.upper[column] = 0.
+                    seed_objective = JointScore(seed_model).coefficients if late_service_seed else {}
                     seed_remaining = seed_deadline - monotonic()
-                    seed = (seed_model.run(seed_remaining, objective={}) if seed_remaining > 0. else
+                    seed = (seed_model.run(seed_remaining, objective=seed_objective) if seed_remaining > 0. else
                             {"status": "Construction time limit reached", "feasible": False})
                     if seed["feasible"]:
                         retain(seed["values"], seed=seed_model)
@@ -679,7 +689,7 @@ class Planner:
                                     for flow in hint_names
                                     for column, hint in zip(model.linear.variables[flow], seed_model.linear.variables[flow])
                                 }
-                self.stages.append({"name": name, "ev_off_from_interval": seed_prefix, "ess_idle_seed": commands is not None,
+                self.stages.append({"name": name, "ev_off_from_interval": seed_prefix, "ess_idle_seed": idle_ess,
                                     "total_seconds": monotonic() - seed_started,
                                     **{key: value for key, value in seed.items() if key not in ("flows", "values")}})
                 if best_checked is not None:

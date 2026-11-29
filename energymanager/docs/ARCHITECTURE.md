@@ -2,7 +2,7 @@
 
 The active application is `energymanager/`. EnergyManager builds a joint household energy plan for the EV, ESS and supported managed appliances. It uses forecasts and requirements to plan, and current device and meter evidence to decide what can actually execute. Home Assistant supplies measurements and device interfaces. The application owns planning, control authority, durable plan evidence and its dashboard data.
 
-These specifications describe published EnergyManager 5.0.0 (`5fa13cbb`), including applicable compatibility routes. Release status and installation status are recorded separately in [WORK_STATE.md](WORK_STATE.md). Accepted future changes and open designs are routed below.
+These specifications describe EnergyManager 5.0.1, including applicable compatibility routes. Release status and installation status are recorded separately in [WORK_STATE.md](WORK_STATE.md). Accepted future changes and open designs are routed below.
 
 ## Component relationships
 
