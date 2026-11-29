@@ -1,5 +1,5 @@
 include README.md DOCS.md CHANGELOG.md Dockerfile config.yaml configuration.example.json requirements*.lock
-recursive-include docs *.md *.json *.png
+recursive-include docs *.md *.json
 recursive-include tools *.py
 recursive-include tools *.html *.mjs
 recursive-include tests *.py

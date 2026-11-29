@@ -1,0 +1,33 @@
+# Diagnostics
+
+Requirement: ARCH-030
+
+The shared browser Diagnostics view provides planning dataset coverage and export. Read [Persistence](PERSISTENCE.md) when changing the source or capture consistency, [Planning](PLANNING.md) for decisions, and [Frontend](FRONTEND.md) for shared presentation.
+
+## Workflow
+
+Opening the page or polling does not scan history. **Check available history** starts a cancellable coverage job. Show counts, time range, source size and missing/unsupported data. Provide separate coverage JSON. Select local start/end with explicit answers for DST ambiguity/gaps. Default to the latest available seven days clipped to known coverage. Support a valid contiguous span or all history and show resolved interval and duration. Date entry still depends on locale pending ARCH-031.
+
+**Prepare dataset** starts one shared cancellable job. Report actual stages, count/bytes where available, and real result size and coverage. Never invent progress or shorten the request silently. Reopening the page restores job status. Expose actionable failure, empty range and completeness information.
+
+## Archive selection and format
+
+Use a disk-streamed ZIP with UTF-8 JSON/JSONL. Selection is a half-open UTC interval `[start,end)`. Preserve installation zone and source times.
+
+- Manifest records format version (currently 1), exporter version, schema fingerprint, requested UTC/local range, capture bounds, selection rules, member counts/ranges/SHA256, omissions and limitations. Exporter version is separate from historical producer identity.
+- Coverage describes the export's own consistent snapshot. Prior coverage may differ. Use compact per-series UTC daily counts and a 300 s gap threshold on actual observation/sample timestamps, retaining separate recording times.
+- Events preserve supported observation/measurement, intent, outcome, lifecycle, goal, permission, control and EV progress/incident fields. Include events by recording time and measurement/observation entries by valid source time. Deduplicate and label the selector. Include supported dated load and background samples.
+- Preserve all decision dispositions selected by recording time, complete horizons, forecast/observation context, execution protocol, result identity and the input digest. Decode legacy text or zlib while preserving digest-bearing JSON bytes. Explain corrupt, unsupported or incomplete records as omissions.
+- Include labelled boundary context: latest applicable pre-start accepted decision, latest observation/measurement, context-changing goals/permissions/execution events and referenced predecessors. Report absence of valid context. Preserve stable ordering and identity, including same-timestamp ties.
+
+Export represents evidence with explicit gaps and unavailable initial context. Counterfactual replay requires separate checks. Do not fabricate missing historical measurements/forecasts or force stocks and peaks from actual history into alternative scheduling.
+
+## Capture, access and limits
+
+Use private read-only SQLite online backup with pinned read transaction, or independent read-only repeatable-read PostgreSQL capture. Record capture bounds. Keep scans, compression and hashing off the control connection and event loop. PostgreSQL exports the application dataset, with selected original Recorder series available separately from its analysis interface. Export does not change operational state, request planning or control hardware.
+
+Keep job/status/download/cancel/delete within local or authenticated same-origin ingress authorization. Use opaque IDs, fixed managed paths and no-store attachments. A field allowlist excludes credentials, setup files, raw provider payloads and unrelated notification data. Omit sensitive legacy content without rewriting a valid digest. State that filtered output can still contain household operation data. The catalog can count excluded kinds without dumping them.
+
+One active job, 30-minute runtime, 32 MiB decoded-record cap and 256 MiB free-disk reserve bound the worker. SQLite preflight requires three times database-plus-WAL bytes plus reserve, checking free space throughout. Bound packaging buffers and scan memory. Catalog limits are 100,000 decisions, 1,000 event kinds, 2,000 omission categories, 36,600 daily buckets per series and 16 completed artifacts. Fail with cleanup rather than truncating silently. Cancellation must act during longer phases.
+
+Retain completed artifacts for 24 hours including across validated restart. Expire links immediately and protect active downloads. Cancel, explicitly remove or expire only managed artifacts. Clean partial/orphaned jobs and report interruption instead of resuming unknown state. [ARCH-032](../BACKLOG.md#arch-032--diagnostics-page) tracks the unresolved page disposition.

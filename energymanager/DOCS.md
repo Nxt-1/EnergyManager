@@ -1,43 +1,19 @@
-# EnergyManager 4 configuration
+# Configure the EnergyManager Home Assistant app
 
-This app update replaces the V3 scheduler and dashboard API. Start in demo mode with
-control disabled. Current detailed instructions are in [the runbook](docs/RUNBOOK.md).
+## Start in demo
 
-Choose **Settings** in the app to configure it without editing JSON. Search entity
-pickers by friendly name or entity ID; results show current states and units and are
-filtered to compatible domains. In the HA app, **Use Home Assistant connection** fills
-the Supervisor API connection. Its token stays on the server. Entity discovery is
-read-only and also works while planning runs in demo mode.
+The app starts in demo mode with hardware control off. Open the app and use **Settings** to configure it. Search entity pickers by friendly name or entity ID. They show current states and units and filter compatible entities. The app uses the built-in Supervisor connection.
 
-The P1/go-e setup is built in. **Measurements** contains the existing import, export
-and Current Quarter Average Demand sensors; house demand and quarter-hour energy are
-calculated automatically. Configure the go-e **Charger phase selector** once under
-Actuators. No separate house/phase sensor or source-type choices are required. Daily
-readiness is in **EV and charger**. Known P1 entity IDs are prefilled while other saved
-mappings are preserved. See the [mapping instructions](docs/RUNBOOK.md#p1-and-go-e-setup).
+The app edits the selected JSON file, by default `/config/energymanager.json` inside its config mount. A missing file is filled using the starter configuration. Existing files are preserved on startup. Save makes a backup and validates the changes. Restart to apply ordinary mappings. Switch to **configured** in the app's Configuration tab once installation inputs are ready. Starter values require review for the actual installation.
 
-Edit the grouped capacities, tariffs, readiness and connection fields, then choose
-**Save settings**. Edits are validated and saved to the existing configuration file.
-The previous bytes are preserved in a dated backup alongside it. If another editor
-changed the file, reload before saving. Restart EnergyManager explicitly to apply
-changes; saving does not change the running controller. Choose `configured` in the
-HA app's Configuration tab when your inputs are ready. Initial settings are examples
-and hardware control stays disabled unless explicitly commissioned.
+## Connect measurements and devices
 
-Options select `mode` (`demo` or `configured`), `planning_budget_seconds` (one full-cycle
-budget), and `configuration_file` (default `/config/energymanager.json`). At startup,
-including demo mode, a missing file is created from the bundled example with remote
-access and hardware control disabled. Its location is printed in the Log tab. Existing
-files are never replaced. Find it using Samba, SSH or an editor in
-`app_configs/<repository-id>_energy_manager/` (called `addon_configs` in some tools).
-This folder appears as `/config` inside EnergyManager. Settings edits this same file,
-so it remains transferable and survives app upgrades.
+In **Measurements**, map the P1 import, export, and current-quarter demand sensors. Keep custom mappings where applicable. House demand is calculated from measured powers. In **Actuators**, map the go-e fixed-phase selector once. Use **EV and charger** for readiness settings, the cumulative go-e Total energy (`eto`) sensor for delivery, and the fault-recovery fields for raw status and optional recovery. Follow the [installation checklist](docs/RUNBOOK.md#configure-the-installation) for entity roles and units.
 
-No V3 options/database are imported. Every physical capability, tariff, meter
-prefix and entity/sign mapping must be reviewed. A complete issued seven-day forecast
-is required; absent forecasts never become synthetic or zero inputs in configured mode.
+The Overview hardware switch applies immediately. The EV tab has its own hands-off switch. Confirm exclusive controller ownership, valid measurements and actual stopped/idle state before enabling hardware control during authorized commissioning. EV hands-off allows external charger control while ESS remains independent. See [hardware authority](docs/specifications/LIVE_CONTROL.md#hardware-authority).
 
-Control defaults off. Explicit commissioning and exclusive-controller confirmations
-are required before it can be enabled in the JSON file. Use the runbook's migration,
-backup and rollback procedure. Version 4 writes `/data/energymanager-v4.sqlite3`; preserve
-V3 data independently. The existing add-on slug/image is retained for normal updates.
+## Calendar and history
+
+The EV tab owns trip editing. **Calendar connection** optionally adds Google synchronization. Follow the [callback and proxy procedure](docs/RUNBOOK.md#calendar-callback-and-proxy-boundary) if configuring public callback/push. Diagnostics can check available history and prepare a planning dataset for download.
+
+SQLite is the default. V5 accepts an optional masked **PostgreSQL connection string** for a deliberately prepared shared database. Leaving the option blank with no standalone environment override keeps SQLite. For migration or a return to an older image, use [backup and rollback](docs/RUNBOOK.md#backup-recovery-and-rollback) and the [V5 PostgreSQL procedure](docs/RUNBOOK.md#prepare-a-shared-postgresql-database-for-v5). Old V3 options/data are not imported automatically.

@@ -1,0 +1,35 @@
+# Appliances
+
+Read [Forecasting](FORECASTING.md) for background separation, [Planning](PLANNING.md) and [Economics](ECONOMICS.md) for managed scheduling, and [Frontend](FRONTEND.md) for shared controls. The implemented managed workflow is Bosch dishwasher. The manual library remains available for recording and reviewed profiles.
+
+## Profile collection and completeness
+
+Capture actual power from the selected dedicated W/kW sensor. The user can arm the next manual cycle with configurable idle threshold/time, inspect live setup and samples, then review before inclusion. A capture must show the active cycle and sufficiently observed trailing idle. Measurement gaps above 15 s do not count as covered or idle. Flag partial/interrupted recordings, reject them as reusable complete profiles and retain evidence for review. Bound arm/capture to 24 hours. Stop/discard manages the capture, not the physical device. Preserve recorder freshness and show missing/unavailable/unsafe capture reasons separately from normal idle readiness. Default manual idle threshold/time (10 W and 15 minutes where configured) are starting values.
+
+Manual programs have stable names and identities, with multiple reviewed recordings and no separate variants. Washing-machine programs can be created and renamed inline with validated distinct names and revision-aware writes. A new name creates no invented duration/profile. Rename updates displays/selectors but leaves actual capture identity, samples and prior frozen plans intact. Bosch uses its device catalogue. Mazak retains editable provisional flat 2,500 / 3,500 / 7,000 W for Program/Light/Production, with no inferred cycle duration.
+
+## Recording review and averaging
+
+Store raw samples, selected trim bounds, notes, quality, source/identity and contribution membership. Support one expanded graph/editor, linked graph handles and numeric start/end, cursor, zoom and pan. Save reviewed first capture and include it in its average. Re-trim updates the same capture and keeps its inclusion state. Removing average membership retains raw evidence. Confirmed recording deletion removes that capture, samples, membership and aliases transactionally. Preserve manual drafts, revision conflicts and current state on failure.
+
+Average reviewed contributors equally in real elapsed time. Preserve the full unwarped power curve and energy, including the tail to the longest contributor. Use the mean measured duration for estimated finish/deadline, with no added margin. A short cycle contributes nothing outside its measured duration. Do not stretch heating peaks or truncate the longer tail. Report contributors, duration, energy and available interval coverage. A selection signature includes IDs, saved trims/statistics and save times. Changed selection can cause a queued run to replan. Neither already accepted evidence nor the frozen curve of a running appliance changes.
+
+Legacy duplicated trims collapse transactionally per mode. Identify a physical capture by provenance, keep its original ID where available (otherwise first surviving ID), choose the latest saved trim and preserve membership. Merge compatible raw samples, roll back contradictory same-time samples and retain aliases for historical IDs. Use trim save time, with deterministic fallback, rather than armed/start time. Repeating migration is safe. The library remains available without a 100-row truncation.
+
+## Bosch feedback and capture
+
+Map known Home Connect power/operation, selected and active program, door, start/control permissions, native delay and dedicated Refoss power. Optional modifiers are explicit controls. Keep base profile estimation when modifiers change and retain modifier evidence for review. A control switch is not a W/kW measurement and no automatic modifier profile is supplied.
+
+Observe actual program start from fresh eligible state and power context, including panel/app starts. Arm-free collection uses run transitions and does not treat power-on or delayed-start waiting as work. Retain interrupted captures for errors, non-run transitions, restart or manual capture stop. Only finished feedback completes automatic capture. A same continuously observed run cannot be captured again by deleting or discarding its recording. If the start/profile or required energy context is unknown, do not silently omit running demand from a new plan. Keep raw total-house readings and separate dedicated standby/power evidence.
+
+Explicit actions include power-on, selected-program change, modifier changes and eligible Start now and record. Write through the appropriate mapped entity only. An idle active-program value of unknown can still have a valid option list. Never use selected program as active execution feedback. Failed/unavailable/malformed options do not authorize a start. Accepted service calls wait for observed confirmation. Show a failed/unknown request or lack of confirmation after 30 s. No automatic retry or replay of an ambiguous start.
+
+## Guarded Bosch execution
+
+An eligible Ready handoff persists selected program, latest finish and approved scope. It allows the scheduler to choose a start from handoff onward. Deadline entry has no committed default. The start may move while waiting. Opening the door preserves readiness and blocks starting. Resume eligibility after closing and restored permissions. Panel/app changes use the newly selected program against the existing deadline, without rewriting the appliance choice. Explicit cancel remains available. A running cycle is fixed and uninterrupted.
+
+With no usable reviewed profile, offer Start now and record under the same authority instead of fabricating a duration or using another program's data. To plan a queued run, include one reviewed frozen curve with all required evidence. Integrate full curve energy including partial bins and add measured standby outside the curve exactly once. Compare on-time versus later finish and the causal peak/cost where relevant. Allow the user to change or cancel the request. Leave the run queued until an evidenced choice or feasible original request is available. Deduplicated notification grants no permission. The ordinary V5 route and guarded compatibility route are described in [Planning](PLANNING.md#route-selection).
+
+Execution requires the exact admitted queued run, enabled hardware authority, fresh validated forecasts/inputs and eligible selected program, device powered on, idle, closed door, remote permissions, usable meter and confirmed zero native delay. Save starting intent before a single write and recheck generation and mappings at dispatch. EnergyManager holds the timer rather than programming native delayed start. Reconcile actual run/finish state after ambiguous feedback or startup, without replaying a start. Automatic management does not turn on the device, change program or modify options.
+
+The [appliance library proposal](../proposals/APPLIANCE-LIBRARY.md) owns the deferred generalization. Manual scheduling suggestions, future fixed user commitments and broader automatic recognition remain separate.
