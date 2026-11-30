@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 
 from .domain import Capabilities, instant, json_data
-from .measurements import MeasurementOptions
+from .measurements import HousePowerMismatch, MeasurementOptions
 
 
 @dataclass(frozen=True)
@@ -41,6 +41,13 @@ class Reading:
             raw_state = raw[:256]
             actual_unit = row.get("attributes", {}).get("unit_of_measurement")
             raw_unit = str(actual_unit)[:64] if actual_unit is not None else None
+            source = "last_reported" if row.get("last_reported") else "last_updated"
+            timestamp = row.get(source)
+            if timestamp:
+                try:
+                    reported_at = instant(timestamp)
+                except (ValueError, TypeError, AttributeError):
+                    pass  # HA report metadata is diagnostic; availability/value checks grant authority.
             if raw.lower() in ("unknown", "unavailable", "none", ""):
                 raise ValueError(f"state is {raw or 'empty'}")
             if unit is None:
@@ -63,13 +70,6 @@ class Reading:
                 if nonnegative and value < 0:
                     value = None
                     raise ValueError("value must be nonnegative")
-            source = "last_reported" if row.get("last_reported") else "last_updated"
-            timestamp = row.get(source)
-            if timestamp:
-                try:
-                    reported_at = instant(timestamp)
-                except (ValueError, TypeError, AttributeError):
-                    pass  # HA report metadata is diagnostic; availability/value checks grant authority.
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             error = str(exc)
         return cls(entity, value, unit, reported_at, received_at, maximum_read_age, source, error,
@@ -121,13 +121,70 @@ class LiveInputs:
     def number(self, key: str, at: datetime) -> float:
         return float(self.readings[key].require(at))
 
+    def house_power(self, at: datetime) -> float:
+        keys: tuple[str, ...]
+        source = self.options.house_source
+        if source == "separate_grid":
+            keys = ("grid_import_kw", "grid_export_kw", "ev_kw", "pv_ac_kw", "ess_kw")
+            measured = self.number("grid_import_kw", at) - self.number("grid_export_kw", at)
+        else:
+            keys = ("house_kw",)
+            measured = self.number("house_kw", at)
+        if source == "total_consumption":
+            keys += ("ev_kw",)
+        elif source == "signed_grid":
+            keys += ("ev_kw", "pv_ac_kw", "ess_kw")
+        ev, pv, ess = (self.number(key, at) if key in keys else 0.
+                       for key in ("ev_kw", "pv_ac_kw", "ess_kw"))
+        try:
+            return self.options.house_power(measured, ev, pv, ess)
+        except ValueError as exc:
+            context = "; ".join(f"{self.readings[key].entity_id} ({self.readings[key].context()})" for key in keys)
+            message = f"{exc}; contributing inputs: {context}"
+            if isinstance(exc, HousePowerMismatch):
+                raise HousePowerMismatch(message) from exc
+            raise ValueError(message) from exc
+
+    def measurement(self, at: datetime, capabilities: Capabilities) -> dict[str, Any]:
+        """Archive each source on its own validity, including its original identity and times."""
+        fields = {
+            "pv_ac_kw": "pv_ac_kw", "pv_dc_kw": "pv_dc_kw", "ev_kw": "ev_power_kw", "ess_kw": "ess_power_kw",
+            "ess_soc": "ess_kwh", "ev_soc": "ev_kwh", "monthly_peak_kw": "monthly_peak_kw",
+        }
+        if self.options.house_source == "separate_grid":
+            fields.update(grid_import_kw="grid_import_kw", grid_export_kw="grid_export_kw")
+        sources: dict[str, Any] = {}
+        sample: dict[str, Any] = {"source_readings": sources, "house_source": self.options.house_source}
+        for key, field in fields.items():
+            reading = self.readings.get(key)
+            value = None
+            if reading is not None:
+                issue = reading.issue(at)
+                value = reading.value if issue is None else None
+                sources[key] = {"entity_id": reading.entity_id, "value": value, "unit": reading.unit,
+                                "raw_unit": reading.raw_unit, "reported_at": json_data(reading.reported_at),
+                                "received_at": json_data(reading.received_at),
+                                "timestamp_source": reading.timestamp_source, "issue": issue}
+            if isinstance(value, float) and key in ("ev_soc", "ess_soc"):
+                value *= (capabilities.ev_capacity_kwh if key == "ev_soc" else capabilities.ess_capacity_kwh) / 100
+            sample[field] = value
+        sample["monthly_peak_valid"] = sample["monthly_peak_kw"] is not None
+        try:
+            sample["house_kw"] = self.house_power(at)
+        except (KeyError, ValueError):
+            sample["house_kw"] = None
+        if self.options.house_source != "separate_grid" and "house_kw" in self.readings:
+            sources["house_kw"] = json_data(self.readings["house_kw"])
+        return sample
+
     def view(self, at: datetime, capabilities: Capabilities) -> dict[str, Any]:
         if not self.readings:
             return {"readings": {}, "cards": {}}
         readings = {
             key: {**json_data(reading), "issue": reading.issue(at),
                   "report_age_seconds": (at - reading.reported_at).total_seconds() if reading.reported_at else None,
-                  "read_age_seconds": (at - reading.received_at).total_seconds()}
+                  "read_age_seconds": (at - reading.received_at).total_seconds(),
+                  "display_current": reading.maximum_read_age is None and reading.issue(at) is None}
             for key, reading in self.readings.items()
         }
 
@@ -135,7 +192,8 @@ class LiveInputs:
             selected = [self.readings[key] for key in keys]
             issues = [issue for reading in selected if (issue := reading.issue(at))]
             value = None
-            numbers = [reading.value for reading in selected if isinstance(reading.value, float)]
+            numbers = [reading.value for reading in selected if isinstance(reading.value, float)
+                       and (reading.maximum_read_age is not None or reading.issue(at) is None)]
             if len(numbers) == len(selected):
                 try:
                     value = calculate(*numbers)
@@ -179,7 +237,12 @@ class LiveInputs:
         grid["label"] = (f"Quarter-hour import {quarter_kwh:.2f} kWh" if quarter_kwh is not None
                          else "Quarter-hour import unavailable")
         solar["label"] = f"AC {display('pv_ac_kw')} · DC {display('pv_dc_kw')} kW"
-        house["label"] = "Uncontrolled demand"
+        # A stale explicit read can remain visible with its issue. Pushed readings
+        # are already unavailable when their subscription epoch ends.
+        if self.options.house_source in ("direct", "total_consumption"):
+            keys = ("house_kw",) if self.options.house_source == "direct" else ("house_kw", "ev_kw")
+            house = card(keys, lambda measured, ev=0.: self.options.house_power(measured, ev, 0., 0.))
+        house["label"] = "Household demand estimate"
         automatic = capabilities.ess_automatic_kwh / capabilities.ess_capacity_kwh * 100
         lower = capabilities.ess_lower_kwh / capabilities.ess_capacity_kwh * 100
         ess["label"] = f"Automatic {automatic:.1f}% · lower {lower:.1f}% · {display('ess_kw')} kW"

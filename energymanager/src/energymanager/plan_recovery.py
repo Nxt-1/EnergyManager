@@ -139,7 +139,7 @@ class PlanRecovery:
             return False
         at, o = app.now(), app.observation
         if (o.quality != "measured" or not -5 <= (at - o.at).total_seconds() <= app.policy.measurement_max_age_seconds
-                or app.house_mismatch_since is not None or not o.ev_phase_known or not o.ev_state_known):
+                or not o.ev_phase_known or not o.ev_state_known):
             self.reason = "Waiting for fresh usable measurements and known EV state"
             return False
         if not isinstance(app.actuator, GuardedActuator) or not app.actuator.enabled:

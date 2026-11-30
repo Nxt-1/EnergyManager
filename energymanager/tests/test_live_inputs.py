@@ -110,7 +110,7 @@ async def test_remaining_invalid_values_report_original_read_context(inputs, key
     assert f"read_at={at.isoformat()}" in message
 
 
-async def test_derived_house_failure_preserves_settling_type_and_identifies_contributing_inputs(inputs):
+async def test_derived_house_failure_preserves_mismatch_type_and_identifies_contributing_inputs(inputs):
     adapter, rows, at = inputs
     rows["grid_export_kw"]["state"] = "3000"
     with pytest.raises(HousePowerMismatch) as failure:
@@ -297,8 +297,7 @@ async def test_read_watchdog_expires_when_successful_polls_stop(inputs):
     assert not adapter.inputs.view(later, Capabilities())["cards"]["grid"]["issues"]
 
 
-@pytest.mark.parametrize("persistent", [False, True])
-async def test_negative_derived_balance_settles_without_replan_but_persistent_failure_escalates(inputs, tmp_path, persistent):
+async def test_implausible_house_is_withheld_immediately_and_recovers_at_the_boundary(inputs, tmp_path):
     adapter, rows, at = inputs
     observation = await adapter.observe(Capabilities(), at=at)
     clock = [at + timedelta(seconds=5)]
@@ -308,35 +307,40 @@ async def test_negative_derived_balance_settles_without_replan_but_persistent_fa
     app.observation, app.forecast_data, app.status = observation, {}, "ready"
     app.ev_valid = app.ess_valid = True
     revision = app.revision
-    rows["grid_export_kw"]["state"] = "3000"  # Residual -1kW while independent readings settle.
+    rows["grid_export_kw"]["state"] = "2101"  # -101 W (export + EV exceeds PV + ESS)
     try:
         pushed_frame(app, adapter, rows, clock[0])
         app.refresh_live_observation(clock[0])
-        assert app.observation.quality == "settling"
-        assert app.observation.at == observation.at
-        assert app.error is None and app.revision == revision
-        assert app.ev_valid and app.ess_valid
-        clock[0] += timedelta(seconds=30 if persistent else 5)
-        if not persistent:
-            rows["grid_export_kw"]["state"] = "1300"
-            pushed_frame(app, adapter, rows, clock[0])
+        assert app.observation.quality == "unknown"
+        assert app.status == "inputs_unavailable" and "negative" in app.error
+        assert app.ev_progress.state["counter_kwh"] == 100
+        rows["ev_total_kwh"]["state"] = "100.5"
+        clock[0] += timedelta(milliseconds=500)
+        pushed_frame(app, adapter, rows, clock[0])
         app.refresh_live_observation(clock[0])
+        assert app.observation.quality == "unknown"
+        assert app.ev_progress.state["credited_kwh"] == pytest.approx(.5 * app.snapshot.capabilities.ev_efficiency)
+        assert not app.admission_current(app.snapshot, adapter.subscription.epoch)
+        sample = adapter.inputs.measurement(clock[0], app.snapshot.capabilities)
+        assert sample["house_kw"] is None
+        assert sample["grid_export_kw"] == 2.101
+        assert sample["pv_ac_kw"] == 3 and sample["ess_power_kw"] == 1 and sample["ev_power_kw"] == 2
+
+        rows["grid_export_kw"]["state"] = "2100"  # -100 W, with unit conversion and floating-point cancellation.
+        clock[0] += timedelta(seconds=1)
+        pushed_frame(app, adapter, rows, clock[0])
+        app.refresh_live_observation(clock[0])
+        assert app.observation.quality == "measured" and app.observation.house_kw == 0
+        assert adapter.live_view(clock[0], app.snapshot.capabilities)["cards"]["house"]["value"] == 0
+        assert app.error is None and app.revision == revision and app.ev_valid and app.ess_valid
         events = [event["kind"] for event in store.events()]
-        assert "power_balance_settling" in events
-        if persistent:
-            assert app.status == "inputs_unavailable" and "negative" in app.error
-            assert app.observation.quality == "unknown"
-            assert not app.ev_valid and app.revision == revision
-            assert "input_error" in events
-        else:
-            assert app.observation.quality == "measured" and app.error is None
-            assert app.revision == revision and app.ev_valid and app.ess_valid
-            assert "power_balance_recovered" in events and "input_error" not in events
+        assert "input_error" in events and "power_balance_settling" not in events
     finally:
         for task in app.protective_tasks:
             task.cancel()
         await asyncio.gather(*app.protective_tasks, return_exceptions=True)
         store.close()
+
 
 async def test_quarter_display_prefix_is_independent_and_keeps_valid_zero_and_watchdog(inputs):
     adapter, rows, at = inputs

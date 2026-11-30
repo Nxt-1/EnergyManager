@@ -22,7 +22,7 @@ import {
 import {
   EVSchedulePage
 } from './ev-schedule.js';
-import {GraphHistory, historyDayRange, observedPoints, stepPoints} from './graph-history.js';
+import {GraphHistory, historyDayRange, observedPoints, recordedSources, stepPoints} from './graph-history.js';
 import {GraphCursor, plotInsets, clipSeries} from './graph-cursor.js';
 import {requestError, StatePoller} from './dashboard-client.js';
 import {hasTextSelection, clearTextSelection} from './text-selection.js';
@@ -172,9 +172,9 @@ export async function mountApplication(root, options = {}) {
       if (finished) { pointerHeld = false; pointerUntil = 0; }
       renderTimeRange(finished);
     }
-  }, ['power', 'soc'], (name, content, soc) => measured(content,
-    soc ? name === 'ev' && state.observation.ev_progress ? 'ev_progress' : name + '_soc' :
-      ({ess:'ess_kw',ev:'ev_kw',monthly_peak:'monthly_peak_kw'}[name] || name), name));
+  }, ['power', 'soc'], (name, content, soc, at) => historyReading(
+    content, recordedSources(state, graphHistory.data, at, name, soc),
+    {native: options.native, demo: state.demo, label: name === 'house' ? 'House estimate' : name}));
   const charts = root.querySelector('.charts');
   charts.style.setProperty('--plot-left', `${plotInsets.left}px`);
   charts.style.setProperty('--plot-right', `${plotInsets.right}px`);
@@ -259,8 +259,12 @@ export async function mountApplication(root, options = {}) {
     const visible = series.flatMap(s => [...s.planned, ...s.observed]).filter(p => p[0] >= start && p[0] <=
       end && p[1] !== null);
     const peak = !soc && page === 'overview' ? monthlyPeakWatts(state) : null;
-    let low = soc ? 0 : Math.min(0, ...visible.map(p => p[1])),
-      high = soc ? 100 : Math.max(1000, peak ?? 0, peakState && peakState.quarter.end >= start && peakState.quarter.end <= end ? peakState.quarter.projectedWatts ?? 0 : 0, ...visible.map(p => p[1]));
+    let low = 0, high = soc ? 100 : Math.max(1000, peak ?? 0,
+      peakState && peakState.quarter.end >= start && peakState.quarter.end <= end ? peakState.quarter.projectedWatts ?? 0 : 0);
+    if (!soc) for (const [, value] of visible) {
+      low = Math.min(low, value);
+      high = Math.max(high, value);
+    }
     if (!soc) {
       low = Math.floor(low);
       high = Math.ceil(high * 1.1 / 100) * 100;
@@ -296,11 +300,13 @@ export async function mountApplication(root, options = {}) {
         if (!data.length) continue;
         let d = '',
           penLifted = true;
-        for (const point of data) {
+        for (const [index, point] of data.entries()) {
           if (point[1] === null) {
             penLifted = true;
             continue;
           }
+          if (kind === 'observed' && !s.step && penLifted && data[index + 1]?.[1] == null)
+            svg += `<circle cx="${x(point[0])}" cy="${y(point[1])}" r="2" fill="${colors[s.name]}"/>`;
           d += `${penLifted ? 'M' : 'L'}${num(x(point[0]),1)},${num(y(point[1]),1)} `;
           penLifted = false;
         }
@@ -535,7 +541,7 @@ export async function mountApplication(root, options = {}) {
       ['Grid', o.house_kw + o.ev_power_kw - o.pv_ac_kw - o.ess_power_kw, 'W', 'Quarter-hour import ' + num(o
         .quarter_import_kwh) + ' kWh', 'grid'],
       ['Solar', o.pv_ac_kw + o.pv_dc_kw, 'W', `AC ${watts(o.pv_ac_kw)} W · DC ${watts(o.pv_dc_kw)} W`, 'solar'],
-      ['House', o.house_kw, 'W', 'Uncontrolled demand', 'house'],
+      ['House', o.house_kw, 'W', 'Household demand estimate', 'house'],
       ['ESS', o.ess_kwh / c.ess_capacity_kwh * 100, '%',
         `Automatic ${num(c.ess_automatic_soc_percent ?? c.ess_min_kwh/c.ess_capacity_kwh*100,1)}% · lower ${num(c.ess_lower_soc_percent ?? c.ess_automatic_soc_percent ?? c.ess_min_kwh/c.ess_capacity_kwh*100,1)}% · ${watts(essDisplayPower(o.ess_power_kw))} W`, 'ess'
       ],

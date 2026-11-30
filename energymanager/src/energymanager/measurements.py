@@ -42,7 +42,7 @@ def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
 
 
 class HousePowerMismatch(ValueError):
-    """A derived residual can be inconsistent while independently sampled powers settle."""
+    """Independently valid inputs produced an implausible house estimate."""
 
 
 @dataclass(frozen=True)
@@ -73,7 +73,9 @@ class MeasurementOptions:
             result = measured_kw + pv_ac_kw + ess_kw - ev_kw
         else:
             result = measured_kw
-        if result < -0.1:
+        if not math.isfinite(result):
+            raise ValueError("House demand is not finite")
+        if result < -0.1 and not math.isclose(result, -0.1, rel_tol=0, abs_tol=1e-12):
             message = f"Derived house demand is negative ({result:.3f} kW); check power signs and meter topology"
             if self.house_source != "direct":
                 raise HousePowerMismatch(message)

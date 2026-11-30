@@ -8,6 +8,12 @@ Published `5fa13cbb` on 29/11/2026. The [main CI run](https://github.com/Nxt-1/E
 
 Configured and routed subscription fixtures on the exact release published in 116.547 and 116.335 s under the 120 s request budget. They used 2,019 and 2,023 intervals, validated accepted plans, exercised fake controls and recovered durable activation. The frozen active-ramp case re-published in 115.430 s. The release correction retained a checked continuation seed while leaving the primary search unrestricted. Coverage includes admission, JSON-safe feedback metadata, ESS source attribution and actual deployment-option bootstrap behavior. These are synthetic runtimes and device events. Installation, migration and realized savings remain unverified.
 
+## Live measurement settling (offline)
+
+Synthetic checks on a draft based on `1f8fafa` interleaved AC Solar, P1, EV and ESS updates through the HA subscription. Both planner routes admitted a pending plan while Solar led P1. The house estimate withheld a −101 W residual, recovered to 0 W at −100 W and left independent EV counter credit and other valid measurements available. Fake actuator and P1 readbacks verified that additional EV headroom required P1 evidence after the measured ESS response. SQLite and an isolated PostgreSQL 18.7 store returned the same source and mixed-gap graph data. The shared dashboard tests exercised recent and archived trace merging and source attribution.
+
+See `checkpoints/live-measurement-settling.md` in the external development workspace for the checkout, actual checks and environment limits. The exercise used synthetic measurements and endpoints.
+
 ## V5 acceptance by area
 
 - **PostgreSQL / ARCH-029.** `42b2ea5`, `research/arch-029-recorder/REPORT.md` and `runs/v5-release-5.0.0/postgres-recorder.json`. Isolated real PostgreSQL 18.7/Recorder schema 53 verified separate ownership, source/analysis queries, Recorder cleanup and schema independence, bounded asynchronous writes, app recovery and planning exports. Historical queries used independent connections. The release fixture and `runs/v5-stage3/` also exercised pushed P1, the normal V5 worker and acceptance/reopen on a shared synthetic database. Production capacity, retention, native HA migration and cutover remain open.

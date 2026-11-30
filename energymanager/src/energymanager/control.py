@@ -121,7 +121,7 @@ class FastControl:
             return Command(generation, None, at, 0, discharge or 0., o.ev_phases, 0, target,
                            "Direct P1 peak protection while household inputs are uncertain")
         if not fresh:
-            self.peak_evidence = {"at": at.isoformat(), "unavailable": "Measurements stale or settling"}
+            self.peak_evidence = {"at": at.isoformat(), "unavailable": "Measurements unavailable or stale"}
             return Command(
                 generation,
                 None,
@@ -131,8 +131,7 @@ class FastControl:
                 o.ev_phases,
                 0,
                 baseline,
-                ("Power readings settling; commands paused" if o.quality == "settling"
-                 else "Measurements stale; new commands restricted"),
+                "Measurements stale; new commands restricted",
                 True,
             )
         plan = self.deadline_execution.select(plan, o, at, ev_valid)

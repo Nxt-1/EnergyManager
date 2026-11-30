@@ -61,9 +61,27 @@ def test_history_preserves_quality_gaps_unknown_ev_and_recorded_capacities(tmp_p
     assert all(value is None or value == 400 for _, value in result["series"]["house"])
     # Every outage must lift the pen before subsequent readings, including within one bucket.
     coarse = archive(store, at, at + timedelta(hours=1))
-    assert coarse["series"]["house"][0][1] is None
+    assert [value for _, value in coarse["series"]["house"]] == [400, 400, None, 400, 400, None]
     demo = archive(store, at, at + timedelta(seconds=100), points=400, demo=True)
     assert demo["sample_count"] == 1
+    store.close()
+
+
+def test_independent_power_and_local_house_gap_in_same_archive_bucket(tmp_path):
+    store = Store(tmp_path / "synthetic.sqlite")
+    at = datetime(2026, 10, 24, tzinfo=UTC)
+    for second, house in [(0, .4), (5, None), (10, .6)]:
+        instant = at + timedelta(seconds=second)
+        store.event("measurement", {
+            "at": instant, "source_readings": {"ess_kw": {"entity_id": "sensor.synthetic_ess", "reported_at": instant}},
+            "quality": "unknown" if house is None else "measured",
+            "house_kw": house, "grid_import_kw": .6, "grid_export_kw": 0,
+            "ess_power_kw": 1, "ev_power_kw": 2, "pv_ac_kw": .4, "pv_dc_kw": .2,
+        })
+    result = archive(store, at, at + timedelta(minutes=5), at + timedelta(seconds=10))
+    assert [value for _, value in result["series"]["house"]] == [400, None, 600]
+    for key, expected in (("grid", 600), ("solar", 600), ("ess", 1000), ("ev", 2000)):
+        assert [value for _, value in result["series"][key]] == pytest.approx([expected, expected])
     store.close()
 
 

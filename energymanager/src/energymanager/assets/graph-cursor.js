@@ -340,7 +340,7 @@ export class GraphCursor {
       for (const series of model.series) {
         const row = table.insertRow();
         const label = row.insertCell();
-        label.textContent = series.name === 'monthly_peak' ? 'Monthly peak (15 min)' : series.name === 'ev' || series.name === 'ess' ? series.name.toUpperCase() :
+        label.textContent = series.name === 'monthly_peak' ? 'Monthly peak (15 min)' : series.name === 'house' ? 'House estimate' : series.name === 'ev' || series.name === 'ess' ? series.name.toUpperCase() :
           series.name[0].toUpperCase() + series.name.slice(1);
         label.style.color = this.colors[series.name];
         for (const [kind] of columns) {
@@ -348,7 +348,7 @@ export class GraphCursor {
           const cell = row.insertCell();
           const text = reading ? `${reading.approximate ? '≈' : ''}${
             reading.value.toFixed(name === 'soc' ? 1 : 0)} ${name === 'soc' ? '%' : 'W'}` : '—';
-          if (kind === 'observed' && this.history) cell.innerHTML = this.history(series.name, text, name === 'soc');
+          if (kind === 'observed' && this.history) cell.innerHTML = this.history(series.name, text, name === 'soc', this.at);
           else cell.textContent = text;
           if (reading) svg('circle', {cx: x, cy: y(reading.value), r: 3.5,
             fill: kind === 'observed' ? this.colors[series.name] : 'var(--surface)',

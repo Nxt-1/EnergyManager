@@ -57,7 +57,8 @@ class HASubscription:
             if entity in self.entities:
                 updated = state_time(state.get("lu", state.get("lc")))
                 self.rows[entity] = {"entity_id": entity, "state": state.get("s", "unknown"),
-                                     "attributes": state.get("a", {}), "last_updated": updated}
+                                     "attributes": state.get("a", {}), "last_updated": updated,
+                                     "state_received_at": received_at}
                 self.received[entity] = received_at
                 changed.add(entity)
         for entity, diff in event.get("c", {}).items():
@@ -74,7 +75,8 @@ class HASubscription:
             for key in diff.get("-", {}).get("a", ()):
                 attributes.pop(key, None)
             self.rows[entity] = {**previous, "state": additions.get("s", previous["state"]),
-                                 "attributes": attributes, "last_updated": updated or previous["last_updated"]}
+                                 "attributes": attributes, "last_updated": updated or previous["last_updated"],
+                                 "state_received_at": received_at if "s" in additions else previous["state_received_at"]}
             self.received[entity] = received_at
             changed.add(entity)
         return changed

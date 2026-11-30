@@ -307,8 +307,7 @@ class ApplianceRuns:
         now = self.app.now()
         observation = self.app.observation
         if (observation.quality != "measured" or not 0 <= (now-observation.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
-                or (now-instant(plan["forecast_at"])).total_seconds()>self.app.policy.forecast_max_age_seconds
-                or self.app.house_mismatch_since is not None):
+                or (now-instant(plan["forecast_at"])).total_seconds()>self.app.policy.forecast_max_age_seconds):
             run["blocked"] = "Waiting for fresh validated inputs/forecast"
             return
         if now < instant(run["planned_start"]):

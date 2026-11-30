@@ -116,8 +116,15 @@ export function observedPoints(state, archive, name, soc = false) {
     const valid = name === 'monthly_peak' ? !state.demo && (sample.monthly_peak_valid ?? sample.quality === 'measured') :
       sample.quality === (state.demo ? 'SYNTHETIC' : 'measured');
     if (recent.get(at)?.valid) continue;
+    const independent = !state.demo && !!sample.graph_values;
     let value = null;
-    if (valid && name === 'monthly_peak') {
+    if (independent) {
+      value = sample.graph_values[series] ?? null;
+      if (name === 'ess' && !soc) value = essDisplayPower(value);
+    } else if (name === 'grid' && !state.demo && Object.hasOwn(sample, 'grid_import_kw')) {
+      if (Number.isFinite(sample.grid_import_kw) && Number.isFinite(sample.grid_export_kw))
+        value = (sample.grid_import_kw - sample.grid_export_kw) * 1000;
+    } else if (valid && name === 'monthly_peak') {
       value = Number.isFinite(sample.monthly_peak_kw) && sample.monthly_peak_kw >= 0 ? sample.monthly_peak_kw * 1000 : null;
     } else if (valid && soc) {
       const capacity = sample[`${name}_capacity_kwh`] ?? state.capabilities[`${name}_capacity_kwh`];
@@ -131,10 +138,10 @@ export function observedPoints(state, archive, name, soc = false) {
       if (name === 'ess') value = essDisplayPower(value);
       value = Number.isFinite(value) ? value * 1000 : null;
     }
-    recent.set(at, {valid, value});
+    recent.set(at, {valid: value !== null, independent, value});
   }
   const samples = [...recent].sort((a, b) => a[0] - b[0]);
-  const cutoff = archive ? samples.find(([, reading]) => reading.value !== null)?.[0] ?? Infinity :
+  const cutoff = archive ? samples.find(([, reading]) => reading.independent || reading.valid)?.[0] ?? Infinity :
     samples[0]?.[0] ?? Infinity;
   const points = (archive?.series?.[series] || []).filter(point => point[0] < cutoff)
     .map(([at, value]) => [at, name === 'ess' && !soc ? essDisplayPower(value) : value]);
@@ -148,6 +155,19 @@ export function observedPoints(state, archive, name, soc = false) {
   }
   if (previous !== null && Date.parse(state.now) - previous > maxAge) points.push([previous + maxAge, null]);
   return points;
+}
+
+export function recordedSources(state, archive, at, name, soc) {
+  const series = soc ? name + '_soc' : name;
+  for (let index = state.observed.length - 1; index >= 0; index--) {
+    const point = state.observed[index];
+    if (point.graph_sources && Date.parse(point.at) <= at) return point.graph_sources[series] ?? [];
+  }
+  const changes = archive?.source_changes ?? [];
+  for (let index = changes.length - 1; index >= 0; index--) {
+    if (changes[index][0] <= at) return changes[index][1][series] ?? [];
+  }
+  return [];
 }
 
 // Duplicate the old value at each boundary so SVG and clipping preserve held values.

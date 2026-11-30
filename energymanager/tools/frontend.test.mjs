@@ -595,6 +595,19 @@ test('native live values use HA states without mixing demo measurements', () => 
   assert.equal(nativeLiveState(backend, hass, {...manifest, demo: true}), backend);
 });
 
+test('native House uses the validated backend cache and stays unknown during its disconnect', () => {
+  const entities = {grid_import_kw: 'sensor.p1_import', grid_export_kw: 'sensor.p1_export',
+    pv_ac_kw: 'sensor.solar', ess_kw: 'sensor.ess', ev_kw: 'sensor.ev'};
+  const states = Object.fromEntries(Object.values(entities).map(id => [id, {
+    state: '0', attributes: {unit_of_measurement: 'W'}, last_updated: '2026-10-24T00:00:00Z'
+  }]));
+  const disconnected = {live_inputs: {connection: {ready: false, issue: 'Subscription unavailable'}, cards: {}}};
+  const result = nativeLiveState(disconnected, {states}, {entities}).live_inputs;
+  assert.equal(result.cards.house.value, null);
+  assert.equal(result.cards.grid.value, 0);
+  assert.equal(result.readings.ev_kw.reported_at, states['sensor.ev'].last_updated);
+});
+
 test('native live power reconstructs the AC balance and isolates unavailable sources', () => {
   const values = {grid_import_kw: [0, 'W'], grid_export_kw: [600, 'W'], pv_ac_kw: [1000, 'W'],
     pv_dc_kw: [1, 'kW'], ess_kw: [0, 'W'], ev_kw: [0, 'W'], ev_soc: [57, '%'], ess_soc: [50, '%']};
@@ -1029,7 +1042,7 @@ test('graph panning leaves secondary buttons, touch and disabled views alone', t
 });
 
 // Synthetic archive transport and measurements; no HA access.
-const {GraphHistory, historyDayRange, observedPoints} = await import('../src/energymanager/assets/graph-history.js');
+const {GraphHistory, historyDayRange, observedPoints, recordedSources} = await import('../src/energymanager/assets/graph-history.js');
 
 test('graph history selects installation-local calendar days across clock changes', () => {
   const autumn = historyDayRange('2026-10-25', 'Europe/Brussels');
@@ -1159,6 +1172,24 @@ test('a ring of repeated expired snapshots cannot erase the valid archived readi
   assert.deepEqual(observedPoints(state, archive, 'house'), archive.series.house);
 });
 
+
+test('independent recent readings preserve a derived House gap in both dashboard graphs', () => {
+  const t = Date.parse('2026-10-24T00:00:00Z');
+  const state = {demo: false, now: new Date(t + 10000).toISOString(), policy: {measurement_max_age_seconds: 30},
+    observed: [
+      {at: new Date(t + 5000).toISOString(), quality: 'unknown', graph_values: {house: null, grid: 600, ess: 500}},
+      {at: new Date(t + 10000).toISOString(), quality: 'measured', graph_values: {house: 400, grid: 600, ess: 500}}
+    ]};
+  state.observed[1].graph_sources = {grid: ['sensor.new_p1']};
+  const archive = {series: {house: [[t, 300], [t + 5000, 350]], grid: [[t, 600]]},
+    source_changes: [[t, {grid: ['sensor.original_p1']}]]};
+  assert.deepEqual(recordedSources(state, archive, t, 'grid', false), ['sensor.original_p1']);
+  assert.deepEqual(recordedSources(state, archive, t + 10000, 'grid', false), ['sensor.new_p1']);
+  assert.deepEqual(observedPoints(state, archive, 'house'), [[t, 300], [t + 5000, null], [t + 10000, 400]]);
+  assert.deepEqual(observedPoints(state, archive, 'grid').map(([, value]) => value), [600, 600, 600]);
+  assert.deepEqual(observedPoints(state, archive, 'ess').map(([, value]) => value), [-500, -500]);
+  assert.ok(observedPoints({...state, demo: true}, null, 'grid').every(([, value]) => value === null));
+});
 
 test('graph window boundaries keep bracketing line values without extrapolating across missing data', () => {
   const clipped = clipSeries([[0,100],[10,100],[10,200],[20,200]], 5, 15);

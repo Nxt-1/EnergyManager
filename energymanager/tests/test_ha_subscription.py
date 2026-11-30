@@ -13,14 +13,15 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 from energymanager.adapters import HomeAssistantAdapter
-from energymanager.control import GuardedActuator
+from energymanager.control import Command, FastControl, GuardedActuator
 from energymanager.domain import Interval, Policy, Snapshot, instant
-from energymanager.graph_history import graph_values
 from energymanager.measurements import MeasurementOptions
 from energymanager.planner import plan_snapshot
 from energymanager.service import Application
 from energymanager.store import Store
 from energymanager.worker import PlanningWorker
+from test_first_slice import tiny
+from test_publication_closed_loop import result_for, scheduled_flows
 
 
 async def eventual(predicate, seconds=4):
@@ -163,8 +164,23 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
                             intervals, (), app.snapshot.capabilities, app.policy)
     if not v5:
         app.worker = PlanningWorker(plan_snapshot)
+    calculation_started, resume = asyncio.Event(), asyncio.Event()
+    run_calculation = app.run_calculation
+
+    async def interleave_solar(snapshot, deadline):
+        calculation_started.set()
+        await resume.wait()
+        return await run_calculation(snapshot, deadline)
+
+    app.run_calculation = interleave_solar
     app.planning = asyncio.create_task(Application.planning_loop(app))
     app.request_plan("synthetic_initial")
+    await asyncio.wait_for(calculation_started.wait(), 3)
+    await push("pv_ac_kw", .05)
+    await eventual(lambda: app.observation.house_kw == pytest.approx(.65))
+    assert app.observation.quality == "measured"
+    assert ha.live_view(app.now(), app.snapshot.capabilities)["cards"]["grid"]["value"] == .6
+    resume.set()
     accepted = await eventual(lambda: app.accepted, 12)
     assert accepted["valid"] and accepted["admission"]["passed"]
     assert (accepted.get("planning_model") == "v5_joint") is v5
@@ -233,6 +249,62 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         await asyncio.gather(history, return_exceptions=True)
 
 
+async def test_ev_headroom_requires_post_ess_response_p1(installation):
+    app, ha, _, sockets, events, _, _, push = installation
+    events["release"].set()
+    await eventual(lambda: ha.subscription.ready)
+    app.control_task.cancel()
+    await asyncio.gather(app.control_task, return_exceptions=True)
+    await push("grid_import_kw", 3.5)
+    await push("ev_kw", 1.38)
+    await push("connected", "on")
+    await eventual(lambda: ha.inputs.number("ev_kw", app.now()) == 1.38
+                   and ha.inputs.readings["connected"].value == "on")
+    at = app.now()
+    c = app.snapshot.capabilities
+    before = ha.cached_observation(c, at)
+    s = tiny(house=before.house_kw)
+    intervals = tuple(replace(i, start=i.start + (at - s.observation.at), end=i.end + (at - s.observation.at))
+                      for i in s.intervals)
+    s = replace(s, capabilities=c, observation=before, intervals=intervals, forecast_at=at)
+    plan = result_for(s, scheduled_flows(s, [2.3] * len(intervals)))
+
+    def current():
+        now = app.now()
+        o = ha.cached_observation(c, now)
+        direct, required = app.live_peak_inputs(now)
+        command = FastControl(c, s.policy).tick(o, now, plan, app.revision, direct=direct, require_direct=required)
+        return direct, command.ev_kw
+
+    wanted = Command(app.revision, plan["id"], at, 0, 1., 1, 0, 4., "Synthetic ESS discharge")
+    await app.actuator.apply_ess(wanted, app.revision)
+    assert app.actuator.ess_ack[1] == -1000
+    assert not current()[0].response_confirmed and current()[1] <= 1.38
+
+    # A P1 update after successful acknowledgement but before the inverter readback still lacks response evidence.
+    await push("grid_import_kw", 2.6)
+    await eventual(lambda: ha.inputs.number("grid_import_kw", app.now()) == 2.6)
+    assert not current()[0].response_confirmed and current()[1] <= 1.38
+    await push("ess_kw", 1.)
+    await eventual(lambda: ha.inputs.number("ess_kw", app.now()) == 1.)
+    assert not current()[0].response_confirmed and current()[1] <= 1.38
+
+    # An attribute-only state diff cannot use its metadata time as a new meter reading.
+    metadata_at = app.now()
+    await sockets[-1].send_json({"type": "event", "id": 1, "event": {"c": {
+        "sensor.grid_import_kw": {"+": {"lu": metadata_at.timestamp(), "a": {"icon": "mdi:flash"}}}
+    }}})
+    await eventual(lambda: ha.inputs.readings["grid_import_kw"].reported_at == metadata_at)
+    assert not current()[0].response_confirmed and current()[1] <= 1.38
+
+    # A new P1 sample can report the same value as the pre-response sample.
+    await push("grid_import_kw", 2.6)
+    direct, ev = await eventual(lambda: reading if (reading := current())[0].response_confirmed else None)
+    assert direct.import_kw == 2.6
+    assert 1.38 < ev <= 2.3
+    assert direct.import_kw + ev - 1.38 <= max(direct.monthly_peak_kw, s.policy.automatic_peak_kw)
+
+
 async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     app, ha, rows, sockets, events, calls, ignore_ping, push = installation
     await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
@@ -242,12 +314,19 @@ async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     assert ha.subscription.ready and ha.inputs.number("grid_import_kw", app.now()) == 0
     assert ha.inputs.number("quarter_import_kwh", app.now()) == 0
     await push("pv_ac_kw", 1, timestamp=app.now() - timedelta(seconds=2))
-    await eventual(lambda: app.observation.quality == "settling")
+    await eventual(lambda: app.observation.house_kw == 1)
+    assert app.observation.quality == "measured"
     assert ha.direct_peak(app.snapshot.capabilities, app.now()).import_kw == 0
-    values = graph_values({**ha.peak_measurements(app.now()), "quality": "settling"}, 60, 14, False)
+    await push("ev_kw", "nan")
+    await eventual(lambda: app.observation.quality == "unknown")
+    await eventual(lambda: app.observed[-1]["graph_values"]["house"] is None)
+    values = app.observed[-1]["graph_values"]
     assert values["grid"] == 0 and values["house"] is None and values["monthly_peak"] == 2500
+    assert values["solar"] == 1000 and values["ess"] == 0 and values["ev"] is None
     with pytest.raises(ValueError, match="validated Home Assistant planning inputs"):
         app.build_snapshot()
+    await push("ev_kw", 0)
+    await eventual(lambda: app.observation.house_kw == 1 and app.observation.quality == "measured")
     await push("pv_ac_kw", 0)
     await push("grid_import_kw", .1)
     await eventual(lambda: app.observation.quality == "measured")

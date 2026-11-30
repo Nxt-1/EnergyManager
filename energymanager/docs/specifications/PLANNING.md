@@ -40,7 +40,7 @@ When validation or admission gives a current candidate a rejected disposition, r
 
 A rejected peak check grants no permission and creates no approval request by itself. A pending EV/ESS permission proposal needs independently demonstrated, physically useful scoped evidence and has its own deduplicated notification. See [Economics](ECONOMICS.md#peak-authority).
 
-Archive structural supersession and temporarily unsettled input as separate dispositions, and recalculate for the current revision or once inputs settle. Snapshot or worker errors and overrun update an already open retry incident. With no open incident these failures retain their own status. A worker exit also triggers worker replacement and a fresh calculation if no newer request is pending. Storage loss or unconfirmed activation have separate recovery paths. Preserve their error/status evidence. Ordinary measurement or forecast drift is not a rejection.
+Archive structural supersession and recalculate for the current revision. If required evidence is unavailable, wait for validated inputs. Different update times alone leave a usable observation eligible for snapshot creation and admission. Snapshot or worker errors and overrun update an already open retry incident. With no open incident these failures retain their own status. A worker exit also triggers worker replacement and a fresh calculation if no newer request is pending. Storage loss or unconfirmed activation have separate recovery paths. Preserve their error/status evidence. Ordinary measurement or forecast drift is not a rejection.
 
 ## Admission and recovery
 

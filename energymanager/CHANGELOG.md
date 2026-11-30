@@ -1,3 +1,9 @@
+## 5.0.2 - Independent live measurements
+
+- Update the House estimate from the latest valid readings and preserve independent power traces during gaps.
+- Require direct P1 evidence after measured ESS response before increasing EV power using the freed headroom.
+- Preserve archived source identity and local history gaps in both dashboards.
+
 ## 5.0.1 - Checked starting plan for late EV service
 
 - Retain a checked continuation on large cold-start grids with late required EV service while the joint optimizer searches the full grid.

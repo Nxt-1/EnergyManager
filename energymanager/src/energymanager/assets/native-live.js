@@ -14,13 +14,16 @@ export function nativeLiveState(state, hass, manifest) {
     const entity = hass.states[manifest.entities[key]];
     const raw = entity?.state;
     const declared = entity?.attributes?.unit_of_measurement;
-    let value = typeof raw === 'string' && raw.trim() !== '' && Number.isFinite(Number(raw)) ? Number(raw) : null;
+    const numeric = typeof raw === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(raw.trim());
+    let value = numeric && Number.isFinite(Number(raw)) ? Number(raw) : null;
     if (unit === 'kW' && declared === 'W' && value !== null) value /= 1000;
     else if (declared !== unit) value = null;
     if (unit === '%' && (value < 0 || value > 100)) value = null;
     if (unit === 'kW' && !['ess_kw', 'ev_kw'].includes(key) && value < 0) value = null;
     readings[key] = {
       ...state.live_inputs?.readings?.[key],
+      entity_id: manifest.entities[key],
+      reported_at: entity?.last_reported ?? entity?.last_updated ?? null,
       value,
       display_current: value !== null
     };
@@ -44,14 +47,16 @@ export function nativeLiveState(state, hass, manifest) {
     grid: card(['grid_import_kw', 'grid_export_kw'], (a, b) => a - b, 'Home Assistant current states'),
     solar: card(['pv_ac_kw', 'pv_dc_kw'], (a, b) => a + b, 'AC and DC solar'),
     house: card(['grid_import_kw', 'grid_export_kw', 'pv_ac_kw', 'ess_kw', 'ev_kw'],
-      (a, b, c, d, e) => a - b + c + d - e, 'Calculated household demand'),
+      (a, b, c, d, e) => a - b + c + d - e, 'Household demand estimate'),
     ess: card(['ess_soc'], value => value, 'Home Assistant current state'),
     ev: card(['ev_soc'], value => value, connection)
   };
-  if (state.live_inputs?.connection && state.live_inputs.cards?.house) {
-    cards.house = state.live_inputs.cards.house;
+  if (state.live_inputs?.connection) {
+    cards.house = state.live_inputs.cards?.house ?? {
+      value: null, label: 'Household demand estimate', issues: [state.live_inputs.connection.issue].filter(Boolean)
+    };
   } else if (cards.house.value !== null) {
-    if (cards.house.value < -0.1) {
+    if (!Number.isFinite(cards.house.value) || cards.house.value < -0.1 - 1e-12) {
       cards.house.value = null;
       cards.house.issues.push('Household power balance is inconsistent');
     } else cards.house.value = Math.max(0, cards.house.value);

@@ -35,8 +35,9 @@ from .ev_faults import EVFaults
 from .daily_estimates import DailyEstimates
 from .plan_recovery import PlanRecovery
 from .planner import plan_default_snapshot, plan_joint_snapshot
-from .measurements import HousePowerMismatch
 from .live_peak import DirectPeak
+from .measurements import HousePowerMismatch
+from .graph_history import graph_sources, graph_values
 from .replanning import ReplanningEvidence
 from .appliance_profiles import ApplianceProfiles
 from .appliance_runs import ApplianceRuns
@@ -124,9 +125,8 @@ class Application:
         self.calendar_items: dict[str, dict[str, Any]] = {}
         self.ev_faults: EVFaults | None = None
         self.daily_estimates = DailyEstimates(self)
-        self.house_mismatch_since: datetime | None = None
         self.last_live_sample: datetime | None = None
-        self.last_live_quality: str | None = None
+        self.last_live_values: dict[str, Any] | None = None
         self.last_ev_sample: datetime | None = None
         self.ev_inputs_changed = True
         self.input_appliance_revision: int | None = None
@@ -406,8 +406,7 @@ class Application:
             return
         self.ha.update_inputs(entities, received_at)
         if not self.ha.subscription.ready:
-            if self.observation.quality in ("measured", "settling"):
-                self.ev_valid = self.ess_valid = self.conditional_valid = False
+            self.ev_valid = self.ess_valid = self.conditional_valid = False
             self.observation = replace(self.observation, quality="unknown")
             self.dispatch_pending.clear()
             if isinstance(self.actuator, GuardedActuator):
@@ -436,30 +435,31 @@ class Application:
     def refresh_live_observation(self, at: datetime) -> None:
         assert self.ha
         previous = self.observation
+        sample_ev = (self.ev_inputs_changed or self.last_ev_sample is None
+                     or (at - self.last_ev_sample).total_seconds() >= 5)
         try:
             observation = self.ha.cached_observation(self.snapshot.capabilities, at)
         except (ValueError, KeyError) as exc:
-            if isinstance(exc, HousePowerMismatch) and self.settling_house_power(exc):
-                return
-            self.house_mismatch_since = None
             self.observation = replace(previous, quality="unknown")
             reason = f"Inputs unavailable: {exc}"
             if self.status != "inputs_unavailable" or self.error != reason:
                 self.status, self.error = "inputs_unavailable", reason
                 self.store.event("input_error", {"reason": reason})
-            if previous.quality != "unknown" and self.ha.subscription.ready:
+            if (previous.quality != "unknown" and self.ha.subscription.ready
+                    and not isinstance(exc, HousePowerMismatch)):
                 # The independent P1 path remains eligible during mixed or partial data loss.
                 self.ev_valid = False
                 self.conditional_valid = False
+            if self.ha.subscription.ready and sample_ev:
+                # The cumulative charger counter and vehicle readings have their own validity.
+                try:
+                    ev_observation = self.ha.cached_ev_observation(self.snapshot.capabilities, at, previous)
+                except (KeyError, ValueError):
+                    return
+                self.sample_live_ev(ev_observation, at)
             return
-        if self.house_mismatch_since is not None:
-            self.store.event("power_balance_recovered", {"at": at, "since": self.house_mismatch_since})
-            self.house_mismatch_since = None
-        if (self.ev_inputs_changed or self.last_ev_sample is None or
-                (at - self.last_ev_sample).total_seconds() >= 5):
-            self.observe(observation, live=True)
-            self.ev_inputs_changed = False
-            self.last_ev_sample = at
+        if sample_ev:
+            self.sample_live_ev(observation, at)
         else:
             self.observation = replace(observation, ev_kwh=previous.ev_kwh,
                                        ev_state_known=previous.ev_state_known, ev_progress=previous.ev_progress)
@@ -469,6 +469,11 @@ class Application:
             self.forecast_inputs_ready.set()
         if previous.quality == "unknown" and self.forecast_data is not None:
             self.request_plan("inputs_recovered")
+
+    def sample_live_ev(self, observation: Observation, at: datetime) -> None:
+        self.observe(observation, live=True)
+        self.ev_inputs_changed = False
+        self.last_ev_sample = at
 
     async def forecast_loop(self) -> None:
         assert self.forecast
@@ -550,23 +555,6 @@ class Application:
                     self.error = str(exc)
             await asyncio.sleep(5)
 
-    def settling_house_power(self, error: HousePowerMismatch) -> bool:
-        """Pause commands immediately, but avoid invalidating a plan for a brief sensor skew."""
-        now = self.now()
-        if self.house_mismatch_since is None:
-            if self.observation.quality not in ("measured", "SYNTHETIC"):
-                return False  # Startup has no validated balance to recover from.
-            self.house_mismatch_since = now
-            self.store.event("power_balance_settling", {
-                "at": now, "reason": str(error), "last_valid_at": self.observation.at,
-                "readings": json_data(self.ha.inputs.readings) if self.ha else {},
-            })
-        elapsed = (now - self.house_mismatch_since).total_seconds()
-        if not 0 <= elapsed < self.policy.measurement_max_age_seconds:
-            return False
-        self.observation = replace(self.observation, quality="settling")
-        return True
-
     def request_plan(self, reason: str, *, restart: bool = False) -> dict[str, Any]:
         """Replace obsolete work; routine same-revision requests never build a queue."""
         active = self.active_calculation is not None and not self.active_calculation.done()
@@ -646,11 +634,6 @@ class Application:
             self.requested.clear()  # Start with the latest request from the burst.
             ha = self.live_ha
             input_epoch = ha.subscription.epoch if ha else None
-            if self.house_mismatch_since is not None:
-                self.planning_activity.update(state="waiting", stage="inputs")
-                self.requested.set()
-                await asyncio.sleep(5)
-                continue
             deadline = monotonic() + MAX_REQUEST_SECONDS
             try:
                 snapshot = self.build_snapshot()
@@ -693,10 +676,6 @@ class Application:
                 continue
             self.planning_activity.update(state="checking", stage="validation")
             # Structural revisions supersede work; ordinary measurement drift does not.
-            if self.house_mismatch_since is not None:
-                await self.record_decision(snapshot, result, "rejected_unsettled_power")
-                self.request_plan("power_balance_settling")
-                continue
             if snapshot.revision != self.revision or (ha and input_epoch != ha.subscription.epoch):
                 await self.record_decision(snapshot, result, "rejected_stale")
                 self.status = "superseded"
@@ -778,7 +757,7 @@ class Application:
 
     def admission_current(self, snapshot: Snapshot, input_epoch: int | None) -> bool:
         ha = self.live_ha
-        return (not self.shutdown and self.revision == snapshot.revision and self.house_mismatch_since is None
+        return (not self.shutdown and self.revision == snapshot.revision
                 and (ha is None or (ha.subscription.ready and ha.subscription.epoch == input_epoch
                                    and self.observation.quality == "measured")))
 
@@ -1064,11 +1043,10 @@ class Application:
         ha = self.live_ha
         if not ha or ha.options.house_source != "separate_grid":
             return None, False
-        sent_at = None
+        ess_sent_at = ev_sent_at = None
         if isinstance(self.actuator, GuardedActuator):
-            sent_at = max((sent for sent in (self.actuator.ev_sent_at, self.actuator.ess_sent_at)
-                           if sent is not None), default=None)
-        return ha.direct_peak(self.snapshot.capabilities, at, sent_at), True
+            ess_sent_at, ev_sent_at = self.actuator.ess_sent_at, self.actuator.ev_sent_at
+        return ha.direct_peak(self.snapshot.capabilities, at, ess_sent_at, ev_sent_at=ev_sent_at), True
 
     async def control_loop(self) -> None:
         while not self.shutdown:
@@ -1151,7 +1129,7 @@ class Application:
             key = (command.plan_id, command.reason)
             if not command.replan:
                 self.control_replan_key = None
-            elif self.house_mismatch_since is None and key != self.control_replan_key:
+            elif key != self.control_replan_key:
                 if self.request_plan("control_unavailable")["requested"]:
                     self.control_replan_key = key
             self.last_command = json_data(command)
@@ -1161,21 +1139,29 @@ class Application:
                 self.response_seconds = self.response_seconds[-10000:]
             kind = "command_intent" if getattr(self.actuator, "enabled", False) else "commanded_dry_run"
             evidence = {**self.last_command, "peak_protection": self.controller.peak_evidence}
-            if (not pushed or self.last_live_sample is None or self.last_live_quality != self.observation.quality
+            live = self.ha.inputs.measurement(at, self.snapshot.capabilities) if pushed and self.ha else {}
+            live_values = {key: value for key, value in live.items() if key != "source_readings"}
+            live_values["quality"] = self.observation.quality
+            if (not pushed or self.last_live_sample is None or live_values != self.last_live_values
                     or (at - self.last_live_sample).total_seconds() >= 5):
                 self.last_live_sample = at
-                self.last_live_quality = self.observation.quality
-                measurement = {**json_data(self.observation), "at": at.isoformat() if pushed else
+                self.last_live_values = live_values
+                measurement = {**json_data(self.observation), **live, "at": at.isoformat() if pushed else
                                self.observation.at.isoformat(), "provenance": self.snapshot.provenance,
                                "ev_capacity_kwh": self.snapshot.capabilities.ev_capacity_kwh,
                                "ess_capacity_kwh": self.snapshot.capabilities.ess_capacity_kwh}
-                if pushed and self.ha and self.ha.options.house_source == "separate_grid":
-                    measurement.update(self.ha.peak_measurements(at))
-                self.observed.append(measurement)
                 self.store.archive_control(kind, evidence, measurement)
+                if pushed:
+                    recent = {key: value for key, value in measurement.items() if key != "source_readings"}
+                    recent["graph_values"] = graph_values(measurement, self.snapshot.capabilities.ev_capacity_kwh,
+                                                          self.snapshot.capabilities.ess_capacity_kwh, self.demo)
+                    recent["graph_sources"] = graph_sources(measurement)
+                    self.observed.append(recent)
+                else:
+                    self.observed.append(measurement)
                 if len(self.observed) > 2000:
                     self.observed = self.observed[-2000:]
-            elif pushed:
+            else:
                 self.store.archive_intent(kind, evidence)
             elapsed = (self.now() - at).total_seconds()
             quarter_left = 900 - at.minute % 15 * 60 - at.second - at.microsecond / 1e6
@@ -1545,7 +1531,6 @@ class Application:
         return {
             "version": __version__,
             "daily_estimate": self.daily_estimates.view(now),
-            "power_balance_settling_since": json_data(self.house_mismatch_since),
             "status": self.status,
             "planning_activity": json_data(activity),
             "error": self.error or self.store.archive_error,

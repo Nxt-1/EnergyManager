@@ -115,7 +115,7 @@ issued forecast resets coverage and rebases the existing correction against the 
 baseline; any bias already represented by that forecast is removed. An unchanged
 baseline must not rediscover the same load every weather refresh. Completed power
 excursions do not prepare a correction when the current residual has recovered. Read
-gaps exceeding the measurement watchdog or invalid/settling readings cannot contribute
+gaps exceeding the measurement watchdog or invalid readings cannot contribute
 covered evidence; gaps clear corrections, which require a fresh successful read.
 This correction is provisional short-term persistence, not appliance prediction or
 PV calibration.
