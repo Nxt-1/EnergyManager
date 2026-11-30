@@ -24,6 +24,10 @@ Weekly masters use installation-local original wall-date occurrence identities. 
 
 OAuth uses expiring one-time state and PKCE. Keep credentials, provider access and refresh tokens server-side. Blank secret preserves the saved credential. A changed client/callback requires reauthorization. Webhook notification only schedules reconciliation after channel, resource and random channel-token validation. Reconcile periodically (five minutes) and renew channels before expiry. Invalid sync tokens require a complete read before inferring deletion. See [callback/proxy configuration](../RUNBOOK.md#calendar-callback-and-proxy-boundary). Live Google authorization, paid-provider access and proxy installation remain separate checks.
 
+Application access logs retain request path, method, status and timing and omit query
+strings and headers. Calendar receiver failures and HTTP parser errors use diagnostics
+that omit request credentials, including when debug logging is enabled.
+
 ### Google editor wire format
 
 Use schema 1. For routed events put destination in Location and exactly one `From: "origin"` line with a JSON-encoded string. Keep other description text. Provider private properties use `em_` keys for schema, trip identity, mode, optional km, timing and local revision. The editable description marker takes precedence for mode/km/timing, e.g. `EnergyManager: {"v":1,"mode":"distance_only","km":65,"timing":"fixed"}`. A routed marker can use null km for recalculation. New routed events without a marker default to fixed time and calculated km. Time or destination edits in Google become fixed even with stale metadata. Unsupported markers or endpoints withhold a new projection and keep the last valid data. A marker never grants authority.

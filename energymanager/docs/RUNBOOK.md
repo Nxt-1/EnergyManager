@@ -532,11 +532,17 @@ and history.
 
 ## Calendar callback and proxy boundary
 
+Supervisor ingress uses container port 8099. The app's Network settings also offer an
+optional host mapping for `8099/tcp`, disabled by default. Enable it only on installations
+using a separate calendar reverse proxy. Restrict access to the mapped host port to that
+proxy and use HTTPS for the public URLs.
+
 For separately authorized calendar deployment, use the installation's exact OAuth
 client, redirect URI, public HTTPS push URI and account/calendar permissions. Forward
 only GET `/api/ev/calendar/callback` and POST `/api/ev/calendar/push`, preserving query
 parameters and Google's channel/resource/token headers; do not expose the remaining
-application API. Saving settings or passing fake-provider tests does not validate
+application API. Configure proxy access and error logs to omit callback query strings
+and webhook token headers. Saving settings or passing fake-provider tests does not validate
 real account, billing, certificate, proxy or webhook reachability. See the
 [calendar integration prerequisites](specifications/EV.md#trip-calendar-and-synchronization).
 

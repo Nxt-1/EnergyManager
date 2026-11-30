@@ -1,5 +1,5 @@
 name: Energy Manager
-version: "5.0.2"
+version: "5.0.3"
 slug: energy_manager
 description: Joint EV/ESS planning and responsive control for Home Assistant
 url: https://github.com/Nxt-1/EnergyManager
@@ -11,6 +11,8 @@ stage: experimental
 homeassistant_api: true
 ingress: true
 ingress_port: 8099
+ports:
+  "8099/tcp": null
 panel_icon: mdi:chart-timeline-variant
 panel_admin: true
 image: ghcr.io/nxt-1/energymanager

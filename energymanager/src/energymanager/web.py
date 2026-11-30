@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sqlite3
 from collections.abc import Callable
 from importlib.resources import files
@@ -11,6 +12,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
+from aiohttp.abc import AbstractAccessLogger
+from aiohttp.http_exceptions import HttpProcessingError
 
 from .domain import instant, json_data
 from .service import Application
@@ -28,6 +31,34 @@ from .diagnostics import Diagnostics
 from .store import StorageUnavailable
 
 
+logger = logging.getLogger(__name__)
+server_logger = logging.getLogger(f"{__name__}.server")
+
+
+class RequestAccessLogger(AbstractAccessLogger):
+    @property
+    def enabled(self) -> bool:
+        return self.logger.isEnabledFor(logging.INFO)
+
+    def log(self, request: web.BaseRequest, response: web.StreamResponse, time: float) -> None:
+        # OAuth credentials can be in the request target or Referer. Log the path and metadata only.
+        self.logger.info(
+            '%s "%s %s" %s %.3fs', request.remote, request.method, request.rel_url.raw_path, response.status, time
+        )
+
+
+class RequestParseErrorFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.exc_info and isinstance(record.exc_info[1], HttpProcessingError):
+            # Parser exceptions can include excerpts from malformed targets and headers.
+            record.msg = f"{record.msg} ({type(record.exc_info[1]).__name__})"
+            record.exc_info = None
+        return True
+
+
+server_logger.addFilter(RequestParseErrorFilter())
+
+
 def create_web(application: Application, *, configuration: ConfigurationFile | None = None) -> web.Application:
     if configuration:
         application.hardware = HardwareControl(application, configuration)
@@ -40,7 +71,13 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         # validates one-time state; push validates its channel/resource/token tuple.
         if request.path == "/api/ev/calendar/push" and request.method == "POST":
             sync = application.trips.sync
-            if sync is None or not sync.webhook(dict(request.headers)):
+            try:
+                accepted = sync is not None and sync.webhook(dict(request.headers))
+            except Exception as exc:
+                # Handler exceptions may contain provider data or request credentials.
+                logger.error("Calendar push failed (%s)", type(exc).__name__)
+                raise web.HTTPInternalServerError() from None
+            if not accepted:
                 raise web.HTTPForbidden()
             return web.Response(status=204)
         if request.path == "/api/ev/calendar/callback" and request.method == "GET":
@@ -51,6 +88,9 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 await oauth.callback(request.query.get("state", ""), request.query.get("code", ""))
             except (ValueError, CalendarError, aiohttp.ClientError, TimeoutError):
                 return web.Response(text="Authorization failed or expired. Return to EnergyManager and try again.", status=400)
+            except Exception as exc:
+                logger.error("Calendar OAuth callback failed (%s)", type(exc).__name__)
+                raise web.HTTPInternalServerError() from None
             return web.Response(text="Calendar authorized. Return to EnergyManager to select your calendars.")
         peer = request.transport.get_extra_info("peername") if request.transport else None
         ingress = (
@@ -76,7 +116,11 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         except (CalendarError, StorageUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
-    app = web.Application(middlewares=[boundary], client_max_size=64 * 1024)
+    app = web.Application(
+        middlewares=[boundary],
+        client_max_size=64 * 1024,
+        handler_args={"access_log_class": RequestAccessLogger, "logger": server_logger},
+    )
     archive_readers = asyncio.Semaphore(2)
 
     async def postgres_archive_read(reader: Callable[..., Any], *args: Any) -> Any:

@@ -1,3 +1,8 @@
+## 5.0.3 - Calendar proxy port and log privacy
+
+- Offer an optional host-port mapping for the calendar proxy on container port 8099. The mapping is disabled by default and Supervisor ingress remains available.
+- Keep request queries and headers out of access logs and omit sensitive exception details from calendar receiver and HTTP parser diagnostics.
+
 ## 5.0.2 - Independent live measurements
 
 - Update the House estimate from the latest valid readings and preserve independent power traces during gaps.
