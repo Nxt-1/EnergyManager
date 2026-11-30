@@ -9,20 +9,62 @@ from typing import Any
 from .appliance_plan import resolved_power
 from .domain import Observation, Snapshot, instant, json_data
 from .deadline_audit import validate_certificate
+from .ev_timing import execution_protocol, require_current_execution
+from .execution import execution_identity
 from .validation import validate, rolling_comparison_errors
-from .execution import execution_identity, execution_protocol
+
+
+def check_execution_context(original: Snapshot, effective: Snapshot, result: dict[str, Any]) -> None:
+    """Check all calculation and dispatch identities before a result can acquire authority."""
+    execution_protocol(original)
+    execution_protocol(effective)
+    if (original.execution is None) != (effective.execution is None):
+        raise ValueError("A calculation cannot replace its original EV execution protocol.")
+    if original.execution is not None and effective.execution is not None:
+        if original.execution.get("charger") != effective.execution.get("charger"):
+            raise ValueError("The effective forecast differs from the original frozen charger evidence.")
+    if result.get("execution") != effective.execution:
+        raise ValueError("The dispatch EV execution protocol differs from the audited snapshot.")
+    if candidate := result.get("effective_snapshot"):
+        embedded = Snapshot.from_dict(candidate)
+        execution_protocol(embedded)
+        if embedded.digest != effective.digest:
+            raise ValueError("The recorded effective snapshot differs from the audited snapshot.")
+    source = result
+    require_version = effective.execution is not None
+    while True:
+        guard = source.get("deadline_guard") or {}
+        if guard.get("status") == "certified":
+            for key in ("nominal_context", "context"):
+                execution = guard[key].get("execution")
+                if require_version or execution is not None:
+                    require_current_execution(execution or {})
+        handover = source.get("execution_handover")
+        if not handover:
+            break
+        source = handover["plan"]
+        require_current_execution(source.get("execution") or {})
+        require_version = True
 
 
 def admit(
     snapshot: Snapshot, result: dict[str, Any], observation: Observation, at: datetime, *,
-    previous_plan: dict[str, Any] | None = None,
+    previous_plan: dict[str, Any] | None = None, original_snapshot: Snapshot | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Preserve the calculated schedule; current readings gate authority, not its economics."""
+    original = original_snapshot or snapshot
+    try:
+        check_execution_context(original, snapshot, result)
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        errors = [str(exc)]
+        return {**result, "admission": {"at": at.isoformat(), "passed": False, "errors": errors}}, errors
     joint = result.get("planning_model") == "v5_joint"
     errors = validate(snapshot, result["flows"], result.get("service"), joint_routes=joint, exact_ev=joint)
+    if (joint or original_snapshot is not None) and result.get("input_digest") != original.digest:
+        errors.append("Candidate does not match its original input snapshot.")
     if joint:
-        if execution_protocol(snapshot) != 2 or result.get("input_digest") != snapshot.digest:
-            errors.append("V5 candidate does not match its protocol-2 snapshot")
+        if snapshot.execution is None or result.get("input_digest") != snapshot.digest:
+            errors.append("V5 candidate does not match its frozen execution snapshot")
         ceilings = snapshot.metered_ev_ceilings_kwh()
         if result.get("ev_meter_ceiling_kwh") != ceilings:
             errors.append("V5 meter authority does not match the input requirements")
@@ -36,8 +78,6 @@ def admit(
                 errors.append("V5 dispatch grid or protocol differs from the audited snapshot")
             if result.get("peak_permissions") != json_data(snapshot.peak_permissions):
                 errors.append("V5 peak permissions differ from the audited snapshot")
-    if snapshot.execution is not None and snapshot.execution.get("protocol") == 1:
-        errors.append("Historical execution protocol 1 is audit-only; freeze current protocol 2 before publication")
     guard = result.get("deadline_guard", {})
     if guard.get("status") == "certified":
         errors.extend(validate_certificate(guard))

@@ -18,7 +18,8 @@ import numpy as np
 from .appliance_plan import CycleCurve, starts_for
 from .domain import Snapshot
 from .ev_path import add_ev_path
-from .execution import RESTART_SECONDS, execution_protocol, phase_switch_seconds, transition_power, transition_trace
+from .ev_timing import EVPhaseClock, execution_protocol, initial_ev_phase_clock
+from .execution import delivery_fraction, transition_power, transition_trace, wait_events
 from .validation import TOL
 
 INF = highspy.kHighsInf
@@ -151,7 +152,7 @@ class JointModel:
         execution_protocol(snapshot)
         self.snapshot = snapshot
         self.joint_routes = joint_routes
-        self.exact_ev = exact_ev_deadline is not None and execution_protocol(snapshot) == 2
+        self.exact_ev = exact_ev_deadline is not None and snapshot.execution is not None
         self.ess_ev_sources = ("solar_dis_ev", "grid_dis_ev") if joint_routes else ("solar_dis_ev",)
         self.ess_export_sources = ("solar_dis_export", "grid_dis_export") if joint_routes else ()
         self.ev_sources = ("pv_ev", "grid_ev", *self.ess_ev_sources)
@@ -171,10 +172,12 @@ class JointModel:
         self.continuity_limits_added = False
         self.execution_products: list[tuple[int, int, int]] = []
         self.execution_power_rows: list[int] = []
+        self.execution_arcs: list[dict[tuple[EVPhaseClock, int], tuple[int, EVPhaseClock]]] = []
+        self.execution_wait_flags: list[list[tuple[int, list[int]]]] = []
         self.build(ceilings, grid_ess, ev_total_limit)
         # Append operational bookkeeping after the physical model. Keep its variable
         # ordering stable for the economic MIP and its checked starting schedule.
-        self.linear.variable("phase_setting", len(snapshot.intervals), 1, integer=snapshot.execution is not None)
+        self.linear.variable("phase_setting", len(snapshot.intervals), 1, integer=self.exact_ev)
         restarts = self.linear.variable("phase_restart", len(snapshot.intervals), 1)
         self.operations.update({index: 10.0 for index in restarts})
         if self.exact_ev:
@@ -227,7 +230,7 @@ class JointModel:
         for name in ("amps_one", "amps_three"):
             m.variable(name, n, c.maximum_current_a, integer=True)
         m.variable("variation", n, max(c.voltage * 3 * c.maximum_current_a / 1000, o.ev_power_kw))
-        m.variable("phase_change", n, 1, integer=s.execution is not None)
+        m.variable("phase_change", n, 1, integer=self.exact_ev)
         m.variable("non_grid_cumulative", n + 1)
         m.variable("grid_cumulative", n + 1)
         appliance_support: dict[int,list[datetime]] = {}
@@ -835,89 +838,97 @@ class JointModel:
         return values
 
     def add_execution_limits(self) -> None:
-        """Model requested amperes separately from energy delivered during sequencer waits."""
+        """Use the shared phase clock in the compatibility search, with a candidate-local ramp repair."""
         s, m, c = self.snapshot, self.linear, self.snapshot.capabilities
         assert s.execution is not None
-        v, n = m.variables, len(s.intervals)
-        restarts = m.variable("restart_wait", n, 1)
+        v = m.variables
         initial_phase = float(s.execution["initial_phase"] == 3)
-        initial_on = float(s.observation.ev_power_kw > .1)
-        events: list[tuple[int, int, float]] = []
-        for t in range(n):
+        incoming: dict[EVPhaseClock, list[int]] = {initial_ev_phase_clock(s): []}
+        loss_columns: list[int] = []
+        for t, interval in enumerate(s.intervals):
             setting, change = v["phase_setting"][t], v["phase_change"][t]
             active = [(v["one"][t], 1), (v["three"][t], 1)]
             previous = [(v["phase_setting"][t - 1], 1)] if t else []
-            previous_on = [(v["one"][t - 1], 1), (v["three"][t - 1], 1)] if t else []
-            prior = 0.0 if t else initial_phase
-            was_on = 0.0 if t else initial_on
+            prior = 0. if t else initial_phase
             m.row([(v["three"][t], 1), (setting, -1)], upper=0)
             m.row([(v["one"][t], 1), (setting, 1)], upper=1)
             m.row([(change, 1)] + [(i, -a) for i, a in active], upper=0)
-            # Exact XOR; unpriced economic searches cannot invent a wait to save energy.
             m.row([(change, 1), (setting, -1)] + previous, lower=-prior)
             m.row([(change, 1), (setting, 1)] + [(i, -a) for i, a in previous], lower=prior)
             m.row([(change, 1), (setting, -1)] + [(i, -a) for i, a in previous], upper=prior)
             m.row([(change, 1), (setting, 1)] + previous, upper=2 - prior)
-            wait = restarts[t]
-            prior_off = s.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS
-            remaining = max(0, RESTART_SECONDS - prior_off)
-            events.append((t, change, phase_switch_seconds(s)))
-            if remaining:
-                m.integer.append(wait)
-                m.row([(wait, 1)] + [(i, -a) for i, a in active], upper=0)
-                m.row([(wait, 1)] + previous_on, upper=1 - was_on)
-                m.row([(wait, 1), (change, 1)], upper=1)
-                m.row([(wait, 1), (change, 1)] + previous_on + [(i, -a) for i, a in active], lower=-was_on)
-                events.append((t, wait, remaining))
-            else:
-                m.upper[wait] = 0
-        first_event = 0
-        for t, interval in enumerate(s.intervals):
-            while first_event < len(events) and (s.intervals[events[first_event][0]].start
-                    + timedelta(seconds=events[first_event][2]) <= interval.start):
-                first_event += 1
-            power: list[tuple[int, float]] = [(v[name][t], 1) for name in self.ev_sources]
-            power += [(v["amps_one"][t], -c.voltage / 1000),
-                      (v["amps_three"][t], -3 * c.voltage / 1000)]
-            overlapping = []
-            for k, flag, seconds in events[first_event:]:
-                if k > t:
-                    break
-                stop = s.intervals[k].start + timedelta(seconds=seconds)
-                overlap = max(0.0, (min(interval.end, stop) - max(interval.start, s.intervals[k].start)).total_seconds())
-                if not overlap:
+
+            modes = [0] + [phase for phase, name in ((1, "one"), (3, "three")) if m.upper[v[name][t]] > 0.]
+            if (commitment := s.ev_commitment(t)) is not None:
+                kw, phase = commitment
+                mode = phase if kw and interval.available else 0
+                modes = [p for p in modes if p == mode]
+            duration = (interval.end - interval.start).total_seconds()
+            successors: dict[EVPhaseClock, list[int]] = defaultdict(list)
+            by_mode: dict[int, list[int]] = defaultdict(list)
+            waits: dict[int, dict[float, list[int]]] = defaultdict(lambda: defaultdict(list))
+            arcs: dict[tuple[EVPhaseClock, int], tuple[int, EVPhaseClock]] = {}
+            for clock, entries in incoming.items():
+                outgoing = []
+                for mode in modes:
+                    successor, wait = clock.advance(mode, duration)
+                    arc = m.variable("_execution_arc", 1, 1.)[0]
+                    arcs[clock, mode] = arc, successor
+                    successors[successor].append(arc)
+                    by_mode[mode].append(arc)
+                    outgoing.append((arc, 1.))
+                    if mode:
+                        waits[mode][min(1., wait / duration)].append(arc)
+                m.equality(outgoing + [(arc, -1.) for arc in entries], 0. if t else 1.)
+            for mode, name in ((1, "one"), (3, "three")):
+                m.equality([(arc, 1.) for arc in by_mode[mode]] + [(v[name][t], -1.)])
+            incoming = successors
+            self.execution_arcs.append(arcs)
+
+            power = [(v[name][t], 1.) for name in self.ev_sources]
+            wait_flags = []
+            for mode, name in ((1, "one"), (3, "three")):
+                amps = v[f"amps_{name}"][t]
+                groups = waits[mode]
+                if not groups:
                     continue
-                lost = overlap / (interval.hours * 3600)
-                overlapping.append((flag, 1.0))
-                m.row([(v["one"][t], 1), (v["three"][t], 1), (flag, -1)], lower=0)
-                for name, phases in (("one", 1), ("three", 3)):
-                    amps = v[f"amps_{name}"][t]
-                    product = m.variable("_execution_product", 1, c.maximum_current_a)[0]
-                    self.execution_products.append((product, amps, flag))
-                    m.row([(product, 1), (amps, -1)], upper=0)
-                    m.row([(product, 1), (flag, -c.maximum_current_a)], upper=0)
-                    m.row([(product, 1), (amps, -1), (flag, -c.maximum_current_a)], lower=-c.maximum_current_a)
-                    power.append((product, lost * phases * c.voltage / 1000))
-                fraction = 1 - lost
-                if fraction > 1e-8:
-                    # Constant house/storage dispatch plus the EV's higher on-period
-                    # rate must fit the actual source/converter, not only its average.
-                    limits = [
-                        ([(v["grid_ev"][t], 1 / fraction), (v["grid_house"][t], 1),
-                          (v["grid_store"][t], 1)], c.grid_connection_kw),
-                        ([(v["pv_ev"][t], 1 / fraction), (v["pv_house"][t], 1),
-                          (v["pv_store"][t], 1), (v["dc_invert"][t], -c.ac_discharge_efficiency)], interval.pv_ac_kw),
-                        *self.ess_instantaneous_limits(t, 1 / fraction),
-                    ]
-                    for terms, upper in limits:
-                        bound = sum(max(0, coefficient) * m.upper[index] for index, coefficient in terms)
-                        m.row(terms + [(flag, bound)], upper=upper + bound)
-            m.row(overlapping, upper=1)
+                amp_groups: list[tuple[int, float]] = []
+                for lost, group in groups.items():
+                    fraction = 1. - lost
+                    if len(groups) == 1 and not lost:
+                        power.append((amps, -mode * c.voltage / 1000))
+                        continue
+                    flag = m.variable("_execution_wait", 1, 1.)[0]
+                    m.equality([(flag, 1.)] + [(arc, -1.) for arc in group])
+                    wait_flags.append((flag, group))
+                    part = m.variable("_execution_product", 1, c.maximum_current_a)[0]
+                    self.execution_products.append((part, amps, flag))
+                    m.row([(part, 1.), (flag, -c.maximum_current_a)], upper=0.)
+                    m.row([(part, 1.), (flag, -c.minimum_current_a)], lower=0.)
+                    amp_groups.append((part, 1.))
+                    power.append((part, -fraction * mode * c.voltage / 1000))
+                    if lost:
+                        loss_columns.append(part)
+                    if 1e-8 < fraction < 1.:
+                        limits = [
+                            ([(v["grid_ev"][t], 1 / fraction), (v["grid_house"][t], 1),
+                              (v["grid_store"][t], 1)], c.grid_connection_kw),
+                            ([(v["pv_ev"][t], 1 / fraction), (v["pv_house"][t], 1),
+                              (v["pv_store"][t], 1), (v["dc_invert"][t], -c.ac_discharge_efficiency)], interval.pv_ac_kw),
+                            *self.ess_instantaneous_limits(t, 1 / fraction),
+                        ]
+                        for terms, upper in limits:
+                            bound = sum(max(0., coefficient) * m.upper[index] for index, coefficient in terms)
+                            m.row(terms + [(flag, bound)], upper=upper + bound)
+                if amp_groups:
+                    m.equality(amp_groups + [(amps, -1.)])
+            self.execution_wait_flags.append(wait_flags)
             self.execution_power_rows.append(len(m.row_lower))
             m.equality(power)
         m.execution_check = self.execution_corrections
-        m.variables.pop("_execution_product", None)
-        m.variables["execution_loss"] = [product for product, _, _ in self.execution_products]
+        for name in ("_execution_arc", "_execution_wait", "_execution_product"):
+            m.variables.pop(name, None)
+        m.variables["execution_loss"] = loss_columns
 
     def ess_instantaneous_limits(self, t: int, ev_ratio: float) -> list[tuple[list[tuple[int, float]], float]]:
         v, c = self.linear.variables, self.snapshot.capabilities
@@ -935,8 +946,6 @@ class JointModel:
         three = [values[i] for i in v["amps_three"]]
         trace = transition_power(s, one, three, [values[i] for i in v["ev_energy"]])
         # The original sparse equality already removes phase/start forecast waits.
-        from .execution import delivery_fraction, wait_events
-
         modes = [3 if b > .5 else 1 if a > .5 else 0 for a, b in zip(one, three)]
         waits = wait_events(s, modes)
         return self.execution_power_rows, [average - (one[t] + 3 * three[t]) * s.capabilities.voltage / 1000
@@ -1010,7 +1019,7 @@ class JointModel:
 
     def fixed_transition_values(self) -> list[float] | None:
         """Build a known pinned profile before allocation, so nominal arithmetic cannot reject its ramp."""
-        if self.snapshot.execution is None or execution_protocol(self.snapshot) == 1:
+        if self.snapshot.execution is None:
             return None
         m, s = self.linear, self.snapshot
         v = m.variables
@@ -1032,8 +1041,13 @@ class JointModel:
                 values[v[name][t]] = value
         stock = s.observation.ev_kwh
         values[v["ev_energy"][0]] = stock
+        manual = (s.observation.ev_progress or {}).get("manual") or {}
+        manual_ceiling = s.ev_ceiling_kwh if manual.get("enabled") else math.inf
         for t, (average, _) in enumerate(transition_power(s, one, three)):
             stock += average * s.intervals[t].hours * s.capabilities.ev_efficiency - s.intervals[t].withdrawal_kwh
+            # A forecast ramp can reach the authorized quantity before the last command ends.
+            # Reconciliation locates the actual in-slot cutoff using this capped endpoint.
+            stock = min(stock, manual_ceiling)
             values[v["ev_energy"][t + 1]] = stock
         # Preserve explicit matching-quantity rows. Their endpoint may precede
         # trailing OFF intervals; a quantity stop belongs inside the trace.
@@ -1061,6 +1075,7 @@ class JointModel:
         previous_on = o.ev_power_kw > 0.1
         previous_power = max(0.0, o.ev_power_kw)
         previous_setting = float((self.snapshot.execution["initial_phase"] if self.snapshot.execution else o.ev_phases) == 3)
+        timing = initial_ev_phase_clock(self.snapshot) if self.execution_arcs else None
         for t in range(len(self.snapshot.intervals)):
             on = values[v["one"][t]] + values[v["three"][t]] > 0.5
             power = (values[v["amps_one"][t]] + 3 * values[v["amps_three"][t]]) * c.voltage / 1000
@@ -1070,10 +1085,18 @@ class JointModel:
             values[v["variation"][t]] = abs(power - previous_power)
             values[v["phase_change"][t]] = abs(setting - previous_setting)
             values[v["phase_restart"][t]] = abs(setting - previous_setting) if on and previous_on else 0.0
-            if "restart_wait" in v:
-                prior_off = self.snapshot.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS
-                values[v["restart_wait"][t]] = float(on and not previous_on and setting == previous_setting
-                                                    and prior_off < RESTART_SECONDS)
+            if timing is not None:
+                mode = (3 if setting else 1) if on else 0
+                arcs = self.execution_arcs[t]
+                chosen = arcs.get((timing, mode))
+                if chosen is not None:
+                    selected, timing = chosen
+                    for arc, _ in arcs.values():
+                        values[arc] = float(arc == selected)
+                    for flag, group in self.execution_wait_flags[t]:
+                        values[flag] = float(selected in group)
+                else:
+                    timing = None  # The proposed warm start violates an existing commitment.
             previous_on, previous_power, previous_setting = on, power, setting
             if "ess_change" in v:
                 values[v["ess_change"][t]] = (
@@ -1286,7 +1309,7 @@ class JointModel:
                           transition_scope="fixed integer profile; joint source/stock/peak reallocation")
         if feasible:
             proposed = list(model.getSolution().col_value)
-            if self.snapshot.execution is not None and not self.exact_ev and execution_protocol(self.snapshot) != 1 and fixed_template is None:
+            if self.snapshot.execution is not None and not self.exact_ev and fixed_template is None:
                 _, corrections = self.execution_corrections(proposed)
                 trace = transition_trace(self.snapshot,
                     [proposed[i] for i in m.variables["amps_one"]], [proposed[i] for i in m.variables["amps_three"]],

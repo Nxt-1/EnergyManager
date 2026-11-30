@@ -190,8 +190,7 @@ def test_phase_wait_event_audit_charges_later_than_interval_endpoint_approximati
     assert result["valid"], result.get("reason")
     weighted = result["joint_objective"]
     assert weighted["readiness_reward_eur"] == pytest.approx(.0005)
-    assert weighted["event_readiness_reward_eur"] < .00021
-    assert weighted["event_readiness_reward_eur"] > 0.
+    assert .0004 < weighted["event_readiness_reward_eur"] < weighted["readiness_reward_eur"]
 
 @pytest.mark.parametrize("connection_kw, feasible", [(8., True), (3.5, False)])
 def test_primary_path_carries_the_ramp_clock_and_limits_peak_power(connection_kw, feasible):
@@ -237,23 +236,24 @@ def test_primary_phase_change_carries_continuous_stop_time(confirmed):
     charger = {"phase": 1, "ready_at": at.isoformat(), "current_a": 6}
     if confirmed:
         charger["stopped_since"] = (at - timedelta(seconds=55)).isoformat()
-    snapshot = freeze_execution(snapshot, None, charger)
+    snapshot = freeze_execution(snapshot, None, charger, carry_ev_acknowledgements=True)
     model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=monotonic() + 3)
     for t, column in enumerate(model.linear.variables["amps_three"]):
         model.linear.lower[column] = model.linear.upper[column] = 6. if t == len(points) - 2 else 0.
     result = model.run(2., objective=JointScore(model).coefficients)
     assert result["feasible"], result["status"]
     flows = result["flows"]
-    assert flows["grid_ev"][-1] == pytest.approx(3 * 6 * .23 * 25 / 120)
+    delivering = 83 if confirmed else 88
+    assert flows["grid_ev"][-1] == pytest.approx(3 * 6 * .23 * delivering / 120)
     assert not validate(snapshot, flows, joint_routes=True, exact_ev=True)
 
 
 @pytest.mark.parametrize(("seconds", "modes", "pending", "delivering_seconds"), [
-    ([45, 120], [3, 1], None, 120),  # Replaced before the old selector is sent.
-    ([100, 8, 120], [3, 0, 1], None, 18),  # OFF cancels restart but the sent selector reconciles.
-    ([120], [1], ("phase", 2, 20), 20),  # Reverse the in-flight change only after readback.
-    ([120], [3], ("phase", 2, 20), 50),  # Continue the in-flight change without renewing waits.
-    ([120], [1], ("force", 2, 10), 70),  # Charge starts after the remaining force ACK and startup.
+    ([45, 120], [3, 1], None, 85),  # Replaced before the old selector is sent.
+    ([64, 8, 120], [3, 0, 1], None, 88),  # OFF cancels restart but the sent selector reconciles.
+    ([120], [1], ("phase", 2, 20), 86),  # Reverse the in-flight change only after readback.
+    ([120], [3], ("phase", 2, 20), 88),  # Continue the in-flight change without renewing waits.
+    ([120], [1], ("force", 2, 10), 95),  # The response forecast includes the pending start ACK.
 ])
 def test_primary_phase_and_force_acknowledgements_follow_new_intent(seconds, modes, pending, delivering_seconds):
     snapshot = tiny(hours=.25, house=0., ev=20., ess=2.8)
@@ -271,7 +271,6 @@ def test_primary_phase_and_force_acknowledgements_follow_new_intent(seconds, mod
     if pending:
         key, value, age = pending
         charger["pending"] = {key: {"value": value, "requested_at": (at - timedelta(seconds=age)).isoformat()}}
-        charger["ready_at"] = (at + timedelta(seconds=90)).isoformat()
         if key == "phase":
             charger["phase"] = 3
             charger["stopped_since"] = (at - timedelta(seconds=80)).isoformat()
@@ -418,6 +417,7 @@ def reserve_case(*, mandatory_first: bool, solar: bool):
                       for index, (left, right) in enumerate(zip(points, points[1:])))
     deadline = points[1] if mandatory_first else points[-1]
     snapshot = replace(snapshot, intervals=intervals,
+                       observation=replace(snapshot.observation, ev_power_kw=1.38),
                        capabilities=replace(snapshot.capabilities, phases=(1,), grid_connection_kw=2.5),
                        goals=(Goal("due", "SYNTHETIC competing EV", deadline, 20.1 / 60 * 100),))
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": start.isoformat()})

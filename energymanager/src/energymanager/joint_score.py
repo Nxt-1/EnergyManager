@@ -233,8 +233,7 @@ class JointScore:
         """Integrate credit and piecewise-linear care on the checked power trace."""
         s, c = self.snapshot, self.snapshot.capabilities
         trace = (
-            transition_trace(s, flows["amps_one"], flows["amps_three"], None if full_intervals else flows["ev_energy"],
-                             continuous_off=full_intervals)
+            transition_trace(s, flows["amps_one"], flows["amps_three"], None if full_intervals else flows["ev_energy"])
             if s.execution is not None
             else [[(interval.start, interval.end, sum(
                 flows[name][t] for name in ("grid_ev", "pv_ev", "solar_dis_ev", "grid_dis_ev") if name in flows

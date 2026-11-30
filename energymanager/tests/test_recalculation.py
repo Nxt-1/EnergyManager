@@ -4,6 +4,7 @@ import asyncio
 import os
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import timedelta
 from multiprocessing import active_children
 from threading import Event
 from time import monotonic, sleep
@@ -305,6 +306,7 @@ async def test_default_worker_publishes_ordinary_and_guarded_routes(tmp_path, mo
             else:
                 assert plan["manual_advisory"]["status"] == "checked"
                 assert not plan["manual_advisory"]["executable"]
+                assert plan["manual_advisory"]["context"]["execution"]["charger"] == snapshot.execution["charger"]
     finally:
         await app.close()
         store.close()
@@ -319,7 +321,8 @@ def test_default_required_peak_proposal_keeps_original_authority():
     snapshot = replace(snapshot, capabilities=replace(snapshot.capabilities, phases=(3,)),
                        observation=replace(snapshot.observation, ev_phases=3),
                        goals=(Goal("urgent", "SYNTHETIC urgent", snapshot.intervals[-1].end, 47.),))
-    snapshot = freeze_execution(snapshot, None, {"phase": 3, "ready_at": at.isoformat()},
+    snapshot = freeze_execution(snapshot, None, {"phase": 3, "current_a": 6,
+                                "pending": {"force": {"value": 2, "requested_at": (at-timedelta(seconds=10)).isoformat()}}},
                                 carry_ev_acknowledgements=True)
     plan = Planner().plan_default(snapshot)
     assert plan["planning_route"] == "guarded_required_peak"
@@ -327,6 +330,8 @@ def test_default_required_peak_proposal_keeps_original_authority():
     assert plan["goals"][0]["shortfall_kwh"] > .1
     assert plan["peak_permissions"] == []
     effective = Snapshot.from_dict(plan["effective_snapshot"])
+    assert effective.execution["ready_at"] == snapshot.execution["ready_at"] == (at + timedelta(seconds=25)).isoformat()
+    assert effective.ev_commitment(0) == (0.0, 3)
     assert not admit(effective, plan, snapshot.observation, at)[1]
 
 

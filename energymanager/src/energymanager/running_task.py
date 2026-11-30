@@ -27,9 +27,15 @@ def profile_on_grid(model: JointModel, context: dict[str, Any]) -> list[tuple[in
     profile = context["profile"]
     result = []
     k = 0
-    for interval in model.snapshot.intervals:
+    s = model.snapshot
+    for t, interval in enumerate(s.intervals):
         while k < len(profile) and instant(profile[k]["end"]) <= interval.start:
             k += 1
+        if (commitment := s.ev_commitment(t)) is not None:
+            kw, phase = commitment
+            amps = round(kw * 1000 / (phase * s.capabilities.voltage))
+            result.append((amps, 0) if phase == 1 else (0, amps))
+            continue
         item = profile[k] if k < len(profile) and instant(profile[k]["start"]) <= interval.start else None
         result.append((item["one"], item["three"]) if item else (0, 0))
     return result
@@ -247,9 +253,25 @@ def review_running(planner: Planner, model: JointModel, selected: dict[str, Any]
         tail = anchor
         while low + 1 < high and planner.remaining() > .5:
             cut = (low+high)//2
-            trial = deepcopy(search)
-            pin_profile(trial, modes, cut)
-            proposed = checked(trial, "running_suffix:"+str(cut), min(3., planner.remaining()*.45), tail)
+            attempt_seconds = min(3., planner.remaining() * .45)
+            cutoff = monotonic() + attempt_seconds
+            proposed = None
+            if record["phase_necessity"]["status"] == "same_phase_feasible":
+                # The fixed profile can meet an exact stock by stopping inside its
+                # final slot, even when the nominal integer search cannot match it.
+                witness = deepcopy(search)
+                suffix = [(round(one), round(three)) for one, three in
+                          zip(tail["flows"]["amps_one"][cut:], tail["flows"]["amps_three"][cut:])]
+                pin_profile(witness, modes[:cut] + suffix, len(modes))
+                proposed = checked(witness, "running_suffix_candidate:" + str(cut),
+                                   min(.25, attempt_seconds * .2), tail)
+                if proposed and (witness.value(witness.economic, proposed["values"]) > anchor_economic + available + TOL
+                                 or witness.value(witness.cash, proposed["values"]) > anchor_cash + available + TOL):
+                    proposed = None
+            if proposed is None:
+                trial = deepcopy(search)
+                pin_profile(trial, modes, cut)
+                proposed = checked(trial, "running_suffix:" + str(cut), max(0., cutoff - monotonic()), tail)
             if proposed:
                 low, tail = cut, proposed
             elif record["attempts"][-1]["status"] == "Infeasible":
