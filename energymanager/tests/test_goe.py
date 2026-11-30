@@ -913,6 +913,26 @@ async def test_stopping_retains_a_submitted_phase_write_until_ack_or_fault():
     assert not any(c[2].get("entity_id") == f.actuators["force"] and c[2].get("option") == "2" for c in f.calls)
 
 
+async def test_planning_capture_distinguishes_stale_dwell_and_acknowledged_start_without_delivery():
+    f = ChargerFixture()
+    _, observation = await f.tick(phases=3)
+    control = f.actuator.goe_control
+    assert control.planning_state(f.at, observation)["stopped_since"] == f.at.isoformat()
+    f.refresh(31)
+    stale = control.planning_state(f.at, replace(observation, at=f.at))
+    assert stale["stopped"] and stale["stopped_since"] is None
+
+    f = ChargerFixture()
+    await f.start()
+    control = f.actuator.goe_control
+    request = control.start_requested_at
+    _, observation = await f.tick()
+    captured = control.planning_state(f.at, observation)
+    assert captured["force"] == 2 and "force" not in captured["pending"]
+    assert captured["start_requested_at"] == request.isoformat()
+    assert not captured["stopped"] and captured["stopped_since"] is None
+
+
 @pytest.mark.parametrize("phases", [1, 3])
 async def test_live_sixteen_to_six_uses_one_acknowledged_amp_per_five_seconds(phases):
     f = ChargerFixture()

@@ -74,9 +74,9 @@ The model charges neither a generic monetary wear cost nor a separate strict sca
 
 ## EV event representation and audit
 
-Build legal command paths over the interval grid, with command state and acknowledgement/ramp/stop clocks carried between intervals. Link discrete command path choices to exact forecast power integrals and local overlap fractions. Includes current partial intervals, phase transitions, same-phase restarts, expected delivery startup and pending command state. Forecast protocol allowances are defined in [EV](EV.md#execution-protocols-for-planning-and-replay). The exact model accounts for elapsed energy during a downward ramp and zero delivery while stopped. Validate connection and converter limits at relevant subsegments. Run the separate event trajectory audit against the model result so an averaged flow cannot supply proof of an impossible path.
+Build legal command paths over the interval grid. Carry the [shared EV forecast](EV.md#planning-forecast) through partial intervals, phase transitions, same-phase restarts, expected delivery startup and pending commands. Use zero delivery while stopped. Link ordinary V5 command choices to exact forecast power integrals and local overlap fractions, including elapsed energy during a downward ramp. The compatibility search uses the same phase clock and reconciles each negotiated profile's ramp and quantity endpoint within its original budget. Validate source, stock, connection and converter limits at relevant subsegments. The separate chronological audit verifies power, energy and local overlap against the frozen evidence.
 
-A restricted EV prefix, predicted phase choice or approximate initialization can produce evidence only for its scope. Never reuse its bound as a global proof. Validate each feasible seed against the intended full execution contract before retaining it. Checked continuation seeds follow the last required work increment and prefer matching currently selected phase where feasible. For a large cold start with required work due late, a bounded continuation seed fixes EV commands over the full grid and uses the ordinary score with ESS routes available. Other continuation seeds may hold ESS idle. The primary model searches without the seed restrictions. Limits for local proof/seed attempts share the whole request deadline.
+A restricted EV prefix, predicted phase choice or approximate initialization can produce evidence only for its scope. Never reuse its bound as a global proof. Validate each feasible seed against the intended full execution contract before retaining it. Checked continuation seeds follow the last required work increment and prefer matching currently selected phase where feasible. For a large cold start with required work due late, a bounded continuation seed fixes EV commands over the full grid and uses the ordinary score with ESS routes available. When an idle-ESS continuation yields no checked candidate, retry its EV commands with ESS routes available within the same seed budget. The primary model searches without the seed restrictions. Limits for local proof/seed attempts share the whole request deadline.
 
 ## Search and outcomes
 
@@ -86,7 +86,7 @@ Check matrix feasibility, variable bounds/integrality, then independently check 
 
 ## Compatibility audit
 
-Use the [compatibility source and permission policy](ECONOMICS.md#v4-compatibility-policy) for the guarded legacy calculation. Use the current physical EV protocol and observed charger-readiness bounds in newly built snapshots. Preserve the old calculation-budget-plus-15-second hold only when replaying snapshots that actually recorded it. Keep the exact effective snapshot and candidate context for every comparison.
+Use the [compatibility source and permission policy](ECONOMICS.md#v4-compatibility-policy) for the guarded calculation. Its zero-delivery readiness prefix comes from the same frozen EV forecast as ordinary V5. Keep the exact effective snapshot and candidate context for every comparison.
 
 ### Causal grid purchase and optional capture
 

@@ -16,7 +16,7 @@ from . import __version__
 from .control import Actuator, Command, FakeActuator, FastControl, GuardedActuator
 from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, PeakPermission, Policy, Snapshot, daily_goals, instant, json_data
-from .publication import admit
+from .publication import admit, check_execution_context
 from .ev_progress import EVProgress, progress_warning
 from .required_work import capture_required_work, close_required_work, credit_required_work
 from .execution import freeze_execution
@@ -346,8 +346,7 @@ class Application:
         at = prepared.intervals[0].start
         charger = (self.actuator.goe_control.planning_state(at, self.observation)
                    if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control
-                   else {"phase": self.observation.ev_phases,
-                         "ready_at": (at + timedelta(seconds=30 if self.observation.ev_power_kw < .1 else 0)).isoformat()})
+                   else {"phase": self.observation.ev_phases})
         old = self.accepted if self.ev_valid and self.accepted and "flows" in self.accepted else None
         if self.controller.ev_task and self.controller.ev_task.get("completed"):
             old = None  # A completed task cannot reappear as frozen positive delivery after a stock correction.
@@ -681,16 +680,19 @@ class Application:
                 self.status = "superseded"
                 self.request_plan("superseded")
                 continue
-            effective = (
-                Snapshot.from_dict(result["effective_snapshot"])
-                if result.get("effective_snapshot")
-                else snapshot
-            )
-            if result.get("valid"):
-                retain_checked_fallback(result, self.accepted, effective)
-                result, errors = admit(effective, result, self.observation, self.now(), previous_plan=self.accepted)
-            else:
-                errors = [result.get("reason", "No incumbent")]
+            effective = snapshot
+            try:
+                if result.get("valid"):
+                    if result.get("effective_snapshot"):
+                        effective = Snapshot.from_dict(result["effective_snapshot"])
+                    check_execution_context(snapshot, effective, result)
+                    retain_checked_fallback(result, self.accepted, effective)
+                    result, errors = admit(effective, result, self.observation, self.now(),
+                                           previous_plan=self.accepted, original_snapshot=snapshot)
+                else:
+                    errors = [result.get("reason", "No incumbent")]
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                errors = [str(exc)]
             if monotonic() >= deadline:
                 await self.planning_overrun(snapshot, "Planning request expired during admission", result)
                 continue
@@ -767,6 +769,13 @@ class Application:
     ) -> bool:
         """Give restart authority only after observing the candidate archive in time."""
         request_id = self.planning_request_id
+        audited = effective or snapshot
+        try:
+            check_execution_context(snapshot, audited, result)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            self.status, self.error = "publication_rejected", str(exc)
+            self.finish_planning("error")
+            return False
 
         def current() -> bool:
             return request_id == self.planning_request_id and self.admission_current(snapshot, input_epoch)
@@ -795,7 +804,8 @@ class Application:
             self.request_plan("acceptance_authority_changed")
             return False
         at = self.now()
-        admitted, errors = admit(effective or snapshot, result, self.observation, at, previous_plan=self.accepted)
+        admitted, errors = admit(audited, result, self.observation, at, previous_plan=self.accepted,
+                                 original_snapshot=snapshot)
         if errors or not current():
             self.request_plan("acceptance_authority_changed")
             return False

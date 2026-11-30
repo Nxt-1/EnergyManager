@@ -12,7 +12,8 @@ import asyncio
 from .domain import Capabilities, Observation, Policy, instant
 from .live_peak import DirectPeak, LivePeak
 from .deadline_execution import DeadlineExecution, required_energy
-from .goe import GoEReadings, GoEControl, RESUME_DELAY_SECONDS
+from .ev_timing import CURRENT_STEP_SECONDS, RESTART_SETTLE_SECONDS
+from .goe import GoEReadings, GoEControl
 from .execution import requested_mode
 from .ess_delivery import EssDelivery
 from .ess_reserve import EssReserve
@@ -481,7 +482,7 @@ class FastControl:
             amps = 0
         observed_amps = math.ceil(max(0., o.ev_power_kw) * 1000 / (phases * c.voltage))
         ramp_steps = max(0, observed_amps - amps)
-        ramp_battery = sum(max(amps, observed_amps - step) * phases * c.voltage / 1000 * 5 / 3600
+        ramp_battery = sum(max(amps, observed_amps - step) * phases * c.voltage / 1000 * CURRENT_STEP_SECONDS / 3600
                            for step in range(1, ramp_steps)) * c.ev_efficiency
         quantity_limited = task_target is not None and ramp_battery > max(0., task_target - o.ev_kwh)
         if (amps and phases == o.ev_phases and o.ev_power_kw > amps * phases * c.voltage / 1000 + .01
@@ -782,7 +783,7 @@ class GuardedActuator:
                         and self.switched_at is not None and observation.at > self.switched_at):
                     self.phase = self.awaiting_phase
                     self.awaiting_phase = None
-                    self.resume_after = command.at + timedelta(seconds=RESUME_DELAY_SECONDS)
+                    self.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
                 else:
                     await self.write("select", "select_option", "force", "option", "1")
                     return
@@ -845,7 +846,7 @@ class GuardedActuator:
             if command.current_a and observation.connected:
                 if self.resume_after is None and observation.ev_power_kw < .1 and (self.last is None or not self.last[0]):
                     await self.write("select", "select_option", "force", "option", "1")
-                    self.resume_after = command.at + timedelta(seconds=RESUME_DELAY_SECONDS)
+                    self.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
                 if self.resume_after is not None and command.at < self.resume_after:
                     self.charging_since = None
                     return
@@ -855,7 +856,7 @@ class GuardedActuator:
             else:
                 await self.write("select", "select_option", "force", "option", "1")
                 if self.resume_after is None or observation.ev_power_kw >= .1:
-                    self.resume_after = command.at + timedelta(seconds=RESUME_DELAY_SECONDS)
+                    self.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
             self.last, self.failures = target, 0
         except StaleDispatch:
             self.last = None

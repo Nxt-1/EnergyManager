@@ -1,3 +1,8 @@
+## 5.0.4 - Shared EV forecast timing
+
+- Use one EV timing forecast for V5, manual completion and advisory, and guarded planning. Forecast 95 seconds for a fresh phase change and 35 seconds from a same-phase start request to measured delivery after restart settling.
+- Require a fresh accepted plan after upgrading from EV execution protocols 1 or 2. Live acknowledgement, measured-delivery and watchdog rules continue to govern charging.
+
 ## 5.0.3 - Calendar proxy port and log privacy
 
 - Offer an optional host-port mapping for the calendar proxy on container port 8099. The mapping is disabled by default and Supervisor ingress remains available.

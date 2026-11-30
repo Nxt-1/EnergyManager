@@ -75,6 +75,8 @@ def result_for(snapshot, flows):
     return {
         "id": "synthetic-plan",
         "snapshot_id": snapshot.id,
+        "input_digest": snapshot.digest,
+        "execution": snapshot.execution,
         "revision": snapshot.revision,
         "valid": True,
         "status": "SYNTHETIC",

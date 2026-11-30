@@ -13,7 +13,12 @@ from copy import deepcopy
 
 from .domain import PeakPermission, Snapshot, json_data, instant, encode
 from .charging_timing import ChargingTiming
-from .execution import execution_identity, execution_protocol, freeze_execution, phase_switch_seconds
+from .ev_timing import (
+    CURRENT_READBACK_SECONDS, CURRENT_STEP_SECONDS, PHASE_START_DELIVERY_SECONDS, PHASE_STOP_SECONDS,
+    PHASE_SWITCH_SECONDS, RESTART_SETTLE_SECONDS, SAME_PHASE_START_DELIVERY_SECONDS, SELECTOR_READY_SECONDS,
+    STOP_CONFIRM_SECONDS, execution_protocol,
+)
+from .execution import execution_identity, freeze_execution
 from .execution import transition_trace, transition_power
 from .ev_path import continued_service_path
 from .charging_candidates import fixed_grid_reference, reachable_deadline_bounds
@@ -502,6 +507,7 @@ class Planner:
         return result
 
     def plan(self, snapshot: Snapshot) -> dict[str, Any]:
+        execution_protocol(snapshot)
         manual = (snapshot.observation.ev_progress or {}).get("manual") or {}
         if (manual.get("enabled") and manual.get("status") == "active" and snapshot.observation.ev_state_known
                 and snapshot.observation.ev_kwh < manual["limit_kwh"] - TOL):
@@ -530,7 +536,7 @@ class Planner:
         execution = snapshot.execution or {}
         legacy = snapshot
         if execution.get("carry_ev_acknowledgements"):
-            legacy = freeze_execution(snapshot, None, execution["charger"])
+            legacy = freeze_execution(snapshot, None, execution["charger"], guarded_prefix=True)
             legacy = replace(legacy, execution={**(legacy.execution or {}), "running_task": execution.get("running_task")})
         compatibility = Planner(self.progress, wall_deadline=self.deadline)
         compatibility.deadline = self.deadline
@@ -559,6 +565,7 @@ class Planner:
 
     def plan_joint(self, snapshot: Snapshot) -> dict[str, Any]:
         """Run the calibrated joint objective on the full physical planning horizon."""
+        execution_protocol(snapshot)
         self.started = monotonic()
         budget = min(snapshot.policy.planning_budget_seconds, self.budget_seconds or float("inf"), 120.)
         self.deadline = min(self.started + budget, self.wall_deadline or float("inf"))
@@ -640,15 +647,19 @@ class Planner:
             seed_seconds = min(seed_limit, remaining * .255)
             seed_cutoff = min(monotonic() + seed_seconds, self.deadline - finalization_seconds)
             continued = continued_service_path(snapshot) if not recovery else None
-            attempts: list[tuple[str, list[tuple[int, int]] | None]] = []
+            attempts: list[tuple[str, list[tuple[int, int]] | None, bool]] = []
             if continued:
-                attempts.append(("joint_continued_service_seed", continued))
+                attempts.append(("joint_continued_service_seed", continued, not late_service_seed))
+                if not late_service_seed:
+                    # Preserve the quantized EV path when the idle ESS restriction
+                    # prevents a joint allocation within the physical source limits.
+                    attempts.append(("joint_continued_service_seed_with_ess", continued, False))
             if not late_service_seed:
-                attempts.append(("joint_feasibility_seed", None))
-            for name, commands in attempts:
+                attempts.append(("joint_feasibility_seed", None, False))
+            for name, commands, idle_ess in attempts:
                 seed_started = monotonic()
-                idle_ess = commands is not None and not late_service_seed
-                seed_deadline = min(seed_cutoff, seed_started + 8.) if idle_ess else seed_cutoff
+                bounded_path = commands is not None and not late_service_seed
+                seed_deadline = min(seed_cutoff, seed_started + 8.) if bounded_path else seed_cutoff
                 if seed_deadline - seed_started <= .1:
                     break
                 if self.progress:
@@ -859,6 +870,7 @@ class Planner:
         return base
 
     def calculate(self, snapshot: Snapshot) -> dict[str, Any]:
+        execution_protocol(snapshot)
         self.started = monotonic()
         self.deadline = self.started + min(snapshot.policy.planning_budget_seconds,self.budget_seconds if self.budget_seconds is not None else snapshot.policy.planning_budget_seconds)
         if self.wall_deadline is not None:
@@ -1560,7 +1572,7 @@ class Planner:
         output["coherent_candidate"] = self.coherent_scope
         output["deadline_guard"] = deadline_guard
         output["reference_fingerprint"] = sha256(encode(reference["flows"]).encode()).hexdigest()
-        output["status"] = ("Transition candidate checked" if execution_protocol(s) == 2
+        output["status"] = ("Transition candidate checked" if s.execution is not None
                             and output.get("execution_transition", {}).get("has_transitions")
                             else planning_status)
         output["minimum_grid_certified"] = source_certificate
@@ -1837,20 +1849,28 @@ class Planner:
             output["reference_flows"] = reference["flows"]
         if s.execution is not None:
             endpoints = flows["ev_energy"] if reference is not None else None
-            trace = transition_trace(s, flows["amps_one"], flows["amps_three"], endpoints, continuous_off=reference is None)
-            powers = transition_power(s, flows["amps_one"], flows["amps_three"], endpoints, continuous_off=reference is None)
+            trace = transition_trace(s, flows["amps_one"], flows["amps_three"], endpoints)
+            powers = transition_power(s, flows["amps_one"], flows["amps_three"], endpoints)
             output["execution_transition"] = {
                 "protocol": execution_protocol(s),
-                "kind": "historical_calculation_replay" if execution_protocol(s) == 1 else "calculated_transition_forecast",
+                "kind": "calculated_transition_forecast",
                 "measured": False,
                 "input_digest": s.digest, "trace_digest": sha256(encode(trace).encode()).hexdigest(),
                 "has_transitions": any(len(segments) > 1 for segments in trace),
                 "interval_peak_kw": [peak for _, peak in powers],
                 "scope": "fixed requested profile; joint source/stock/peak allocation, independently audited",
-                "assumptions": {"downward_acknowledgement_seconds": 5, "phase_forecast_seconds": 180,
-                                "quantity_endpoint": "existing task quantity; measured counter stops live execution"}
-                    if execution_protocol(s) == 2 else {"phase_forecast_seconds": phase_switch_seconds(s),
-                        "current_changes": "historical instantaneous slot arithmetic; audit only, no live authority"},
+                "assumptions": {
+                    "phase_forecast_seconds": PHASE_SWITCH_SECONDS,
+                    "phase_stop_seconds": PHASE_STOP_SECONDS,
+                    "same_phase_settle_seconds": RESTART_SETTLE_SECONDS,
+                    "minimum_downward_step_seconds": CURRENT_STEP_SECONDS,
+                    "stop_confirmation_seconds": STOP_CONFIRM_SECONDS,
+                    "selector_readiness_seconds": SELECTOR_READY_SECONDS,
+                    "pending_current_readback_seconds": CURRENT_READBACK_SECONDS,
+                    "phase_start_delivery_seconds": PHASE_START_DELIVERY_SECONDS,
+                    "same_phase_start_delivery_seconds": SAME_PHASE_START_DELIVERY_SECONDS,
+                    "quantity_endpoint": "existing task quantity; measured counter stops live execution",
+                },
             }
         output["execution_id"] = execution_identity(output)
         return output

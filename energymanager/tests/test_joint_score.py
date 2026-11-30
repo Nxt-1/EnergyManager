@@ -118,6 +118,35 @@ def test_late_required_service_seed_survives_unresolved_primary(monkeypatch):
     assert not errors, errors
 
 
+def test_early_continuation_can_use_ess_when_idle_seed_is_infeasible(monkeypatch):
+    snapshot = tiny(hours=56, house=.2, ess=7.)
+    intervals = tuple(replace(i, available=t < 12, house_kw=5. if t == 20 else i.house_kw)
+                      for t, i in enumerate(snapshot.intervals))
+    goal = Goal("early", "SYNTHETIC early charge", intervals[11].end, 40.5)
+    snapshot = replace(snapshot, intervals=intervals, goals=(goal,),
+                       observation=replace(snapshot.observation, monthly_peak_kw=4.),
+                       capabilities=replace(snapshot.capabilities, grid_connection_kw=4.))
+    snapshot = freeze_execution(snapshot, None, {"phase": 1})
+    checked = []
+    run = JointModel.run
+
+    def interrupted_primary(model, seconds, **kwargs):
+        if kwargs.get("on_candidate") is None:
+            return run(model, seconds, **kwargs)
+        assert kwargs["partial_warm"]
+        return {"feasible": False, "status": "Time limit reached", "bound": None, "gap": None}
+
+    monkeypatch.setattr(JointModel, "run", interrupted_primary)
+    plan = Planner(on_checked=checked.append).plan_default(snapshot)
+    assert plan["valid"], plan.get("reason")
+    stages = {stage["name"]: stage for stage in plan["stages"]}
+    assert stages["joint_continued_service_seed"]["status"] == "Infeasible"
+    assert stages["joint_continued_service_seed_with_ess"]["feasible"]
+    assert checked[0]["validation"]["scope"] == "joint_feasibility_seed"
+    assert plan["flows"]["solar_dis_house"][20] >= 1. - 1e-6
+    assert not validate(snapshot, plan["flows"], joint_routes=True, exact_ev=True)
+
+
 def test_interruptions_count_resume_once_and_do_not_penalize_a_phase_change():
     snapshot = tiny(hours=.5, ev=24.)
     model = JointModel(snapshot, optional=True)
@@ -190,8 +219,7 @@ def test_phase_wait_event_audit_charges_later_than_interval_endpoint_approximati
     assert result["valid"], result.get("reason")
     weighted = result["joint_objective"]
     assert weighted["readiness_reward_eur"] == pytest.approx(.0005)
-    assert weighted["event_readiness_reward_eur"] < .00021
-    assert weighted["event_readiness_reward_eur"] > 0.
+    assert .0004 < weighted["event_readiness_reward_eur"] < weighted["readiness_reward_eur"]
 
 @pytest.mark.parametrize("connection_kw, feasible", [(8., True), (3.5, False)])
 def test_primary_path_carries_the_ramp_clock_and_limits_peak_power(connection_kw, feasible):
@@ -237,23 +265,24 @@ def test_primary_phase_change_carries_continuous_stop_time(confirmed):
     charger = {"phase": 1, "ready_at": at.isoformat(), "current_a": 6}
     if confirmed:
         charger["stopped_since"] = (at - timedelta(seconds=55)).isoformat()
-    snapshot = freeze_execution(snapshot, None, charger)
+    snapshot = freeze_execution(snapshot, None, charger, carry_ev_acknowledgements=True)
     model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=monotonic() + 3)
     for t, column in enumerate(model.linear.variables["amps_three"]):
         model.linear.lower[column] = model.linear.upper[column] = 6. if t == len(points) - 2 else 0.
     result = model.run(2., objective=JointScore(model).coefficients)
     assert result["feasible"], result["status"]
     flows = result["flows"]
-    assert flows["grid_ev"][-1] == pytest.approx(3 * 6 * .23 * 25 / 120)
+    delivering = 83 if confirmed else 88
+    assert flows["grid_ev"][-1] == pytest.approx(3 * 6 * .23 * delivering / 120)
     assert not validate(snapshot, flows, joint_routes=True, exact_ev=True)
 
 
 @pytest.mark.parametrize(("seconds", "modes", "pending", "delivering_seconds"), [
-    ([45, 120], [3, 1], None, 120),  # Replaced before the old selector is sent.
-    ([100, 8, 120], [3, 0, 1], None, 18),  # OFF cancels restart but the sent selector reconciles.
-    ([120], [1], ("phase", 2, 20), 20),  # Reverse the in-flight change only after readback.
-    ([120], [3], ("phase", 2, 20), 50),  # Continue the in-flight change without renewing waits.
-    ([120], [1], ("force", 2, 10), 70),  # Charge starts after the remaining force ACK and startup.
+    ([45, 120], [3, 1], None, 85),  # Replaced before the old selector is sent.
+    ([64, 8, 120], [3, 0, 1], None, 88),  # OFF cancels restart but the sent selector reconciles.
+    ([120], [1], ("phase", 2, 20), 86),  # Reverse the in-flight change only after readback.
+    ([120], [3], ("phase", 2, 20), 88),  # Continue the in-flight change without renewing waits.
+    ([120], [1], ("force", 2, 10), 95),  # The response forecast includes the pending start ACK.
 ])
 def test_primary_phase_and_force_acknowledgements_follow_new_intent(seconds, modes, pending, delivering_seconds):
     snapshot = tiny(hours=.25, house=0., ev=20., ess=2.8)
@@ -271,7 +300,6 @@ def test_primary_phase_and_force_acknowledgements_follow_new_intent(seconds, mod
     if pending:
         key, value, age = pending
         charger["pending"] = {key: {"value": value, "requested_at": (at - timedelta(seconds=age)).isoformat()}}
-        charger["ready_at"] = (at + timedelta(seconds=90)).isoformat()
         if key == "phase":
             charger["phase"] = 3
             charger["stopped_since"] = (at - timedelta(seconds=80)).isoformat()
@@ -418,6 +446,7 @@ def reserve_case(*, mandatory_first: bool, solar: bool):
                       for index, (left, right) in enumerate(zip(points, points[1:])))
     deadline = points[1] if mandatory_first else points[-1]
     snapshot = replace(snapshot, intervals=intervals,
+                       observation=replace(snapshot.observation, ev_power_kw=1.38),
                        capabilities=replace(snapshot.capabilities, phases=(1,), grid_connection_kw=2.5),
                        goals=(Goal("due", "SYNTHETIC competing EV", deadline, 20.1 / 60 * 100),))
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": start.isoformat()})

@@ -4,16 +4,18 @@ import asyncio
 from dataclasses import replace
 from datetime import timedelta
 import json
+from time import monotonic
 
 import pytest
 
 from energymanager.configuration import configured_application, create_configuration_if_missing
 from energymanager.control import GuardedActuator
-from energymanager.domain import Goal
+from energymanager.domain import Goal, json_data
 from energymanager.ev_faults import EVFaults
 from energymanager.hardware import HardwareControl
 from energymanager.execution import freeze_execution
 from energymanager.planner import Planner
+from energymanager.plan_recovery import PlanRecovery
 from energymanager.publication import admit
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
 from energymanager.store import Store
@@ -53,7 +55,7 @@ class RecoveryFixture:
                                   withdrawal_kwh=.1 if travel and t == 0 else 0)
                           for t, i in enumerate(base.intervals))
         self.snapshot = replace(base, policy=policy, capabilities=source_app.snapshot.capabilities,
-                                observation=replace(base.observation, at=base.observation.at + shift),
+                                observation=replace(base.observation, at=base.observation.at + shift, ev_power_kw=1.38),
                                 forecast_at=base.forecast_at + shift, intervals=intervals,
                                 goals=(Goal("goal", "SYNTHETIC charge", intervals[-1].end, 40.15 if v5 else 41.8 if travel else 42),))
         source_app.policy = policy
@@ -61,9 +63,8 @@ class RecoveryFixture:
         store.put("goals", source_app.goals)
         rates = [1.38 if i.start < self.snapshot.observation.at + timedelta(hours=1) else 0
                  for i in intervals]
+        self.snapshot = freeze_execution(self.snapshot, None, {"phase": 1}, carry_ev_acknowledgements=v5)
         if v5:
-            start = self.snapshot.intervals[0].start
-            self.snapshot = freeze_execution(self.snapshot, None, {"phase": 1, "ready_at": start.isoformat()})
             plan = Planner(budget_seconds=4.).plan_joint(self.snapshot)
             assert plan["valid"], plan.get("reason")
         else:
@@ -72,6 +73,11 @@ class RecoveryFixture:
         live = replace(self.snapshot.observation, at=self.charger.at)
         self.plan, errors = admit(self.snapshot, plan, live, self.charger.at)
         assert not errors, errors
+        if v5:
+            store.record(self.snapshot, {**self.plan, "id": "synthetic-candidate", "candidate_for": self.plan["id"]},
+                         "adoption_candidate")
+            self.plan["activation"] = {"candidate_id": "synthetic-candidate", "request_id": "synthetic-request",
+                                       "authorized_at": self.plan["admission"]["at"]}
         source_app.plan_recovery.stamp(self.plan)
         store.record(self.snapshot, self.plan, "accepted")
         store.close()
@@ -117,6 +123,34 @@ async def test_restart_restores_admitted_v5_protocol_and_source_certificate(tmp_
         assert app.accepted == fixture.plan and app.ess_valid
     finally:
         await fixture.close()
+
+
+@pytest.mark.parametrize(("protocol", "seconds"), [(1, 130.), (2, 180.), (99, 95.)])
+async def test_retired_original_archive_is_ineligible_even_with_a_current_effective_snapshot(tmp_path, protocol, seconds):
+    f = RecoveryFixture(tmp_path)
+    obsolete = replace(f.snapshot, execution={**f.snapshot.execution, "protocol": protocol, "phase_switch_seconds": seconds})
+    saved = {**f.plan, "id": "synthetic-obsolete", "input_digest": obsolete.digest,
+             "effective_snapshot": json_data(f.snapshot)}
+    saved["execution_context"] = {**f.plan["execution_context"], "result_digest": PlanRecovery.digest(
+        {key: value for key, value in saved.items() if key != "execution_context"})}
+    store = Store(f.database)
+    store.record(obsolete, saved, "accepted")
+    store.close()
+    app = f.restart()
+    try:
+        app.actuator.enabled = True
+        assert not app.plan_recovery.attempt() and app.plan_recovery.state == "incompatible"
+        assert "fresh plan is required" in app.plan_recovery.reason
+        assert not app.ev_valid and not app.ess_valid and not f.charger.calls
+        assert app.store.decision(saved["id"])["digest"] == obsolete.digest
+
+        fresh = replace(f.snapshot, revision=app.revision, id="synthetic-fresh")
+        candidate = {**result_for(fresh, f.plan["flows"]), "id": "synthetic-replacement"}
+        assert await app.record_admission(fresh, candidate, monotonic() + 5, None)
+        assert app.store.get("accepted")["id"] == candidate["id"]
+        assert app.store.decision(saved["id"])["digest"] == obsolete.digest
+    finally:
+        await f.close()
 
 
 async def test_restart_resumes_before_a_blocked_optimizer_and_shutdown_still_stops(tmp_path, monkeypatch):

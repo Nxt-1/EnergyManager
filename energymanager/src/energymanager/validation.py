@@ -10,7 +10,8 @@ from zoneinfo import ZoneInfo
 import math
 
 from .domain import Snapshot, instant
-from .execution import CURRENT_STEP_SECONDS, RESTART_SECONDS, execution_protocol, initial_ev_phase_clock, phase_switch_seconds
+from .ev_timing import CURRENT_STEP_SECONDS, execution_protocol, initial_ev_phase_clock
+from .execution import pending_current_readback
 from .appliance_plan import resolved_power, selected_start
 
 TOL = 2e-5
@@ -79,7 +80,7 @@ def validate(
 ) -> list[str]:
     c, p, o = s.capabilities, s.policy, s.observation
     try:
-        protocol = execution_protocol(s)
+        execution_protocol(s)
         dishwasher = resolved_power(s,flows)
     except (ValueError, KeyError, TypeError) as exc:
         return [str(exc)]
@@ -146,20 +147,18 @@ def validate(
     goal_indices = {g.deadline: s.checkpoint_index(g.deadline) for g in s.goals}
     grid_total = 0.0
     meter_ceilings = s.metered_ev_ceilings_kwh() if joint_routes else []
-    phase_clock = initial_ev_phase_clock(s) if exact_ev else None
-    execution_phase = phase_clock.phase if phase_clock else s.execution["initial_phase"] if s.execution else o.ev_phases
-    execution_on = o.ev_power_kw > .1
-    execution_waits: list[tuple[datetime, datetime]] = []
-    initial_current = ((s.execution or {}).get("charger") or {}).get("current_a")
+    phase_clock = initial_ev_phase_clock(s) if s.execution is not None else None
+    execution_phase = phase_clock.phase if phase_clock else o.ev_phases
+    charger = (s.execution or {}).get("charger") or {}
+    initial_current = charger.get("current_a")
     ramp_current = int(initial_current if initial_current is not None else
                        round(max(0., o.ev_power_kw) * 1000 / (c.voltage * execution_phase)))
-    ramp_on = execution_on
-    charger = (s.execution or {}).get("charger") or {}
+    ramp_on = o.ev_power_kw >= .1
     downward_at = instant(charger["last_downward_at"]) if charger.get("last_downward_at") else None
-    pending_current = (charger.get("pending") or {}).get("current")
-    if pending_current and ramp_on:
-        ramp_current = max(ramp_current, int(pending_current["value"]))
-        downward_at = s.intervals[0].start
+    readback_at, pending_current = pending_current_readback(s)
+    if ramp_on and readback_at and pending_current is not None and pending_current < ramp_current:
+        downward_at = max(downward_at or s.intervals[0].start - timedelta(seconds=CURRENT_STEP_SECONDS),
+                          readback_at - timedelta(seconds=CURRENT_STEP_SECONDS))
     quantity_area: float | None = None
     quarters: dict[datetime, list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
     for t, interval in enumerate(s.intervals):
@@ -264,80 +263,71 @@ def validate(
                   f"EV requested mode/current {t}")
             on = amps1 + amps3 > TOL
             phase = 3 if amps3 > TOL else 1 if on else execution_phase
-            wait = 0.0
+            assert phase_clock is not None
             seconds = (interval.end - interval.start).total_seconds()
-            if phase_clock is not None:
-                phase_clock, wait = phase_clock.advance(phase if on else 0, seconds)
-                execution_waits = [(interval.start, interval.start + timedelta(seconds=min(wait, seconds)))] if wait else []
-            elif on and phase != execution_phase:
-                wait = phase_switch_seconds(s)
-            elif on and not execution_on:
-                prior_off = s.intervals[t - 1].hours * 3600 if t else RESTART_SECONDS
-                wait = max(0, RESTART_SECONDS - prior_off)
-            if wait and phase_clock is None:
-                check(not execution_waits or interval.start >= execution_waits[-1][1],
-                      f"Overlapping EV transitions {t}")
-                execution_waits.append((interval.start, interval.start + timedelta(seconds=wait)))
-            lost = sum(max(0.0, (min(interval.end, end) - max(interval.start, start)).total_seconds())
-                       for start, end in execution_waits if end > interval.start)
-            fraction = max(0.0, 1 - lost / (interval.hours * 3600))
-            check(not lost or on, f"EV transition request interrupted before readiness {t}")
-            execution_phase, execution_on = phase, on
-            expected_power *= fraction
-            if protocol != 1:
-                if not exact_ev and on and (t == 0 or flows["one"][t - 1] + flows["three"][t - 1] < .5):
-                    end = t + 1
-                    while end < n and flows["one"][end] + flows["three"][end] > .5:
-                        end += 1
-                    quantity_area = max(0., flows["ev_energy"][end] - flows["ev_energy"][t]
-                                        + sum(i.withdrawal_kwh for i in s.intervals[t:end])) / c.ev_efficiency * 3600
-                # Independent chronological integration, including ramps crossing interval boundaries.
-                cursor, area, highest = interval.start, 0.0, 0.0
-                ramp_segments = []
-                ramp_target = round(amps3 if phase == 3 else amps1)
-                while cursor < interval.end:
-                    wait_end = max((end for start, end in execution_waits if start <= cursor < end), default=cursor)
-                    if not on or wait_end > cursor or quantity_area is not None and quantity_area <= 1e-8:
-                        ramp_on = False
-                        until = min(wait_end, interval.end) if wait_end > cursor else interval.end
-                        ramp_segments.append((until, area))
-                        cursor = until
-                        continue
+            phase_clock, wait = phase_clock.advance(phase if on else 0, seconds)
+            delivery_at = interval.start + timedelta(seconds=min(wait, seconds))
+            execution_phase = phase
+            if not exact_ev and on and (t == 0 or flows["one"][t - 1] + flows["three"][t - 1] < .5):
+                end = t + 1
+                while end < n and flows["one"][end] + flows["three"][end] > .5:
+                    end += 1
+                quantity_area = max(0., flows["ev_energy"][end] - flows["ev_energy"][t]
+                                    + sum(i.withdrawal_kwh for i in s.intervals[t:end])) / c.ev_efficiency * 3600
+            # Independent chronological integration, including ramps crossing interval boundaries.
+            cursor, area, highest = interval.start, 0.0, 0.0
+            ramp_segments = []
+            ramp_target = round(amps3 if phase == 3 else amps1)
+            while cursor < interval.end:
+                wait_end = max(delivery_at, cursor)
+                if not on or wait_end > cursor or quantity_area is not None and quantity_area <= 1e-8:
+                    ramp_on = False
+                    until = min(wait_end, interval.end) if wait_end > cursor else interval.end
+                    ramp_segments.append((until, area))
+                    cursor = until
+                    continue
+                if readback_at is not None and cursor >= readback_at:
+                    if ramp_on and pending_current is not None:
+                        ramp_current = pending_current
+                    readback_at = None
+                if ramp_on and readback_at is not None:
+                    next_event = min(interval.end, readback_at)
+                else:
                     if not ramp_on or ramp_target >= ramp_current:
                         ramp_current = ramp_target
                     elif downward_at is None or (cursor - downward_at).total_seconds() >= CURRENT_STEP_SECONDS:
                         ramp_current -= 1
                         downward_at = cursor
-                    ramp_on = True
                     next_event = interval.end
                     if ramp_current > ramp_target and downward_at is not None:
                         next_event = min(next_event, downward_at + timedelta(seconds=CURRENT_STEP_SECONDS))
-                    power = ramp_current * phase * c.voltage / 1000
-                    if quantity_area is not None:
-                        next_event = min(next_event, cursor + timedelta(seconds=quantity_area / power))
-                        used = power * (next_event - cursor).total_seconds()
-                        quantity_area = max(0., quantity_area - used)
-                        if (next_event - cursor).total_seconds() <= 1e-6:
-                            quantity_area = 0.
-                            continue
-                    area += power * (next_event - cursor).total_seconds()
-                    ramp_segments.append((next_event, area))
-                    highest = max(highest, power)
-                    cursor = next_event
-                expected_power = area / (interval.hours * 3600)
-                fraction = expected_power / highest if highest > TOL else 0.0
-                for point, delivered in ramp_segments[:-1]:
-                    elapsed = (point - interval.start).total_seconds() / 3600
-                    ev_hours = delivered / expected_power / 3600 if expected_power > TOL else 0.
-                    solar_at = f["ess_solar"] + elapsed * (f["dc_store"] * c.dc_efficiency
-                        + f["pv_store"] * c.ac_charge_efficiency - (f["solar_dis_house"] + solar_export) / c.ac_discharge_efficiency)
-                    solar_at -= ev_hours * f["solar_dis_ev"] / c.ac_discharge_efficiency
-                    grid_at = f["ess_grid"] + elapsed * (f["grid_store"] * c.ac_charge_efficiency
-                        - (f["grid_dis_house"] + grid_export) / c.ac_discharge_efficiency)
-                    grid_at -= ev_hours * grid_to_ev / c.ac_discharge_efficiency
-                    check(solar_at >= -TOL and grid_at >= -TOL
-                          and solar_at + grid_at <= c.ess_capacity_kwh - s.ess_stock_origin_kwh + TOL,
-                          f"EV transition event stock {t}")
+                ramp_on = True
+                power = ramp_current * phase * c.voltage / 1000
+                if quantity_area is not None and power > 0.:
+                    next_event = min(next_event, cursor + timedelta(seconds=quantity_area / power))
+                    used = power * (next_event - cursor).total_seconds()
+                    quantity_area = max(0., quantity_area - used)
+                    if (next_event - cursor).total_seconds() <= 1e-6:
+                        quantity_area = 0.
+                        continue
+                area += power * (next_event - cursor).total_seconds()
+                ramp_segments.append((next_event, area))
+                highest = max(highest, power)
+                cursor = next_event
+            expected_power = area / (interval.hours * 3600)
+            fraction = expected_power / highest if highest > TOL else 0.0
+            for point, delivered in ramp_segments[:-1]:
+                elapsed = (point - interval.start).total_seconds() / 3600
+                ev_hours = delivered / expected_power / 3600 if expected_power > TOL else 0.
+                solar_at = f["ess_solar"] + elapsed * (f["dc_store"] * c.dc_efficiency
+                    + f["pv_store"] * c.ac_charge_efficiency - (f["solar_dis_house"] + solar_export) / c.ac_discharge_efficiency)
+                solar_at -= ev_hours * f["solar_dis_ev"] / c.ac_discharge_efficiency
+                grid_at = f["ess_grid"] + elapsed * (f["grid_store"] * c.ac_charge_efficiency
+                    - (f["grid_dis_house"] + grid_export) / c.ac_discharge_efficiency)
+                grid_at -= ev_hours * grid_to_ev / c.ac_discharge_efficiency
+                check(solar_at >= -TOL and grid_at >= -TOL
+                      and solar_at + grid_at <= c.ess_capacity_kwh - s.ess_stock_origin_kwh + TOL,
+                      f"EV transition event stock {t}")
             commitment = s.ev_commitment(t)
             if commitment is not None:
                 expected_kw, expected_phase = commitment

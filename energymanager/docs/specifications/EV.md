@@ -70,9 +70,15 @@ Use a desired OFF or fixed-phase integer-current target, scoped by connection ep
 
 A one-time manual phase action through either dashboard accepts only a fixed phase and retains the plan's power, source, peak and quantity limits. If minimum lawful power in that phase would exceed scope, allow stop/preparation only. Original-plan ticks do not cancel a still-authorized preparation. An accepted successor owns the current target even within the same revision. Compatible current intent may continue without resetting clocks. Conflicting phase or OFF supersedes.
 
-### Execution protocols for planning and replay
+### Planning forecast
 
-Use current protocol 2 for newly frozen execution, including when the prior accepted plan used an older protocol. Model the known charger state and elapsed progress. Protocol-2 forecast phase allowances are stop acknowledgement 30 s, continuous stop 60 s, selector acknowledgement 30 s, start acknowledgement 30 s and anticipated delivery startup 30 s (180 s total). They are planning allowances, distinct from live timing gates. Credit no delivery during forecast stopped time and integrate legal live reductions. Preserve protocol 1's original 130 s arithmetic for historical audit, without deriving new authority from that evidence. Unknown explicit protocol versions fail. Numeric repairs and specialized witnesses in compatible routes retain their original scope.
+Requirement: ARCH-037
+
+Freeze protocol 3 for all routes from measured delivery, acknowledged settings, continuous stop, restart settling, selector readiness and pending writes. Low power alone supplies no dwell credit.
+
+Forecast 95 s for a fresh phase change at 6 A: 3 s for stop confirmation, 60 s confirmed stopped, 2 s for selector confirmation and readiness, and 30 s from start request through measured delivery. Allow 5 s for needed stopped 6 A preparation, overlapping dwell. A same-phase start forecasts 35 s through measured delivery after remaining restart settling. See [retained evidence](../VERIFICATION.md#ford-puma-and-go-e-evidence).
+
+Credit elapsed response time from its matching stage. Re-estimate overdue pending operations and reset stale stop credit. Reconcile sent selector writes through replacement or OFF. Forecast zero EV delivery while stopped. Live gates and [fault watchdogs](#charging-supervision-and-incident-recovery) use actual evidence.
 
 ## EV-specific hands-off control
 

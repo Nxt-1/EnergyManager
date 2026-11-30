@@ -222,6 +222,7 @@ async def test_checked_running_replacement_handover_preserves_actual_fake_charge
     assert not fixture.actuator.delivery_fault
     if pending:
         assert 'force' in acknowledgement
+    s = freeze_execution(replace(s, execution=None), old, fixture.actuator.goe_control.planning_state(fixture.at, s.observation))
     fixture.calls.clear()
     result=Planner().plan(s)
     assert result['valid']

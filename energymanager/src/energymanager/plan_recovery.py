@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 from .control import GuardedActuator
 from .domain import Snapshot, encode, json_data
-from .execution import execution_protocol
+from .publication import check_execution_context
 from .validation import validate
 from .store import StorageUnavailable
 
@@ -117,15 +117,17 @@ class PlanRecovery:
             raise ValueError("Saved plan does not match its original input snapshot")
         original = Snapshot.from_dict(decision["snapshot"])
         source = Snapshot.from_dict(self.plan["effective_snapshot"]) if self.plan.get("effective_snapshot") else original
-        execution_protocol(source)  # Unsupported archived formats cannot silently regain runtime authority.
-        if self.plan.get("planning_model") == "v5_joint":
-            if (source.execution or {}).get("carry_ev_acknowledgements"):
-                activation = self.plan.get("activation") or {}
-                if not (activation.get("candidate_id") and activation.get("request_id")
-                        and activation.get("authorized_at") == self.plan["admission"].get("at")):
-                    raise ValueError("Saved V5 archive lacks explicit application activation authority")
-            if execution_protocol(source) != 2 or validate(source, self.plan["flows"], joint_routes=True, exact_ev=True):
-                raise ValueError("Saved V5 plan failed protocol and source validation")
+        check_execution_context(original, source, self.plan)
+        if source.execution is None:
+            raise ValueError("Saved plan lacks the current EV execution protocol. A fresh plan is required.")
+        joint = self.plan.get("planning_model") == "v5_joint"
+        if joint or self.plan.get("planning_route"):
+            activation = self.plan.get("activation") or {}
+            if not (activation.get("candidate_id") and activation.get("request_id")
+                    and activation.get("authorized_at") == self.plan["admission"].get("at")):
+                raise ValueError("Saved plan lacks explicit application activation authority")
+        if validate(source, self.plan["flows"], self.plan.get("service"), joint_routes=joint, exact_ev=joint):
+            raise ValueError("Saved plan failed source validation. A fresh plan is required.")
         return source
 
     def attempt(self) -> bool:

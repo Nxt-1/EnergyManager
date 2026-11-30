@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from .domain import Snapshot, instant, json_data
+from .ev_timing import execution_protocol
 from .reservations import reservations
 from .validation import TOL, validate
 
@@ -61,6 +62,8 @@ def validate_certificate(certificate: dict[str, Any]) -> list[str]:
     try:
         nominal = Snapshot.from_dict(certificate["nominal_context"])
         context = Snapshot.from_dict(certificate["context"])
+        if execution_protocol(nominal) != execution_protocol(context):
+            return ["Cautious deadline forecast protocol differs from its nominal input"]
         flows, scope, checkpoint = certificate["flows"], certificate["scope"], certificate["checkpoint"]
         errors = audit_deadline_context(nominal, context, flows, checkpoint,
                                         certificate.get("terminal_house_kwh", 0), certificate.get("service"))

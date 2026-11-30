@@ -9,7 +9,7 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from .domain import Snapshot, instant
-from .execution import CURRENT_STEP_SECONDS, EVPhaseClock, initial_ev_phase_clock
+from .ev_timing import CURRENT_STEP_SECONDS, EVPhaseClock, initial_ev_phase_clock
 from .required_work import required_envelope
 
 if TYPE_CHECKING:
@@ -21,6 +21,7 @@ class ChargerState:
     timing: EVPhaseClock
     delivering_a: int
     down_seconds: float = 0.
+    pending_current_a: int | None = None
 
 
 def advance(
@@ -35,6 +36,15 @@ def advance(
     current = state.delivering_a if state.delivering_a and not wait else target_a
     next_down = state.down_seconds
     area = peak = 0.
+    pending = state.pending_current_a if not wait else None
+    readback = state.timing.current_after
+    if pending is not None and readback:
+        elapsed = min(duration, readback)
+        area, peak = current * elapsed, float(current)
+        if readback >= duration:
+            return ChargerState(timing, pending if readback == duration else current,
+                                max(0., next_down - duration), pending if readback > duration else None), area, peak
+        current = pending
     while elapsed < duration:
         if target_a >= current:
             current = target_a
@@ -61,12 +71,11 @@ def initial_charger_state(s: Snapshot) -> ChargerState:
     start = s.intervals[0].start
     last_down = charger.get("last_downward_at")
     down = max(0., CURRENT_STEP_SECONDS - (start - instant(last_down)).total_seconds()) if last_down else 0.
-    active = o.ev_power_kw > .1
+    active = o.ev_power_kw >= .1 and timing.target == phase and not timing.delivery_after
     pending = (charger.get("pending") or {}).get("current")
-    if pending and active:
-        current = max(current, pending["value"])
-        down = CURRENT_STEP_SECONDS
-    return ChargerState(timing, int(current) if active else 0, down)
+    if pending and active and pending["value"] < current:
+        down = max(down, timing.current_after)
+    return ChargerState(timing, int(current) if active else 0, down, pending["value"] if pending and active else None)
 
 
 def continued_service_path(s: Snapshot) -> list[tuple[int, int]] | None:
@@ -178,7 +187,7 @@ def add_ev_path(
         shared_increases: dict[tuple[EVPhaseClock, float], list[ChargerState]] = defaultdict(list)
         for state in incoming:
             timing = state.timing
-            if timing.delivery_after or timing.selector:
+            if timing.delivery_after or timing.selector or state.pending_current_a is not None:
                 continue
             key = timing, state.down_seconds
             if targets[4 - timing.phase]:
