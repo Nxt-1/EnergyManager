@@ -2,7 +2,7 @@
 
 EnergyManager plans EV charging, household battery dispatch and supported appliance work for Home Assistant. It uses electricity prices, device and peak limits, forecasts and user requirements. The fast controller checks current evidence and authority independently of planning.
 
-The active application is [EnergyManager](energymanager/README.md). For installation and Settings, use the [Home Assistant app guide](energymanager/DOCS.md). The [native dashboard guide](energymanager-dashboard/README.md) covers the optional managed dashboard and its loader.
+The active application is [EnergyManager](energymanager/README.md). For installation and Settings, use the [Home Assistant app guide](energymanager/DOCS.md).
 
 ## Development
 
