@@ -11,10 +11,15 @@ workflow baseline. Publish that approved baseline on main within the user's exis
 publishing authorization, then branch from it; keep separate pending design drafts out
 of the baseline. Existing branches reconcile the latest shared records before integration.
 
-For a registered pair, verify the destination chat ID/host before messaging. Link the
-task and record durable answers in the appropriate maintained contract/decision, with
-current ownership or blockers in WORK_STATE.md. New behavior or expanded scope returns
-to the user. Continue independent authorized work while awaiting a reply.
+For project coordination, message another chat only when the assigned work is complete
+or when a question needs that chat's answer to proceed. This applies in both directions.
+Verify the registered destination chat ID/host and link the task. Record routine progress
+and CI run links in the existing checkpoint. The implementation chat owns verification,
+integration and authorized publication, including waiting for remote checks. The
+architecture chat can answer a question and end its turn. Record durable answers in
+the maintained contract or decision and current ownership or blockers in WORK_STATE.md.
+New behavior or expanded scope returns to the user. Continue independent authorized work
+while awaiting a reply.
 
 ### Task-specific implementation chats
 
@@ -249,18 +254,25 @@ large fixture as a routine check for unrelated changes.
 [CI](../../.github/workflows/ci.yml) and the
 [image-publication workflow](../../.github/workflows/publish.yml) define the current
 commands, checks and build targets. Use those sources rather than a copied test list.
-CI includes the configured and routed full-application fixtures, Python packages and
-container build. The publication workflow has its own checks; one passing workflow
-does not stand in for the other on the integrated release revision.
+CI runs the main checks and the two offline application fixtures in parallel. Before
+advancing main, verify the candidate CI and reconcile the current baseline. On a
+fast-forward push to main, CI reuses a successful run of the CI workflow from a branch
+push in this repository on the exact integrated SHA. If no eligible run exists, or if
+the lookup fails, main runs all checks on its own revision. A push resulting from a merge
+or rebase that changes the SHA therefore runs full CI unless that exact integrated SHA
+was already checked on a branch push. The `test` job reports the result of the full
+checks or links the reused run. Publication requires that job to pass. Verify the
+registry digest separately.
 
 Keep application releases ordered on main. Integrate earlier releases and reconcile
 latest shared documents and announced drafts before publication; preserve unrelated
 changes. For an authorized application release, keep `config.yaml`, `pyproject.toml`
 and `src/energymanager/__init__.py` version identities consistent and update CHANGELOG.md.
 The published image is `ghcr.io/nxt-1/energymanager:<version>` for amd64. A push to main
-changing `energymanager/config.yaml` triggers publication; workflow dispatch is also
-available. Inspect the workflow at the revision being released. Documentation-only
-changes do not require an application version bump or image release.
+changing `energymanager/config.yaml` requests publication. For a manual publication,
+dispatch CI on main with `publish` enabled. Inspect the workflow at the revision
+being released. Documentation-only changes require no application version bump or
+image release.
 
 Build locally with `--outdir` in an external run directory. Verify packaged runtime
 code/assets/defaults against the intended source, and import the built wheel from an
@@ -545,5 +557,5 @@ or `Status: Deferred` line near the top of each proposal. Keep removed-path refe
 as pinned Git links. The validator ignores external targets and fenced examples.
 
 Use `--help` for configurable word-count thresholds. Excess size is a warning.
-Use the documented source links for semantic review. CI and the configured image
-release workflow run the validator before the more expensive checks.
+Use the documented source links for semantic review. The main CI checks run the
+validator before the more expensive steps. Publication requires passing CI.
