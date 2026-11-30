@@ -15,11 +15,11 @@ For project coordination, message another chat only when the assigned work is co
 or when a question needs that chat's answer to proceed. This applies in both directions.
 Verify the registered destination chat ID/host and link the task. Record routine progress
 and CI run links in the existing checkpoint. The implementation chat owns verification,
-integration and authorized publication, including waiting for remote checks. The
-architecture chat can answer a question and end its turn. Record durable answers in
-the maintained contract or decision and current ownership or blockers in WORK_STATE.md.
-New behavior or expanded scope returns to the user. Continue independent authorized work
-while awaiting a reply.
+integration and authorized publication, subject to the external dependency rules in
+AGENTS.md. Neither chat waits for the other. Record durable answers in the maintained
+contract or decision and current ownership or blockers in WORK_STATE.md. New behavior
+or expanded scope returns to the user. Continue independent authorized work if useful;
+otherwise record the dependency and end the turn.
 
 ### Task-specific implementation chats
 
@@ -29,8 +29,9 @@ Automate these steps within the ordinary task flow; no recurring polling task is
 
 1. Create a fresh chat in the EnergyManager project and follow the existing isolation
    rules. Use the configured model/reasoning defaults unless the user specifies them.
-   Do not fork the old implementation history. If creation is pending, wait for that
-   creation rather than issue a duplicate request.
+   Do not fork the old implementation history. If creation is pending, record the
+   request and end the turn; do not issue a duplicate request. On resumption, confirm
+   the actual chat identity before registration.
 2. Name it **Implementation — [short task name]**. Include a release number only when
    assigned; the task, not an assumed version, determines its identity.
 3. Supply a concise initial brief with the explicit authorization/scope, relevant
@@ -85,9 +86,12 @@ complete, retaining compact hash/result evidence. Do not repeat a successful int
 unless a relevant change affects it. Keep full build/test output in external run logs
 and return concise results or the relevant failure excerpt to the chat.
 
-Finish when the authorized outcome and required checks pass. Do not add optional
-features, extra rounds of review or broader cleanup solely to continue polishing.
-Report genuine remaining limitations and hand off unresolved policy choices explicitly.
+Finish when the authorized outcome and required checks pass. If remote checks or
+external dependencies remain pending, record their status and end the turn instead of
+waiting. Do not mark the task complete, archive its chat or retire its worktree while
+required gates remain unresolved. Do not add optional features, extra rounds of review
+or broader cleanup solely to continue polishing. Report genuine remaining limitations
+and hand off unresolved policy choices explicitly.
 
 ## Local development workspace and completion-based cleanup
 
@@ -264,6 +268,14 @@ was already checked on a branch push. The `test` job reports the result of the f
 checks or links the reused run. Publication requires that job to pass. Verify the
 registry digest separately.
 
+After applicable local verification, initiate the authorized remote workflow and record
+the exact revision, workflow link, pending status and next gated action in the task
+checkpoint. Return control to the user without polling or waiting. On resumption,
+check the relevant outcome once for that revision before continuing. If the result is
+still pending, end the turn unless independent authorized work remains. If the user
+reports a failure, investigate the relevant evidence and repeat affected checks. Never
+treat a pending run as passed or bypass required CI, integration or publication gates.
+
 Keep application releases ordered on main. Integrate earlier releases and reconcile
 latest shared documents and announced drafts before publication; preserve unrelated
 changes. For an authorized application release, keep `config.yaml`, `pyproject.toml`
@@ -278,8 +290,9 @@ Build locally with `--outdir` in an external run directory. Verify packaged runt
 code/assets/defaults against the intended source, and import the built wheel from an
 isolated location that cannot silently load the checkout. Linux container verification
 remains required when the local Windows host has no Docker. Capture source revision,
-package identity and substantive failures in the task checkpoint; later remote outcomes
-belong there and in the final report, without a verification-only follow-up commit.
+package identity and substantive failures in the task checkpoint. Record known remote
+outcomes and pending checks in the checkpoint and reply; update them on resumption
+when confirmed, without a verification-only follow-up commit.
 Public image publication does not authorize installation deployment.
 
 ## Backup, recovery and rollback

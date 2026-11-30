@@ -36,6 +36,18 @@ Deferred. Assess whether advancing work carries diminishing risk value and how m
 
 Omitted from ordinary V5. If reconsidered, distinguish cycle wear and calendar/SoC exposure, temperature and physical loss. A possible discharge-throughput fee needs asset-specific marginal evidence, consistent stock value and protection against double counting.
 
+### ARCH-036 - Configurable V5 planning request budget
+
+Deferred pending implementation authorization. This supports investigation of recurring V5 planning timeouts. Solver performance research and changes to the optimization model are outside this item’s scope.
+
+Verified on published main, EnergyManager 5.0.2 (`a1cca4b`). The HA add-on option and installation Settings both allow up to 600 seconds. `worker.py:17` defines `MAX_REQUEST_SECONDS = 120.0`, and `service.py:591` and `service.py:637` use it for request deadlines. `planner.py:518` and `planner.py:563` independently cap the wall deadline and budget at 120 seconds. `service.py:1507` reports the policy value as `planning_activity.budget_seconds`, which can differ from the enforced allowance. [Planning](specifications/PLANNING.md#requests-and-prior-authority) documents the current ceiling.
+
+- Honor the effective configured budget across its supported range, including values above 120 seconds. Review and document precedence between the HA add-on option and the installation policy. Startup reads the option into the CLI budget, while configured mode constructs its policy from the installation JSON.
+- Use one absolute monotonic deadline from before snapshot construction through model construction, feasibility search, optimization, independent validation and application admission, including the candidate archive acknowledgement required for activation. Derive stage allowances from the time remaining.
+- Preserve cancellation, worker termination and reaping, supersession, validation and actuation safeguards. Keep late or superseded candidates as diagnostic evidence only and preserve still-valid prior authority.
+- Make the frontend and diagnostics reflect the effective budget for the specific request. Update the [Planning](specifications/PLANNING.md), [Inputs](specifications/INPUTS.md), [Frontend](specifications/FRONTEND.md) and [Diagnostics](specifications/DIAGNOSTICS.md) contracts where affected.
+- Add deterministic regression tests using a fake clock and stubbed planning or admission work. Cover budgets below and above 120 seconds and at 600 seconds, configuration precedence and effective-budget reporting, expiry during admission, and cancellation or supersession without waiting for long solver runs.
+
 ## EV and ESS
 
 ### ARCH-003 — Trip-energy calibration

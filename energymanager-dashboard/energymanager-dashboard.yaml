@@ -1,4 +1,0 @@
-# One-time setup: register /local/energymanager-card.js as a JavaScript module resource.
-# Later layout/card updates come from the installed add-on on dashboard reload.
-strategy:
-  type: custom:energymanager

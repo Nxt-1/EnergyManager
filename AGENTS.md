@@ -14,14 +14,25 @@ Each requirement has one authoritative home. Replace superseded text, update imp
 ## Authorization and collaboration
 
 - Application changes require explicit user authorization. Questions, screenshots, design agreement, backlog items and historical checkpoints permit discussion and read-only investigation. Requested docs changes can proceed. Preserve unrelated staged and working changes.
+- Authorization to implement does not authorize choosing unspecified functional behavior. Resolve uncertainty using authoritative specifications and confirmed user decisions first. When material uncertainty remains regarding requirements, business rules, user-visible behavior or scope, ask focused questions and await clarification before implementing the affected behavior.
+- Resolve routine technical implementation decisions independently. Do not request clarification where the choice has no material effect on the agreed behavior. Never silently resolve conflicting user requirements.
 - Architecture discussions agree scope and criteria. Use a fresh implementation chat for an authorized implementation task and retain it through related fixes/release. Follow the [task-chat procedure](energymanager/docs/RUNBOOK.md#task-specific-implementation-chats) for requested creation, registration, coordination and completion. Archive only verified completed chats.
-- Registered architecture/implementation pairs may coordinate directly within scope. Record durable answers and return changed policy, requirements or scope to the user. Resolve routine implementation details independently. Never silently resolve conflicting user requirements.
+- Registered architecture/implementation pairs may coordinate directly within scope. Record durable answers and return changed policy, requirements or scope to the user.
 
 ## Implementation and delivery
 
-- Before delivered-code work load `C:/Users/Arne/.codex/skills/code2/SKILL.md`. Follow its scope exclusions and mixed-task rules. If missing, find skill metadata `name: code2`. If unavailable, ask for its location and continue useful read-only work. Use the repository's required checks.
+- Before delivered-code work load `C:/Users/Arne/.codex/skills/code3/SKILL.md`. Follow its scope exclusions and mixed-task rules. If missing, find skill metadata `name: code3`. If unavailable, ask for its location and continue useful read-only work. Use the repository's required checks.
 - Verify offline with labelled deterministic fixtures and fake/local endpoints. Live HA/databases, hardware, real notifications and installation deployment require separate explicit authorization. Distinguish synthetic checks, benchmarks and live-unverified behavior.
 - Use external development storage and Codex-managed worktrees based on the published approved workflow baseline. Follow the [workspace procedure](energymanager/docs/RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) for drafts, resumable checkpoints and preview-first cleanup. Protect active/paused work and unique evidence. Deleting original installation backups or user-supplied data requires explicit approval.
-- Use the [verification sequence](energymanager/docs/RUNBOOK.md#verification-sequence-and-stopping-rules). Review acceptance before expensive gates, compare unrelated failures with main early and bound browser waits. Reconcile shared records rather than overwriting with stale copies.
+- Use the [verification sequence](energymanager/docs/RUNBOOK.md#verification-sequence-and-stopping-rules), subject to the external dependency rules below. Review acceptance before expensive gates, compare unrelated failures with main early and bound browser waits. Reconcile shared records rather than overwriting with stale copies.
 - Authorized ready releases may be committed, pushed and published via the existing workflows, reaching main in version order after verified integration. An image publication confers no installation authority. Approved docs may precede code. Documentation-only changes require no application version bump or image release.
-- Update scoped docs with implementation. Record later remote results in the external checkpoint and final reply. Keep work resumable. Do not buy credits, switch to paid APIs, create automations as usage-limit workarounds or promise automatic resumption.
+- Update scoped docs with implementation. Record known verification results and pending dependencies in the external checkpoint and final reply. Keep work resumable. Do not buy credits, switch to paid APIs, create automations as usage-limit workarounds or promise automatic resumption.
+
+## External workflows and dependencies
+
+- Do not actively wait for CI, remote builds, release workflows or other chats. Do not use polling, sleep loops or repeated status checks.
+- Complete applicable local verification, initiate authorized remote workflows, record the commit, workflow links and pending status, then return control to the user.
+- When blocked by another task or chat, record the dependency and end the turn. Resume when the user requests continuation or provides new information.
+- Check external results once when needed upon resumption. Pending verification is not successful verification. Preserve all required release gates and dependency ordering.
+- Continue independent useful work within the authorized scope when available, but do not invent additional work to occupy waiting time.
+- These rules take precedence over runbook procedures requiring active waiting. The user may report remote failures for subsequent investigation.
