@@ -206,8 +206,8 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             if not owner.sync:
                 raise ValueError("Calendar service is starting")
             calendars = await owner.sync.client.calendars()
-            return web.json_response({"calendars": [{key: item.get(key) for key in ("id", "summary", "accessRole")}
-                                                     for item in calendars]})
+            fields = ("id", "summary", "summaryOverride", "accessRole")
+            return web.json_response({"calendars": [{key: item.get(key) for key in fields} for item in calendars]})
         elif action == "connect":
             if not owner.sync:
                 raise ValueError("Calendar service is starting")

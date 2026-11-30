@@ -75,7 +75,12 @@ class SyntheticProviders:
                 {
                     "items": [
                         {"id": "synthetic-ev", "summary": "SYNTHETIC EV drives", "accessRole": "owner"},
-                        {"id": "synthetic-work", "summary": "SYNTHETIC appointments", "accessRole": "reader"},
+                        {
+                            "id": "synthetic-work",
+                            "summary": "SYNTHETIC appointments",
+                            "summaryOverride": "SYNTHETIC personal appointments",
+                            "accessRole": "reader",
+                        },
                     ]
                 }
             )

@@ -27,6 +27,21 @@ async def test_context_never_becomes_ev_requirement_and_public_push_requires_tok
                 owner.session, "synthetic", str(provider.make_url("/calendar/v3"))
             )
             headers = {"X-EnergyManager": "1"}
+            response = await client.post("/api/ev/calendar", headers=headers, json={"action": "calendars"})
+            assert response.status == 200
+            assert (await response.json())["calendars"] == [
+                {"id": "synthetic-ev", "summary": "SYNTHETIC EV drives", "summaryOverride": None, "accessRole": "owner"},
+                {
+                    "id": "synthetic-work",
+                    "summary": "SYNTHETIC appointments",
+                    "summaryOverride": "SYNTHETIC personal appointments",
+                    "accessRole": "reader",
+                },
+            ]
+            response = await client.post(
+                "/api/ev/calendar", headers=headers, json={"action": "connect", "calendar": "synthetic-work"}
+            )
+            assert response.status == 400
             response = await client.post(
                 "/api/ev/calendar",
                 headers=headers,
@@ -39,6 +54,8 @@ async def test_context_never_becomes_ev_requirement_and_public_push_requires_tok
                 "/api/ev/calendar", params={"start": start.isoformat(), "end": end.isoformat()}
             )
             body = await response.json()
+            assert body["calendar"] == "synthetic-ev"
+            assert body["selected"] == ["synthetic-work"]
             assert body["context"] and all(item["editable"] is False for item in body["context"])
             assert not [goal for goal in app.goals if goal.kind == "trip"]
             response = await client.post("/api/ev/calendar/push")

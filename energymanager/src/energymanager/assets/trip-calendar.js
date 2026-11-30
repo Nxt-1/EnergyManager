@@ -540,8 +540,16 @@ export class TripCalendarPage {
     } = await this.api('ev/calendar', 'POST', {
       action: 'calendars'
     });
+    const calendarLabel = item => esc(item.summaryOverride || item.summary);
+    const writableOptions = calendars.filter(item => ['owner', 'writer'].includes(item.accessRole)).map(item =>
+      `<option value="${esc(item.id)}"${item.id === this.info.calendar ? ' selected' : ''}>${calendarLabel(item)}</option>`
+    ).join('');
+    const contextOptions = calendars.map(item =>
+      `<label><input type="checkbox" data-visible value="${esc(item.id)}"${this.info.selected.includes(item.id) ? ' checked' : ''}> ${calendarLabel(item)}</label>`
+    ).join('');
     this.connectionForm.querySelector('[data-calendar-list]').innerHTML =
-      `<label>Dedicated writable EV calendar<select name="ev_calendar">${calendars.filter(item=>['owner','writer'].includes(item.accessRole)).map(item=>`<option value="${esc(item.id)}"${item.id===this.info.calendar?' selected':''}>${esc(item.summary)}</option>`).join('')}</select></label><fieldset><legend>Show appointments (read-only)</legend>${calendars.map(item=>`<label><input type="checkbox" data-visible value="${esc(item.id)}"${this.info.selected.includes(item.id)?' checked':''}> ${esc(item.summary)}</label>`).join('')}</fieldset>`;
+      `<label>Dedicated writable EV calendar<select name="ev_calendar">${writableOptions}</select></label>
+      <fieldset><legend>Show appointments (read-only)</legend>${contextOptions}</fieldset>`;
   }
 
   dispose() {

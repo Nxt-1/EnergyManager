@@ -7,6 +7,7 @@ import {dailyEnergyRows, goalStatus, connectionIcon, displaySetting, entityState
 import {clockValue, localDateTime, localInstants, monthDays, validLocal}
   from '../src/energymanager/assets/date-time.js';
 import {EVSchedulePage, eventsOnDay, evSchedule, scheduleDays} from '../src/energymanager/assets/ev-schedule.js';
+import {TripCalendarPage} from '../src/energymanager/assets/trip-calendar.js';
 import {nativeLiveState, phaseSelector} from '../src/energymanager/assets/native-live.js';
 import {evControlActivityModel, evMeasuredPower, evStatusModel, evStatusMarkup, progressWarningMarkup} from '../src/energymanager/assets/ev-status.js';
 import {PlanningActivity, planningActivityModel} from '../src/energymanager/assets/planning-activity.js';
@@ -460,6 +461,42 @@ test('watt settings round-trip power limits and the capacity tariff without chan
   const energy = {kind: 'number', path: 'capabilities.ev_capacity_kwh', label: 'Capacity (kWh)'};
   assert.equal(displaySetting(energy, 60), 60);
   assert.equal(settingLabel(energy), 'Capacity (kWh)');
+});
+
+test('Google calendar pickers render personal titles with fallback and restore selections by ID', async () => {
+  const calendars = [
+    {id: 'synthetic-home', summary: 'Aanduidingen', summaryOverride: 'SYNTHETIC Home', accessRole: 'owner'},
+    {id: 'synthetic-ev&trips', summary: 'Aanduidingen', summaryOverride: 'SYNTHETIC <Trips> & "EV"', accessRole: 'writer'},
+    {id: 'synthetic-default', summary: 'SYNTHETIC default', accessRole: 'owner'},
+    {id: 'synthetic-empty', summary: 'SYNTHETIC fallback', summaryOverride: '', accessRole: 'writer'},
+    {id: 'synthetic-reader', summary: 'Aanduidingen', summaryOverride: 'SYNTHETIC Appointments', accessRole: 'reader'},
+  ];
+  const list = {innerHTML: ''};
+  await TripCalendarPage.prototype.listCalendars.call({
+    api: async (...args) => {
+      assert.deepEqual(args, ['ev/calendar', 'POST', {action: 'calendars'}]);
+      return {calendars};
+    },
+    connectionForm: {querySelector: selector => selector === '[data-calendar-list]' ? list : null},
+    info: {calendar: 'synthetic-ev&trips', selected: ['synthetic-home', 'synthetic-reader']},
+  });
+
+  const [, writable] = list.innerHTML.match(/<select name="ev_calendar">(.*?)<\/select>/);
+  const [, context] = list.innerHTML.match(/<fieldset><legend>Show appointments \(read-only\)<\/legend>(.*?)<\/fieldset>/);
+  assert.deepEqual(Array.from(writable.matchAll(/<option value="([^"]+)"( selected)?>([^<]*)<\/option>/g), match => match.slice(1)), [
+    ['synthetic-home', undefined, 'SYNTHETIC Home'],
+    ['synthetic-ev&amp;trips', ' selected', 'SYNTHETIC &lt;Trips&gt; &amp; &quot;EV&quot;'],
+    ['synthetic-default', undefined, 'SYNTHETIC default'],
+    ['synthetic-empty', undefined, 'SYNTHETIC fallback'],
+  ]);
+  assert.deepEqual(Array.from(context.matchAll(/<input type="checkbox" data-visible value="([^"]+)"( checked)?> ([^<]*)<\/label>/g), match => match.slice(1)), [
+    ['synthetic-home', ' checked', 'SYNTHETIC Home'],
+    ['synthetic-ev&amp;trips', undefined, 'SYNTHETIC &lt;Trips&gt; &amp; &quot;EV&quot;'],
+    ['synthetic-default', undefined, 'SYNTHETIC default'],
+    ['synthetic-empty', undefined, 'SYNTHETIC fallback'],
+    ['synthetic-reader', ' checked', 'SYNTHETIC Appointments'],
+  ]);
+  assert.ok(!writable.includes('synthetic-reader'));
 });
 
 test('calendar alignment, leap years and invalid dates', () => {

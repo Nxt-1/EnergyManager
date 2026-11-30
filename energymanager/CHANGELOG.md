@@ -1,3 +1,7 @@
+## 5.0.5 - Personal Google Calendar labels
+
+- Show personal Google Calendar titles in both EV calendar pickers when set, with the original title as fallback.
+
 ## 5.0.4 - Shared EV forecast timing
 
 - Use one EV timing forecast for V5, manual completion and advisory, and guarded planning. Forecast 95 seconds for a fresh phase change and 35 seconds from a same-phase start request to measured delivery after restart settling.

@@ -28,6 +28,8 @@ Application access logs retain request path, method, status and timing and omit 
 strings and headers. Calendar receiver failures and HTTP parser errors use diagnostics
 that omit request credentials, including when debug logging is enabled.
 
+Both Google calendar pickers display the signed-in user's nonempty `summaryOverride` or fall back to the calendar's `summary`. Store selections by calendar ID. Only calendars with the `owner` or `writer` role are eligible for the dedicated writable calendar.
+
 ### Google editor wire format
 
 Use schema 1. For routed events put destination in Location and exactly one `From: "origin"` line with a JSON-encoded string. Keep other description text. Provider private properties use `em_` keys for schema, trip identity, mode, optional km, timing and local revision. The editable description marker takes precedence for mode/km/timing, e.g. `EnergyManager: {"v":1,"mode":"distance_only","km":65,"timing":"fixed"}`. A routed marker can use null km for recalculation. New routed events without a marker default to fixed time and calculated km. Time or destination edits in Google become fixed even with stale metadata. Unsupported markers or endpoints withhold a new projection and keep the last valid data. A marker never grants authority.
