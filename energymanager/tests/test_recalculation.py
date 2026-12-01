@@ -12,16 +12,134 @@ from time import monotonic, sleep
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from energymanager import __version__
+from energymanager import __version__, planner as planner_module, service as service_module, store as store_module
 from energymanager.domain import Snapshot, json_data
 from energymanager.execution import freeze_execution
-from energymanager.planner import Planner, plan_joint_snapshot, plan_snapshot
+from energymanager.planner import Planner, plan_default_snapshot, plan_joint_snapshot, plan_snapshot
 from energymanager.service import Application
 from energymanager.store import StorageUnavailable, Store
 from energymanager.validation import validate
 from energymanager.web import create_web
 from energymanager.worker import PlanningOverrun, PlanningWorker
 from test_first_slice import tiny
+
+
+@pytest.mark.parametrize("budget", [45, 180, 600])
+def test_configured_budget_reaches_joint_model_and_primary_search(monkeypatch, budget):
+    clock = [1000.]
+    monkeypatch.setattr(planner_module, "monotonic", lambda: clock[0])
+    snapshot = tiny(hours=.25, planning_budget_seconds=budget)
+    deadline = clock[0] + budget
+    clock[0] += 5.  # Snapshot and worker startup have already consumed time.
+
+    class Model:
+        exact_ev = False
+        months = [1]
+
+        def __init__(self, _snapshot, *, optional, joint_routes, exact_ev_deadline):
+            assert optional and joint_routes
+            assert exact_ev_deadline == deadline
+            clock[0] += 4.
+
+        def run(self, allowance, **options):
+            assert allowance == pytest.approx(budget - 9.25)
+            return {"status": "Synthetic timeout", "feasible": False}
+
+    score = type("SyntheticScore", (), {"coefficients": {}, "readiness_offset_eur": 0.})
+    monkeypatch.setattr(planner_module, "JointModel", Model)
+    monkeypatch.setattr(planner_module, "JointScore", lambda _: score)
+    result = plan_default_snapshot(json_data(snapshot), wall_deadline=deadline)
+    assert result["status"] == "unresolved" and result["planning_route"] == "v5_ordinary"
+
+
+@pytest.mark.parametrize("budget, expiry", [(45, "snapshot"), (45, None), (180, None), (600, None),
+                                           (180, "validation"), (600, "archive"), (180, "activation")])
+async def test_one_request_budget_controls_admission_and_reporting(tmp_path, monkeypatch, budget, expiry):
+    started = 1000.
+    clock = [started]
+    monkeypatch.setattr(service_module, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(store_module, "monotonic", lambda: clock[0])
+    store = Store(tmp_path / "synthetic-budget.sqlite")
+    snapshot = tiny(hours=.25, planning_budget_seconds=budget)
+    previous = {"id": "synthetic-previous"}
+    store.record(snapshot, previous, "accepted")
+    app = Application(store, policy=snapshot.policy, snapshot=snapshot, demo=False)
+    request = app.request_plan("synthetic_budget")["planning_activity"]
+    request_id = request["request_id"]
+    assert request["budget_seconds"] == budget
+    deadline = started + budget
+
+    def build_snapshot():
+        assert app.planning_activity["state"] == "calculating"
+        clock[0] = deadline if expiry == "snapshot" else started + 7.
+        return snapshot
+
+    async def calculate(frozen, identity, cutoff):
+        assert frozen.policy.planning_budget_seconds == budget
+        assert identity == request_id and cutoff == deadline
+        # A subsequent runtime policy change cannot relabel a running request.
+        app.policy = replace(app.policy, planning_budget_seconds=23)
+        assert app.state()["planning_activity"]["budget_seconds"] == budget
+        clock[0] = deadline - 5.
+        return {"id": "synthetic-new", "valid": True, "planning_route": "v5_ordinary", "flows": {},
+                "goals": [], "reasons": []}
+
+    checks = []
+
+    def admit(frozen, result, *_args, **_kwargs):
+        assert frozen == snapshot
+        checks.append(clock[0])
+        clock[0] = deadline if expiry == "validation" and len(checks) == 2 else clock[0] + 1.
+        return {**result, "admission": {"passed": True}}, []
+
+    record_admission = store.record_admission
+
+    def archive(frozen, result, cutoff, current):
+        assert cutoff == deadline and len(checks) == 1
+        disposition = record_admission(frozen, result, cutoff, current)
+        assert disposition == "adoption_candidate"
+        if expiry == "archive":
+            clock[0] = deadline  # The application buffers a durable archive acknowledgement.
+        return disposition
+
+    activate_admission = store.activate_admission
+
+    def activate(frozen, result, current):
+        assert len(checks) == 2
+        if expiry == "activation":
+            clock[0] = deadline
+        return activate_admission(frozen, result, current)
+
+    async def stop(_reason=None):
+        app.shutdown = True
+
+    monkeypatch.setattr(app, "build_snapshot", build_snapshot)
+    monkeypatch.setattr(app, "calculate_plan", calculate)
+    monkeypatch.setattr(service_module, "admit", admit)
+    monkeypatch.setattr(store, "record_admission", archive)
+    monkeypatch.setattr(store, "activate_admission", activate)
+    monkeypatch.setattr(app, "notify_permission_issues", stop)
+    monkeypatch.setattr(app, "planning_retry_failed", stop)
+    try:
+        await asyncio.wait_for(app.planning_loop(), 2)
+        assert app.planning_activity["budget_seconds"] == budget
+        events = {event["kind"]: event["body"] for event in store.events()}
+        assert events["planning_requested"]["request_id"] == request_id
+        assert events["planning_requested"]["budget_seconds"] == budget
+        if expiry:
+            assert app.status == "planning_overrun"
+            assert app.accepted == store.get("accepted") == previous
+            assert store.decision("synthetic-new") is None
+            assert events["planning_overrun"]["request_id"] == request_id
+            assert events["planning_overrun"]["budget_seconds"] == budget
+        else:
+            assert app.status == "ready"
+            assert app.accepted == store.get("accepted")
+            saved = store.decision("synthetic-new")
+            assert saved["result"]["planning_request"] == {"request_id": request_id, "budget_seconds": budget}
+            assert saved["snapshot"]["policy"]["planning_budget_seconds"] == budget
+    finally:
+        store.close()
 
 
 def synthetic_calculation(data, progress, *, wall_deadline=None, on_checked=None):
@@ -197,6 +315,48 @@ async def test_lost_activation_acknowledgement_can_recover_durable_authority(tmp
     if commits:
         assert accepted["admission"]["passed"] and accepted["activation"] == activity[0]
     reopened.close()
+
+
+async def test_superseding_pending_archive_keeps_replacement_and_prior_authority(tmp_path, monkeypatch):
+    store = Store(tmp_path / "synthetic-superseded-archive.sqlite")
+    snapshot = tiny(hours=.25, planning_budget_seconds=600)
+    previous = {"id": "synthetic-previous"}
+    store.record(snapshot, previous, "accepted")
+    app = Application(store, policy=snapshot.policy, snapshot=snapshot)
+    loop = asyncio.get_running_loop()
+    archiving, finished = asyncio.Event(), asyncio.Event()
+    release = Event()
+    original_archive = store.record_admission
+    staged = []
+
+    def pending_archive(frozen, candidate, deadline, current):
+        loop.call_soon_threadsafe(archiving.set)
+        try:
+            assert release.wait(5)
+            staged.append(candidate["id"])
+            return original_archive(frozen, candidate, deadline, current)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(store, "record_admission", pending_archive)
+    candidate = {"id": "synthetic-new", "flows": {}}
+    pending = asyncio.create_task(app.record_admission(snapshot, candidate, monotonic() + 600, None))
+    try:
+        try:
+            await asyncio.wait_for(archiving.wait(), 2)
+            replacement = app.request_plan("synthetic_manual", restart=True)["planning_activity"]
+            assert not await asyncio.wait_for(pending, 2)
+            assert not finished.is_set()
+            assert app.planning_activity["request_id"] == replacement["request_id"]
+            assert app.planning_activity["budget_seconds"] == 600
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), 5)
+        assert store.decision(staged[0])["disposition"] == "rejected_stale"
+        assert store.decision(candidate["id"]) is None
+        assert app.accepted == store.get("accepted") == previous
+    finally:
+        store.close()
 
 
 async def test_superseded_generation_cannot_commit_activation(tmp_path, monkeypatch):

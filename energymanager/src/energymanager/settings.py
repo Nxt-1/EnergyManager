@@ -145,8 +145,10 @@ def setting_fields() -> tuple[SettingField, ...]:
         ("sustained_deviation_seconds", "Sustained deviation (seconds)", "Advanced", 0, None, 1),
     ):
         kind = "integer" if key == "completion_margin_minutes" else "number"
+        help_text = ("Applies in configured mode after restart. Demo uses the add-on option or standalone --budget."
+                     if key == "planning_budget_seconds" else "")
         result.append(SettingField(f"policy.{key}", label, group, kind, minimum=minimum,
-                                   maximum=maximum, step=step))
+                                   maximum=maximum, step=step, help=help_text))
     result.append(SettingField("_description", "Configuration notes", "Advanced", "text", required=False))
     return tuple(result)
 

@@ -67,6 +67,14 @@ class Planner:
             phase_lock(model, running["phase"], running["deadline"])
         return model
 
+    def request_deadline(self, snapshot: Snapshot, started: float) -> float:
+        deadline = self.wall_deadline
+        if deadline is None:
+            deadline = started + snapshot.policy.planning_budget_seconds
+        if self.budget_seconds is not None:
+            deadline = min(deadline, started + self.budget_seconds)
+        return deadline
+
     def remaining(self) -> float:
         reserved = self.solar_reserve + self.continuity_reserve + self.active_reserve + self.guard_reserve + (self.validation_seconds + self.solver_overrun) * 1.25
         return max(0.0, self.deadline - monotonic() - 0.25 - reserved)
@@ -521,7 +529,6 @@ class Planner:
 
     def plan_default(self, snapshot: Snapshot) -> dict[str, Any]:
         """Use the V5 ordinary solve and keep explicit approval workflows at their triggers."""
-        self.wall_deadline = min(monotonic() + 120., self.wall_deadline or float("inf"))
         manual = (snapshot.observation.ev_progress or {}).get("manual") or {}
         if manual.get("enabled"):
             result = self.plan(snapshot)
@@ -565,10 +572,9 @@ class Planner:
 
     def plan_joint(self, snapshot: Snapshot) -> dict[str, Any]:
         """Run the calibrated joint objective on the full physical planning horizon."""
-        execution_protocol(snapshot)
         self.started = monotonic()
-        budget = min(snapshot.policy.planning_budget_seconds, self.budget_seconds or float("inf"), 120.)
-        self.deadline = min(self.started + budget, self.wall_deadline or float("inf"))
+        self.deadline = self.request_deadline(snapshot, self.started)
+        execution_protocol(snapshot)
         compiled_at = monotonic()
         try:
             model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=self.deadline)
@@ -759,8 +765,7 @@ class Planner:
         # One seed and one refined full-joint calculation share the original wall
         # deadline. The uncapped seed is provenance, never executable authority.
         started = monotonic()
-        budget = min(snapshot.policy.planning_budget_seconds, self.budget_seconds or snapshot.policy.planning_budget_seconds)
-        deadline = min(started + budget, self.wall_deadline or float("inf"))
+        deadline = self.request_deadline(snapshot, started)
         manual = dict((snapshot.observation.ev_progress or {})["manual"])
         ordinary = replace(snapshot, observation=replace(snapshot.observation,
             ev_progress={**(snapshot.observation.ev_progress or {}), "manual": {**manual, "enabled": False}}))
@@ -864,11 +869,9 @@ class Planner:
         return base
 
     def calculate(self, snapshot: Snapshot) -> dict[str, Any]:
-        execution_protocol(snapshot)
         self.started = monotonic()
-        self.deadline = self.started + min(snapshot.policy.planning_budget_seconds,self.budget_seconds if self.budget_seconds is not None else snapshot.policy.planning_budget_seconds)
-        if self.wall_deadline is not None:
-            self.deadline = min(self.deadline, self.wall_deadline)
+        self.deadline = self.request_deadline(snapshot, self.started)
+        execution_protocol(snapshot)
         self.validation_seconds = 0.0
         self.solar_reserve = 0.0
         self.continuity_reserve = 0.0

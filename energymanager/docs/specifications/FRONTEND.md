@@ -24,7 +24,7 @@ Overview combines actual/planned power, measured and planned stock, active work 
 
 Show forecast cash, stock-adjusted comparison and preferences separately. A task reason identifies its origin and goal. Timing/source/permission explanations describe the accepted evidence. Coincident traces alone do not establish causality. Task details show planned power over actual intervals, with measured and planned series differentiated. Preserve EV/ESS charge contributions with quantities, uncertainty and provenance: direct measurement, allocated source, estimate or unknown. Keep valid capacity-version provenance when converting old kWh to SoC.
 
-Planning activity provides stage/elapsed status and cancel/recalculate. Preserve usable accepted progress during calculation. Distinguish a checked time-limited result, planned service, approval and measured delivery. See the [EV page contract](EV.md#ev-page-and-manual-soc-presentation) for device-specific controls.
+Planning activity provides stage, elapsed time, the effective limit for that request and cancel/recalculate. Show when a request reaches its time limit. Preserve usable accepted progress during calculation. Distinguish a checked time-limited result, planned service, approval and measured delivery. See the [EV page contract](EV.md#ev-page-and-manual-soc-presentation) for device-specific controls.
 
 ## Graph history and quarter peaks
 

@@ -43,6 +43,10 @@ def fixture(path):
         ('2026-10-23T04:00:00+00:00', 'notification_queued', {'message': 'PRIVATE NOTIFICATION'}),
         ('2026-10-23T04:00:00+00:00', 'actuator_error', {'reason': 'Bearer planted-secret-value'}),
         ('2026-10-23T04:00:00+00:00', 'measurement', {'at': '2026-10-23T04:00:00+00:00', 'token': 'SECRET'}),
+        ('2026-10-23T04:00:00+00:00', 'planning_requested',
+         {'request_id': 'synthetic-request', 'budget_seconds': 600}),
+        ('2026-10-23T04:10:00+00:00', 'planning_overrun',
+         {'request_id': 'synthetic-request', 'snapshot_id': 'tiny', 'budget_seconds': 600}),
     ]
     store.connection.executemany('INSERT INTO events(at,kind,body) VALUES (?,?,?)',
                                  [(at, kind, json.dumps(body)) for at, kind, body in events])
@@ -78,6 +82,10 @@ def test_consistent_archive_selection_boundary_hashes_and_privacy(tmp_path):
         late = next(row for row in events if row['sequence'] == 4)
         assert late['selection_reasons'] == ['observation_time']
         assert len({row['sequence'] for row in events}) == len(events)
+        for kind in ('planning_requested', 'planning_overrun'):
+            planning_event = next(row for row in events if row['kind'] == kind)
+            assert planning_event['body']['request_id'] == 'synthetic-request'
+            assert planning_event['body']['budget_seconds'] == 600
         boundary = [json.loads(line) for line in archive.read('boundary-events.jsonl').splitlines()]
         assert {row['sequence'] for row in boundary} == {1, 2}
         coverage = json.loads(archive.read('coverage.json'))

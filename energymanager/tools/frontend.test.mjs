@@ -26,6 +26,7 @@ test('planning activity reports real stages and elapsed time without a fabricate
   assert.equal(planningActivityModel({state: 'restarting'}).label, 'Restarting');
   assert.equal(planningActivityModel({state: 'waiting'}).label, 'Waiting for inputs');
   assert.equal(planningActivityModel({state: 'error'}).visible, true);
+  assert.equal(planningActivityModel({state: 'unresolved'}).label, 'Planning time limit reached');
   const finished_at = '2026-10-27T12:00Z';
   assert.equal(planningActivityModel({state: 'ready', finished_at}, Date.parse(finished_at) + 2000).visible, true);
   assert.equal(planningActivityModel({state: 'ready', finished_at}, Date.parse(finished_at) + 7000).visible, false);
@@ -59,15 +60,17 @@ test('manual recalculation gives immediate feedback, permits restart and ignores
     assert.equal(evButton.disabled, true);
     assert.equal(await view.recalculate(), null);
     assert.equal(requests, 1); // No duplicate POST while acknowledgement is pending.
-    const activity = {request_id: 'newest', state: 'requested', requested_at: '2026-10-27T12:00Z'};
+    const activity = {request_id: 'newest', state: 'requested', requested_at: '2026-10-27T12:00Z', budget_seconds: 600};
     resolve({requested: true, planning_activity: activity});
     await request;
     assert.equal(button.disabled, false);
+    assert.equal(root.querySelector('[data-planning-time]').textContent, 'Limit 600 s');
     assert.equal(button.querySelector('[data-recalculate-label]').textContent, 'Restart calculation');
     assert.equal(evButton.querySelector('[data-recalculate-label]').textContent, 'Restart calculation');
     view.update({planning_activity: {...activity, state: 'calculating', started_at: activity.requested_at,
       elapsed_seconds: 12, stage: 'required_reference'}});
     assert.equal(root.querySelector('[data-planning-label]').textContent, 'Finding a plan');
+    assert.equal(root.querySelector('[data-planning-time]').textContent, '0:12 Â· Limit 600 s');
     view.update({planning_activity: {state: 'ready', requested_at: '2026-10-27T11:59Z'}});
     view.update({});
     assert.equal(view.activity.request_id, 'newest');

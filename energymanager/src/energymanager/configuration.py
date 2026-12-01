@@ -62,6 +62,9 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         c = Capabilities(**data["capabilities"])
         # The Overview switch is the sole authority; old commissioning flags cannot activate it.
         p = Policy(**{**data["policy"], "control_enabled": False})
+        budget = p.planning_budget_seconds
+        if type(budget) not in (int, float) or not 1 <= budget <= 600:
+            raise ValueError("Planning budget must be between 1 and 600 seconds")
         connection = HomeAssistantConnection.resolve(data, addon=addon)
         target = NotificationTarget.from_data(data.get("notification_target"))
         calendar_sources(data.get("calendars"))

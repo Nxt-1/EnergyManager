@@ -31,7 +31,7 @@ def main() -> None:
     )
     parser.add_argument("--addon", action="store_true")
     parser.add_argument("--ingress", action="store_true")
-    parser.add_argument("--budget", type=float, default=120)
+    parser.add_argument("--budget", type=float, default=120, help="Planning budget for demo and offline solve")
     parser.add_argument(
         "--scenario", choices=("mixed", "winter"), default="mixed", help="Explicit synthetic demo weather"
     )
@@ -45,17 +45,18 @@ def main() -> None:
         if postgres_option is not None and not isinstance(postgres_option, str):
             parser.error("The PostgreSQL connection string must be text")
         dsn = postgres_option or dsn
-        args.budget = float(options.get("planning_budget_seconds", 120))
         configuration_path = Path(options.get("configuration_file", "/config/energymanager.json"))
         if options.get("mode") == "configured":
             args.config = configuration_path
-    if not 1 <= args.budget <= 600:
+        elif not args.config:
+            args.budget = float(options.get("planning_budget_seconds", 120))
+    if not args.config and not 1 <= args.budget <= 600:
         parser.error("Planning budget must be between 1 and 600 seconds")
     if args.config and (args.fixture or args.solve):
         parser.error("Configured service inputs cannot be combined with offline fixture/solve mode")
     if args.fixture and not args.solve:
         parser.error("Frozen fixtures use --solve; use demo or configured inputs for the running service")
-    policy = replace(Policy(), planning_budget_seconds=args.budget)
+    policy = replace(Policy(), planning_budget_seconds=args.budget) if not args.config else Policy()
     snapshot = demo_snapshot(policy=policy, season=args.scenario)
     if args.fixture:
         payload = json.loads(args.fixture.read_text(encoding="utf-8"))

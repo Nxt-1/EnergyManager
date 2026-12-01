@@ -16,12 +16,16 @@ export function planningActivityModel(activity = {}, now = Date.now()) {
   const finished = Date.parse(activity.finished_at);
   const recent = Number.isFinite(finished) && now - finished < 6000;
   let label = {requested: 'Starting', restarting: 'Restarting', checking: 'Validating',
-    waiting: 'Waiting for inputs', ready: 'Plan updated', error: 'Calculation failed'}[activity.state];
+    waiting: 'Waiting for inputs', ready: 'Plan updated', unresolved: 'Planning time limit reached',
+    error: 'Calculation failed'}[activity.state];
   if (activity.state === 'calculating') label = stageLabel(activity.stage);
   const elapsed = Math.max(0, Math.floor(Number(activity.elapsed_seconds) || 0));
-  return {busy, visible: busy || activity.state === 'error' || recent, label: label || '',
+  const failed = activity.state === 'error' || activity.state === 'unresolved';
+  const budget = activity.budget_seconds;
+  return {busy, visible: busy || failed || recent, label: label || '',
+    limit: Number.isFinite(budget) && budget > 0 ? `Limit ${budget} s` : '',
     elapsed: `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`,
-    tone: activity.state === 'ready' ? 'ready' : activity.state === 'error' ? 'error' : 'busy'};
+    tone: activity.state === 'ready' ? 'ready' : failed ? 'error' : 'busy'};
 }
 
 export class PlanningActivity {
@@ -89,7 +93,8 @@ export class PlanningActivity {
     this.root.hidden = !this.error && !this.requesting && !model.visible;
     this.root.dataset.state = this.error ? 'error' : this.requesting ? 'busy' : model.tone;
     this.label.textContent = label;
-    this.elapsed.textContent = busy && activity.started_at ? model.elapsed : '';
+    const elapsed = activity.started_at ? model.elapsed : '';
+    this.elapsed.textContent = [elapsed, model.limit].filter(Boolean).join(' Â· ');
     this.root.title = this.error || (model.busy ? 'Calculation in progress; the bar does not represent a completion percentage.' : label);
     this.track.setAttribute('aria-valuetext', label);
     for (const button of [this.button, ...this.extraButtons()]) {

@@ -1,3 +1,8 @@
+## 5.0.8 - Configurable planning budget
+
+- Use the configured planning budget through snapshot construction, the solver and admission. In configured mode, edit the limit in Advanced Settings and restart. The Home Assistant add-on option applies in demo mode.
+- Show the limit for each request in planning activity and diagnostics. Keep late or superseded candidates as diagnostic evidence and preserve a previous plan while its authority is valid.
+
 ## 5.0.7 - Dedicated calendar switching
 
 - Accept a different writable Google calendar and publish future EV trips there. Keep local trip and recurrence history and leave the previous calendar's events untouched.

@@ -56,6 +56,7 @@ EVENT_FIELDS = {
     'goal_archived': {'goal', 'at', 'reason'},
     'approval': {field.name for field in fields(Goal)},
     'ess_approval': {field.name for field in fields(PeakPermission)},
+    'planning_overrun': {'request_id', 'snapshot_id', 'reason', 'budget_seconds'},
 }
 for _kind in ('invalidation', 'planning_requested', 'planning_cancelled', 'planning_recovered',
               'planning_rejected', 'plan_recovery', 'deadline_fallback_activated', 'forecast_updated',
@@ -75,6 +76,9 @@ for _kind in ('invalidation', 'planning_requested', 'planning_cancelled', 'plann
         'limit_kwh', 'capacity_kwh', 'efficiency', 'counter_source', 'counter_kwh',
         'replacing_active', 'attempts', 'last_at', 'kind', 'title', 'text',
         'reboot_allowed', 'charger', 'attempted_at', 'command', 'observation', 'recovery_charger'}
+
+EVENT_FIELDS['planning_requested'].add('budget_seconds')
+EVENT_FIELDS['planning_cancelled'].add('replacement_request_id')
 
 SENSITIVE_KEY = re.compile(r'(notification|raw_http|token|password|secret|authorization|credential|api.?key|cookie|raw.?payload)', re.I)
 SENSITIVE_TEXT = re.compile(

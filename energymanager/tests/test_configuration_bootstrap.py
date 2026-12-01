@@ -93,6 +93,38 @@ def test_addon_startup_creates_selected_configuration_and_preserves_it_on_restar
     assert configuration.read_bytes() == original
 
 
+@pytest.mark.parametrize("mode, configured_budget, expected", [
+    ("configured", 600, 600), ("configured", None, 60), ("demo", 600, 180),
+])
+def test_addon_budget_uses_active_mode(tmp_path, monkeypatch, mode, configured_budget, expected):
+    options = tmp_path / "options.json"
+    configuration = tmp_path / "energymanager.json"
+    create_configuration_if_missing(configuration)
+    document = json.loads(configuration.read_text(encoding="utf-8"))
+    if configured_budget is None:
+        del document["policy"]["planning_budget_seconds"]
+    else:
+        document["policy"]["planning_budget_seconds"] = configured_budget
+    configuration.write_text(json.dumps(document), encoding="utf-8")
+    options.write_text(json.dumps({"mode": mode, "configuration_file": str(configuration),
+                                   "planning_budget_seconds": 180}), encoding="utf-8")
+    monkeypatch.setattr(entrypoint, "Path", lambda value: options if str(value) == "/data/options.json" else Path(value))
+    monkeypatch.setattr(sys, "argv", ["energymanager", "--addon", "--data", str(tmp_path / "state.sqlite")])
+
+    def inspect_application(app, **_kwargs):
+        try:
+            assert app.demo == (mode == "demo") and not app.configuration_error
+            assert app.policy.planning_budget_seconds == expected
+            assert app.request_plan("synthetic_precedence")["planning_activity"]["budget_seconds"] == expected
+            assert app.state()["planning_activity"]["budget_seconds"] == expected
+        finally:
+            app.store.close()
+
+    monkeypatch.setattr(entrypoint, "create_web", inspect_application)
+    monkeypatch.setattr(entrypoint.web, "run_app", lambda *_args, **_kwargs: None)
+    entrypoint.main()
+
+
 def test_cli_creates_configuration_without_supervisor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "standalone" / "energymanager.json"
 

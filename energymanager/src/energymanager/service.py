@@ -26,7 +26,7 @@ from .store import StorageUnavailable, Store, encode
 from .notifications import Notifications
 from .measured_peaks import MeasuredPeaks
 from .deadline_warnings import DeadlineWarnings, retain_checked_fallback
-from .worker import MAX_REQUEST_SECONDS, PlanningWorker, PlanningOverrun, WorkerExited
+from .worker import PlanningWorker, PlanningOverrun, WorkerExited
 from .hardware import HardwareControl
 from .calendars import CalendarSync
 from .journeys import Journeys
@@ -565,12 +565,19 @@ class Application:
         self.planning_activity = {
             "request_id": self.planning_request_id, "state": "restarting" if active else "requested",
             "requested_at": self.now(), "started_at": None, "finished_at": None,
-            "stage": "inputs", "reason": reason,
+            "stage": "inputs", "reason": reason, "budget_seconds": self.policy.planning_budget_seconds,
         }
         self.requested.set()
         self.store.event("planning_requested", {"request_id": self.planning_request_id,
-                                               "reason": reason, "replacing_active": active})
+                                               "reason": reason, "replacing_active": active,
+                                               "budget_seconds": self.planning_activity["budget_seconds"]})
         return {"requested": True, "planning_activity": json_data(self.planning_activity)}
+
+    def start_planning(self, budget_seconds: float) -> float:
+        started = monotonic()
+        self.planning_activity.update(state="calculating", started_at=self.now(), finished_at=None, stage="inputs",
+                                      budget_seconds=budget_seconds)
+        return started + budget_seconds
 
     def finish_planning(self, state: str) -> None:
         self.planning_activity.update(state=state, finished_at=self.now())
@@ -587,12 +594,13 @@ class Application:
 
     async def run_calculation(self, snapshot: Snapshot, deadline: float | None = None) -> dict[str, Any] | None:
         if deadline is None:
-            deadline = monotonic() + MAX_REQUEST_SECONDS
+            deadline = self.start_planning(snapshot.policy.planning_budget_seconds)
         request_id = self.planning_request_id
         if self.worker:
             self.worker.checked_candidate = None
+        if monotonic() >= deadline:
+            raise PlanningOverrun("Planning request exhausted its budget before the worker started")
         self.calculating_revision = snapshot.revision
-        self.planning_activity.update(state="calculating", started_at=self.now(), finished_at=None, stage="inputs")
         work = asyncio.create_task(self.calculate_plan(snapshot, request_id, deadline))
         self.active_calculation = work
         replaced = asyncio.create_task(self.requested.wait())
@@ -633,9 +641,13 @@ class Application:
             self.requested.clear()  # Start with the latest request from the burst.
             ha = self.live_ha
             input_epoch = ha.subscription.epoch if ha else None
-            deadline = monotonic() + MAX_REQUEST_SECONDS
+            request_id = self.planning_request_id
+            budget = self.planning_activity.get("budget_seconds", self.policy.planning_budget_seconds)
+            deadline = self.start_planning(budget)
             try:
                 snapshot = self.build_snapshot()
+                if snapshot.policy.planning_budget_seconds != budget:
+                    snapshot = replace(snapshot, policy=replace(snapshot.policy, planning_budget_seconds=budget))
             except StorageUnavailable as exc:
                 self.status, self.error = "storage_unavailable", str(exc)
                 self.finish_planning("error")
@@ -673,13 +685,16 @@ class Application:
                 continue
             if result is None:
                 continue
-            self.planning_activity.update(state="checking", stage="validation")
+            result["planning_request"] = {"request_id": request_id, "budget_seconds": budget}
             # Structural revisions supersede work; ordinary measurement drift does not.
-            if snapshot.revision != self.revision or (ha and input_epoch != ha.subscription.epoch):
+            if (request_id != self.planning_request_id or snapshot.revision != self.revision
+                    or (ha and input_epoch != ha.subscription.epoch)):
                 await self.record_decision(snapshot, result, "rejected_stale")
-                self.status = "superseded"
-                self.request_plan("superseded")
+                if request_id == self.planning_request_id:
+                    self.status = "superseded"
+                    self.request_plan("superseded")
                 continue
+            self.planning_activity.update(state="checking", stage="validation")
             effective = snapshot
             try:
                 if result.get("valid"):
@@ -717,6 +732,8 @@ class Application:
                 self.plan_recovery.stamp(result)
                 if not await self.record_decision(snapshot, result, "accepted"):
                     continue
+            if request_id != self.planning_request_id:
+                continue
             if not self.admission_current(snapshot, input_epoch):
                 self.request_plan("acceptance_authority_changed")
                 continue
@@ -780,13 +797,22 @@ class Application:
         def current() -> bool:
             return request_id == self.planning_request_id and self.admission_current(snapshot, input_epoch)
 
+        def activation_authorized() -> bool:
+            return monotonic() < deadline and current()
+
         candidate = {**result, "id": uuid4().hex, "candidate_for": result["id"]}
         writer = asyncio.create_task(asyncio.to_thread(
             self.store.record_admission, snapshot, candidate, deadline, current,
         ))
+        replacement = asyncio.create_task(self.requested.wait())
+        archive_acknowledged = False
         try:
-            done, _ = await asyncio.wait({writer}, timeout=max(0., deadline - monotonic()))
-            disposition = writer.result() if done else "expired"
+            await asyncio.wait({writer, replacement}, timeout=max(0., deadline - monotonic()),
+                               return_when=asyncio.FIRST_COMPLETED)
+            if request_id != self.planning_request_id:
+                return False
+            archive_acknowledged = writer.done() and monotonic() < deadline
+            disposition = writer.result() if archive_acknowledged else "expired"
         except StorageUnavailable as exc:
             self.status, self.error = "storage_unavailable", str(exc)
             self.finish_planning("error")
@@ -794,11 +820,11 @@ class Application:
             await asyncio.sleep(5)
             return False
         finally:
-            if not writer.done():
+            replacement.cancel()
+            if not archive_acknowledged:
                 writer.add_done_callback(self.finish_late_decision_write)
         if disposition == "expired" or monotonic() >= deadline:
-            self.status, self.error = "planning_overrun", "Planning request expired while archiving its admission"
-            self.finish_planning("unresolved")
+            await self.planning_overrun(snapshot, "Planning request expired while archiving its admission")
             return False
         if disposition == "rejected_stale":
             self.request_plan("acceptance_authority_changed")
@@ -806,6 +832,9 @@ class Application:
         at = self.now()
         admitted, errors = admit(audited, result, self.observation, at, previous_plan=self.accepted,
                                  original_snapshot=snapshot)
+        if monotonic() >= deadline:
+            await self.planning_overrun(snapshot, "Planning request expired during final admission validation")
+            return False
         if errors or not current():
             self.request_plan("acceptance_authority_changed")
             return False
@@ -813,11 +842,10 @@ class Application:
                                   "authorized_at": at.isoformat()}
         self.plan_recovery.stamp(admitted)
         if monotonic() >= deadline:
-            self.status, self.error = "planning_overrun", "Planning request expired before activation authorization"
-            self.finish_planning("unresolved")
+            await self.planning_overrun(snapshot, "Planning request expired before activation authorization")
             return False
         try:
-            activated = await asyncio.to_thread(self.store.activate_admission, snapshot, admitted, current)
+            activated = await asyncio.to_thread(self.store.activate_admission, snapshot, admitted, activation_authorized)
         except StorageUnavailable:
             # Only a matching, durably activated decision can resolve an unknown commit.
             try:
@@ -825,6 +853,13 @@ class Application:
             except (StorageUnavailable, TimeoutError):
                 saved = None
             activated = bool(saved and saved["disposition"] == "accepted" and saved["result"] == admitted)
+        if request_id != self.planning_request_id:
+            return False
+        # An authorized commit may have a delayed acknowledgement. Reconcile its
+        # durable outcome instead of discarding it based on the acknowledgement time.
+        if not activated and monotonic() >= deadline:
+            await self.planning_overrun(snapshot, "Planning request expired before durable activation")
+            return False
         if not activated or not current():
             self.request_plan("activation_unconfirmed")
             return False
@@ -838,7 +873,9 @@ class Application:
     async def planning_overrun(self, snapshot: Snapshot, reason: str, result: dict[str, Any] | None = None) -> None:
         self.status, self.error = "planning_overrun", reason
         self.finish_planning("unresolved")
-        self.store.event("planning_overrun", {"reason": reason, "snapshot_id": snapshot.id})
+        self.store.event("planning_overrun", {"reason": reason, "snapshot_id": snapshot.id,
+                                             "request_id": self.planning_request_id,
+                                             "budget_seconds": snapshot.policy.planning_budget_seconds})
         if result is not None:
             await self.record_decision(snapshot, result, "expired")
         else:
@@ -1514,7 +1551,6 @@ class Application:
         started = activity.get("started_at")
         finished = activity.get("finished_at") or now
         activity["elapsed_seconds"] = max(0, (finished - started).total_seconds()) if started else 0
-        activity["budget_seconds"] = self.policy.planning_budget_seconds
         planning_issue = self.store.get("planning_issue")
         daily_approvals = self.store.get("daily_approvals", {})
         current_goals = tuple(goal for goal in self.goals if self.goal_is_current(goal, now))

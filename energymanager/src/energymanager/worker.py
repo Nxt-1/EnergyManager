@@ -14,7 +14,6 @@ from typing import Any, Protocol
 
 from .planner import plan_snapshot
 
-MAX_REQUEST_SECONDS = 120.0
 
 class Calculation(Protocol):
     def __call__(
