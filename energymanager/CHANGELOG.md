@@ -1,3 +1,7 @@
+## 5.0.7 - Dedicated calendar switching
+
+- Accept a different writable Google calendar and publish future EV trips there. Keep local trip and recurrence history and leave the previous calendar's events untouched.
+
 ## 5.0.6 - V5 warm-start correctness
 
 - Preserve solver feasibility when canonicalizing EV and ESS quarter controls and scoped peak grants.

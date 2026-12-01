@@ -85,7 +85,9 @@ def wall_instant(day: date, clock: time, zone: ZoneInfo, fold: int) -> datetime 
     return checked if checked.replace(tzinfo=None) == naive else None
 
 
-def occurrences(master: dict[str, Any], start: datetime, end: datetime) -> list[dict[str, Any]]:
+def occurrences(
+    master: dict[str, Any], start: datetime, end: datetime, *, limit: int | None = None
+) -> list[dict[str, Any]]:
     rule = weekly_rule(master["rule"])
     zone = ZoneInfo(master["timezone"])
     first = instant(master["start"]).astimezone(zone)
@@ -115,5 +117,7 @@ def occurrences(master: dict[str, Any], start: datetime, end: datetime) -> list[
                         "end": instant(right).isoformat(),
                     }
                 )
+                if limit is not None and len(result) >= limit:
+                    break
         day += timedelta(days=1)
     return result

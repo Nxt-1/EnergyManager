@@ -173,22 +173,30 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             owner.expand(start, end)
             owner.wake.set()
             context: list[dict[str, Any]] = []
-            if owner.sync and owner.sync.state["connected"]:
+            sync = owner.sync
+            if sync and sync.state["connected"]:
+                generation = sync.generation
                 try:
                     for calendar in owner.data["selected"]:
                         if calendar == owner.trips.state["binding"]:
                             continue
-                        events = await owner.sync.client.window(calendar, start.isoformat(), end.isoformat())
+                        events = await sync.client.window(calendar, start.isoformat(), end.isoformat())
+                        if not sync.current(generation):
+                            context.clear()
+                            break
                         context.extend({"id": calendar + ":" + item["id"], "title": item.get("summary", "Appointment"),
                                         "start": item["start"].get("dateTime", item["start"].get("date")),
                                         "end": item["end"].get("dateTime", item["end"].get("date")), "editable": False}
                                        for item in events if item.get("status") != "cancelled")
-                    owner.data["context"] = {"start": start.isoformat(), "end": end.isoformat(), "events": context}
-                    owner.save()
+                    if sync.current(generation):
+                        owner.data["context"] = {"start": start.isoformat(), "end": end.isoformat(), "events": context}
+                        owner.save()
                 except (CalendarError, aiohttp.ClientError, TimeoutError):
-                    owner.sync.status = "unavailable"
-                    cached = owner.data.get("context", {})
-                    context = cached.get("events", []) if isinstance(cached, dict) else []
+                    context.clear()
+                    if sync.current(generation):
+                        sync.status = "unavailable"
+                        cached = owner.data.get("context", {})
+                        context = cached.get("events", []) if isinstance(cached, dict) else []
             return web.json_response({**owner.status(), "context": context}, headers={"Cache-Control": "no-store"})
         data = await request.json()
         if not isinstance(data,dict):
@@ -214,12 +222,15 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             calendars = await owner.sync.client.calendars()
             if not any(item["id"] == data["calendar"] and item["accessRole"] in ("owner", "writer") for item in calendars):
                 raise ValueError("Select a writable dedicated EV calendar")
-            selected = data.get("selected", [])
+            selected = data.get("selected", owner.data["selected"])
             if (not isinstance(selected, list) or len(selected) > 20 or
                     any(not any(item["id"] == key for item in calendars) for key in selected)):
                 raise ValueError("Choose visible Google calendars")
-            owner.data["selected"] = selected
-            owner.sync.connect(data["calendar"])
+            calendar_data = {**owner.data, "selected": selected, "enabled": True}
+            if data["calendar"] != owner.trips.state["binding"]:
+                calendar_data["context"] = []
+            owner.sync.connect(data["calendar"], application.now(), calendar_data=calendar_data)
+            owner.data = calendar_data
             owner.enable()
         elif action == "disconnect":
             if owner.sync:

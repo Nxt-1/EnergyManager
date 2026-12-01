@@ -92,9 +92,3 @@ class TripStore:
         }
         self.save()
         return True
-
-    def bind(self, calendar: str) -> None:
-        if self.state["binding"] not in (None, calendar):
-            raise ValueError("Calendar switching requires an explicit migration policy")
-        self.state["binding"] = calendar
-        self.save()

@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 from urllib.parse import quote
 
 import aiohttp
+
+
+calendar_request_guard: ContextVar[Callable[[], bool] | None] = ContextVar("calendar_request_guard", default=None)
+
+
+class SupersededCalendarRequest(RuntimeError):
+    """The dedicated calendar changed before the request was sent."""
 
 
 class CalendarError(RuntimeError):
@@ -36,6 +45,9 @@ class GoogleCalendarClient:
         params: dict[str, str] | None = None,
         etag: str | None = None,
     ) -> dict[str, Any]:
+        # Authorization may have awaited an access token after the sync operation began.
+        if (guard := calendar_request_guard.get()) is not None and not guard():
+            raise SupersededCalendarRequest
         headers = {"Authorization": f"Bearer {self.token}"}
         if etag:
             headers["If-Match"] = etag

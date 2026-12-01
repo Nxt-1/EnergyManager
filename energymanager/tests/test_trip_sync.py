@@ -1,3 +1,4 @@
+import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime
 
@@ -53,6 +54,123 @@ def data():
         "start": "2026-11-15T10:00:00+00:00",
         "end": "2026-11-15T11:00:00+00:00",
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["read", "expired_token", "failed_read", "insert", "conflict", "delete", "watch"])
+async def test_switch_ignores_in_flight_old_calendar_results(tmp_path, operation):
+    store = Store(tmp_path / "synthetic.sqlite")
+    client = FakeCalendar()
+    trips = TripStore(store)
+    sync = TripSync(trips, client)
+    now = datetime(2026, 11, 12, 10, tzinfo=UTC)
+    trip = trips.edit(data(), now)
+    sync.connect("synthetic-a", now)
+    if operation == "delete":
+        await sync.reconcile()
+        trips.delete(trip["id"], now)
+    began, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def read(calendar, token=None):
+        calls.append(("read", calendar))
+        if calendar == "synthetic-a" and operation in ("read", "expired_token", "failed_read"):
+            began.set()
+            await finish.wait()
+            if operation == "expired_token":
+                raise CalendarError(410)
+            if operation == "failed_read":
+                raise CalendarError(401)
+            return [{**google_event(trip), "etag": "stale", "status": "cancelled"}], "stale-token"
+        return (list(client.events.values()) if calendar == "synthetic-a" else []), "fresh-token"
+
+    async def write(calendar, event, etag=None):
+        calls.append(("write", calendar))
+        if calendar == "synthetic-a":
+            began.set()
+            await finish.wait()
+            if operation == "conflict":
+                raise CalendarError(409)
+            return {**event, "etag": "stale-write"}
+        return {**event, "etag": "fresh-write"}
+
+    async def delete(calendar, provider_id, etag):
+        calls.append(("delete", calendar))
+        began.set()
+        await finish.wait()
+
+    async def watch(calendar, channel):
+        calls.append(("watch", calendar))
+        if calendar == "synthetic-a":
+            began.set()
+            await finish.wait()
+        return {"id": channel["id"], "resourceId": calendar, "expiration": channel["expiration"]}
+
+    async def stop(identity, resource):
+        calls.append(("stop", resource))
+
+    async def get(calendar, identity):
+        pytest.fail("A stale conflict triggered another old-calendar request")
+
+    client.changes, client.write, client.delete = read, write, delete
+    client.watch, client.stop, client.get = watch, stop, get
+    task = asyncio.create_task(sync.renew_channel("https://synthetic.invalid/push", now)
+                               if operation == "watch" else sync.reconcile())
+    await asyncio.wait_for(began.wait(), timeout=2)
+    local = deepcopy(trips.state["trips"])
+    sync.connect("synthetic-b", now)
+    pending = dict(trips.state["pending"])
+    calls_at_switch = list(calls)
+    finish.set()
+    await task
+    assert calls == calls_at_switch
+    assert trips.state["trips"] == local and trips.state["pending"] == pending
+    assert sync.status == "synchronizing" and sync.state["token"] is None
+    assert not sync.state["remote"] and not sync.state.get("channel")
+    assert not sync.state.get("auth_required") and not trips.state["notices"]
+    await sync.reconcile()
+    await sync.renew_channel("https://synthetic.invalid/push", now)
+    assert sync.status == "synchronized" and not trips.pending()
+    assert sync.state["channel"]["resourceId"] == "synthetic-b"
+    if operation == "watch":
+        assert ("stop", "synthetic-a") in calls
+    assert all(calendar == "synthetic-b" or action == "stop" for action, calendar in calls[len(calls_at_switch):])
+    store.close()
+
+
+@pytest.mark.asyncio
+async def test_switch_recovers_lost_insert_response_and_connect_commit_failure(tmp_path, monkeypatch):
+    store = Store(tmp_path / "synthetic.sqlite")
+    trips = TripStore(store)
+    future = trips.edit(data(), datetime(2026, 11, 12, 10, tzinfo=UTC))
+    a, b = FakeCalendar(), FakeCalendar()
+    sync = TripSync(trips, a)
+    sync.connect("synthetic-a")
+    await sync.reconcile()
+    old_trip, old_sync = deepcopy(trips.state), deepcopy(sync.state)
+    now = datetime(2026, 11, 13, tzinfo=UTC)
+    with monkeypatch.context() as patch:
+        def fail(values):
+            raise OSError("Synthetic transaction failure")
+
+        patch.setattr(store, "put_states", fail)
+        with pytest.raises(OSError):
+            sync.connect("synthetic-b", now)
+    assert trips.state == old_trip == store.get("ev_trips_v1")
+    assert sync.state == old_sync == store.get("ev_calendar_sync_v1")
+
+    sync.connect("synthetic-b", now)
+    sync.client = b
+    b.lost_insert = True
+    await sync.reconcile()
+    assert len(trips.pending()) == 1 and sync.status == "unavailable"
+    restarted = TripSync(TripStore(store), b)
+    restarted.connect("synthetic-b", now)
+    await restarted.reconcile()
+    assert b.writes == 1 and a.writes == 1
+    assert restarted.trips.state["trips"][future["id"]] == future
+    assert restarted.status == "synchronized" and not restarted.trips.pending()
+    store.close()
 
 
 @pytest.mark.asyncio

@@ -13,6 +13,7 @@ let library;
 
 function syncLabel(info) {
   const labels = {
+    synchronizing: 'Synchronizing Google Calendar',
     synchronized: 'Google Calendar up to date',
     disconnected: 'Google Calendar disconnected · local trips retained',
     unavailable: 'Calendar temporarily unavailable · local edits retained',
