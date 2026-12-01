@@ -19,7 +19,7 @@ Each requirement has one authoritative home. Replace superseded text, update imp
 
 ## Implementation and delivery
 
-- Before delivered-code work load `C:/Users/Arne/.codex/skills/code2/SKILL.md`. Follow its scope exclusions and mixed-task rules. If missing, find skill metadata `name: code2`. If unavailable, ask for its location and continue useful read-only work. Use the repository's required checks.
+- Before delivered-code work load `C:/Users/Arne/.codex/skills/code3/SKILL.md`. Follow its scope exclusions and mixed-task rules. If missing, find skill metadata `name: code3`. If unavailable, ask for its location and continue useful read-only work. Use the repository's required checks.
 - Verify offline with labelled deterministic fixtures and fake/local endpoints. Live HA/databases, hardware, real notifications and installation deployment require separate explicit authorization. Distinguish synthetic checks, benchmarks and live-unverified behavior.
 - Use external development storage and Codex-managed worktrees based on the published approved workflow baseline. Follow the [workspace procedure](energymanager/docs/RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) for drafts, resumable checkpoints and preview-first cleanup. Protect active/paused work and unique evidence. Deleting original installation backups or user-supplied data requires explicit approval.
 - Use the [verification sequence](energymanager/docs/RUNBOOK.md#verification-sequence-and-stopping-rules). Review acceptance before expensive gates, compare unrelated failures with main early and bound browser waits. Reconcile shared records rather than overwriting with stale copies.

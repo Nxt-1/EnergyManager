@@ -6,6 +6,7 @@ from time import monotonic
 
 import pytest
 
+import energymanager.planner as planner_module
 from energymanager.control import FastControl
 from energymanager.domain import Goal, Interval
 from energymanager.execution import freeze_execution
@@ -89,7 +90,8 @@ def test_primary_uses_last_checked_incumbent_when_solver_returns_no_final_candid
     assert not validate(snapshot, plan["flows"], joint_routes=True, exact_ev=True)
 
 
-def test_late_required_service_seed_survives_unresolved_primary(monkeypatch):
+@pytest.mark.parametrize("primary_outcome", ["unfinished", "absent", "rejected", "physics", "score", "late"])
+def test_late_required_service_seed_survives_unresolved_primary(monkeypatch, primary_outcome):
     snapshot = tiny(hours=56)
     intervals = tuple(replace(i, available=t >= len(snapshot.intervals) - 12)
                       for t, i in enumerate(snapshot.intervals))
@@ -98,20 +100,47 @@ def test_late_required_service_seed_survives_unresolved_primary(monkeypatch):
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": intervals[0].start.isoformat()})
     checked = []
     run = JointModel.run
+    native_seed = None
+
+    if primary_outcome == "absent":
+        monkeypatch.setattr(JointModel, "partial_start_from", lambda *args: {})
 
     def interrupted_primary(model, seconds, **kwargs):
+        nonlocal native_seed
         if kwargs.get("on_candidate") is None:
-            return run(model, seconds, **kwargs)
-        assert kwargs["partial_warm"] and kwargs["objective"]
-        return {"feasible": False, "status": "Time limit reached", "bound": None, "gap": None}
+            result = run(model, seconds, **kwargs)
+            assert result["seed_matrix_audit"]["native"]["feasible"]
+            assert result["seed_matrix_audit"]["canonical"]["feasible"]
+            native_seed = result["flows"]
+            return result
+        assert bool(kwargs["partial_warm"]) == (primary_outcome != "absent")
+        assert kwargs["objective"]
+        result = {"feasible": False, "status": "Time limit reached", "bound": None, "gap": None}
+        if primary_outcome == "rejected":
+            result["hint_submission"] = {"api_status": "kError"}
+        if primary_outcome in {"physics", "score"}:
+            assert native_seed is not None
+            flows = {name: values.copy() for name, values in native_seed.items()}
+            if primary_outcome == "physics":
+                flows["grid_house"][0] += 1.
+            result.update(feasible=True, flows=flows, values=[0.] * len(model.linear.lower),
+                          hint_submission={"api_status": "kOk"})
+        if primary_outcome == "late":
+            expired = monotonic() + seconds + 10.
+            monkeypatch.setattr(planner_module, "monotonic", lambda: expired)
+        return result
 
     monkeypatch.setattr(JointModel, "run", interrupted_primary)
     plan = Planner(on_checked=checked.append).plan_default(snapshot)
+    if primary_outcome == "late":
+        assert not plan["valid"] and "exceeded the request budget" in plan["reason"]
+        return
     assert plan["valid"], plan.get("reason")
     assert plan["planning_route"] == "v5_ordinary"
     assert plan["status"] == "Checked joint incumbent retained"
     assert checked[0]["validation"]["scope"] == "joint_feasibility_seed"
     assert checked[0]["flows"] == plan["flows"]
+    assert any(stage["name"] == "joint_primary_score_check" for stage in plan["stages"]) == (primary_outcome == "score")
     assert plan["joint_objective"]["bound_eur"] is None
     assert plan["flows"]["ev_energy"][-1] >= goal.target(snapshot.capabilities, snapshot.policy)
     _, errors = admit(snapshot, plan, snapshot.observation, snapshot.observation.at)

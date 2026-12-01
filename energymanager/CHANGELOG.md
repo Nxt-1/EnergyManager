@@ -1,3 +1,8 @@
+## 5.0.6 - V5 warm-start correctness
+
+- Preserve solver feasibility when canonicalizing EV and ESS quarter controls and scoped peak grants.
+- Pass verified native seed values to the unrestricted planner by matching column meaning, and retain the independently checked fallback within the request deadline.
+
 ## 5.0.5 - Personal Google Calendar labels
 
 - Show personal Google Calendar titles in both EV calendar pickers when set, with the original title as fallback.

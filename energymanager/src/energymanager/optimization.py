@@ -6,7 +6,7 @@ from bisect import bisect_right
 
 import math
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from datetime import datetime, timedelta
 from time import monotonic
 from typing import Any
@@ -23,6 +23,7 @@ from .execution import delivery_fraction, transition_power, transition_trace, wa
 from .validation import TOL
 
 INF = highspy.kHighsInf
+MIP_FEASIBILITY_TOLERANCE = 1e-7
 
 
 class LinearModel:
@@ -39,19 +40,26 @@ class LinearModel:
         self.indices: list[int] = []
         self.values: list[float] = []
         self.variables: dict[str, list[int]] = {}
+        self.hint_groups: dict[tuple[Hashable, ...], Sequence[int] | None] = {}
         self.execution_check: Callable[[list[float]], tuple[list[int], list[float]]] | None = None
 
     def variable(
-        self, name: str, count: int, upper: float = INF, lower: float = 0, integer: bool = False
+        self, name: str, count: int, upper: float = INF, lower: float = 0, integer: bool = False,
+        *, scope: tuple[Hashable, ...] = (),
     ) -> list[int]:
         indexes = list(range(len(self.lower), len(self.lower) + count))
         self.variables[name] = indexes
+        if not name.startswith("_"):
+            self.register_hint_group((name, *scope), indexes)
         self.lower.extend([lower] * count)
         self.upper.extend([upper] * count)
         self.cost.extend([0.0] * count)
         if integer:
             self.integer.extend(indexes)
         return indexes
+
+    def register_hint_group(self, key: tuple[Hashable, ...], indexes: Sequence[int]) -> None:
+        self.hint_groups[key] = None if key in self.hint_groups else indexes
 
     def row(self, terms: Sequence[tuple[int, float]], lower: float = -INF, upper: float = INF) -> None:
         combined: dict[int, float] = defaultdict(float)
@@ -80,11 +88,7 @@ class LinearModel:
         integers = candidate[self.integer]
         if np.any(np.abs(integers - np.rint(integers)) > tolerance):
             return False
-        starts = np.asarray(self.starts)
-        occupied = np.diff(starts) > 0
-        totals = np.zeros(len(self.row_lower))
-        products = np.asarray(self.values) * candidate[self.indices]
-        totals[occupied] = np.add.reduceat(products, starts[:-1][occupied])
+        totals = self.row_activities(candidate)
         execution = getattr(self, "execution_check", None)
         if execution is not None:
             rows, corrections = execution(values)
@@ -93,6 +97,51 @@ class LinearModel:
         return bool(np.all(totals >= np.asarray(self.row_lower) - tolerance)
                     and np.all(totals <= np.asarray(self.row_upper) + tolerance))
 
+    def row_activities(self, candidate: np.ndarray) -> np.ndarray:
+        starts = np.asarray(self.starts)
+        occupied = np.diff(starts) > 0
+        totals = np.zeros(len(self.row_lower))
+        products = np.asarray(self.values) * candidate[self.indices]
+        totals[occupied] = np.add.reduceat(products, starts[:-1][occupied])
+        return totals
+
+    def audit_seed(self, native: list[float], canonical: list[float]) -> dict[str, Any]:
+        """Check both complete vectors against the exact path model passed to HiGHS."""
+        column_lower, column_upper = np.asarray(self.lower), np.asarray(self.upper)
+        row_lower, row_upper = np.asarray(self.row_lower), np.asarray(self.row_upper)
+        integer_columns = np.asarray(self.integer, dtype=np.intp)
+        tolerance = MIP_FEASIBILITY_TOLERANCE
+
+        def inspect(candidate: np.ndarray) -> dict[str, Any]:
+            if candidate.shape != column_lower.shape or not np.all(np.isfinite(candidate)):
+                return {"feasible": False, "error": "Invalid seed vector"}
+            activities = self.row_activities(candidate)
+            rows = np.maximum(row_lower - activities, activities - row_upper)
+            columns = np.maximum(column_lower - candidate, candidate - column_upper)
+            integers = candidate[integer_columns]
+            integrality = np.abs(integers - np.rint(integers))
+            bad_rows = np.flatnonzero(rows > tolerance).tolist()
+            bad_bounds = np.flatnonzero(columns > tolerance).tolist()
+            bad_integers = integer_columns[integrality > tolerance].tolist()
+            return {
+                "feasible": not (bad_rows or bad_bounds or bad_integers),
+                "failing_rows": bad_rows,
+                "failing_bounds": bad_bounds,
+                "failing_integers": bad_integers,
+                "max_row_residual": float(np.max(rows, initial=0.)),
+                "max_bound_residual": float(np.max(columns, initial=0.)),
+                "max_integrality_residual": float(np.max(integrality, initial=0.)),
+            }
+
+        before, after = np.asarray(native), np.asarray(canonical)
+        changed = np.flatnonzero(np.abs(before - after) > tolerance).tolist() if before.shape == after.shape else None
+        return {
+            "tolerance": tolerance,
+            "changed_columns": changed,
+            "native": inspect(before),
+            "canonical": inspect(after),
+        }
+
     def solver(self) -> highspy.Highs:
         model = highspy.Highs()
         for name, value in (
@@ -100,7 +149,7 @@ class LinearModel:
             ("threads", 1),
             ("random_seed", 7),
             ("mip_rel_gap", 0.0001),
-            ("mip_feasibility_tolerance", 1e-7),
+            ("mip_feasibility_tolerance", MIP_FEASIBILITY_TOLERANCE),
         ):
             model.setOptionValue(name, value)
         count = len(self.lower)
@@ -167,6 +216,7 @@ class JointModel:
         self.ceilings = ceilings
         self.goal_slack: dict[str, int] = {}
         self.quarters: dict[str, list[int]] = defaultdict(list)
+        self.quarter_extensions: dict[tuple[str, str], list[int]] = {}
         self.months: dict[str, int] = {}
         self.rolling_metadata: dict[int, tuple[int, int, list[tuple[list[int], float]]]] = {}
         self.continuity_limits_added = False
@@ -617,7 +667,8 @@ class JointModel:
                         deficit = g.target(c, p) + sum(i.withdrawal_kwh for i in s.intervals[:k]) - o.ev_kwh
                         if deficit <= 0:
                             continue
-                        use = m.variable(f"quarter_grant_{quarter_key}_{g.id}", 1, 1, integer=True)[0]
+                        use = m.variable(f"quarter_grant_{quarter_key}_{g.id}", 1, 1, integer=True,
+                                         scope=(resource, quarter_key, g.id, g.revision))[0]
                         # A higher ceiling buys only energy still attributable to this exact goal.
                         end = slots[-1] + 1
                         m.row(
@@ -637,7 +688,8 @@ class JointModel:
                             and first.start < grant.deadline <= first.start + timedelta(hours=24)
                             and grant.peak_kw > automatic
                         ):
-                            use = m.variable(f"quarter_grant_{quarter_key}_{grant.id}", 1, 1, integer=True)[0]
+                            use = m.variable(f"quarter_grant_{quarter_key}_{grant.id}", 1, 1, integer=True,
+                                             scope=(resource, quarter_key, grant.id, grant.forecast_id))[0]
                             extensions.append((use, -(grant.peak_kw - automatic) * 0.25))
                 if s.appliance and (s.appliance.get("approved_peak_kw") or 0)>automatic:
                     task = s.appliance
@@ -648,6 +700,7 @@ class JointModel:
                         m.row([(appliance_grant,1)]+[(index,-1) for index in overlap],upper=0)
                         extensions.append((appliance_grant,-(task["approved_peak_kw"]-automatic)*.25))
                 if extensions:
+                    self.quarter_extensions[quarter_key, resource] = [index for index, _ in extensions]
                     m.row([(index, 1) for index, _ in extensions], upper=1)
                 allowed = automatic if (eligible or resource == "grid_store" and (grid_ess or self.joint_routes)) else baseline
                 # Uncontrollable house demand may exceed permission, but controlled purchases cannot add to it.
@@ -809,6 +862,7 @@ class JointModel:
         s, v = self.snapshot, self.linear.variables
         p = s.policy
         prefix = v["rolling_cash_prefix"]
+        values[prefix[0]] = 0.
         zone = ZoneInfo(p.timezone)
         for t, interval in enumerate(s.intervals):
             imp = sum(values[v[name][t]] for name in ("grid_ev", "grid_house", "grid_store"))
@@ -1079,7 +1133,8 @@ class JointModel:
         for t in range(len(self.snapshot.intervals)):
             on = values[v["one"][t]] + values[v["three"][t]] > 0.5
             power = (values[v["amps_one"][t]] + 3 * values[v["amps_three"][t]]) * c.voltage / 1000
-            values[v["start"][t]] = float(on and not previous_on)
+            previously_idle = not previous_on if t else o.ev_power_kw < .1
+            values[v["start"][t]] = float(on and previously_idle)
             setting = float(values[v["three"][t]] > 0.5) if on else previous_setting
             values[v["phase_setting"][t]] = setting
             values[v["variation"][t]] = abs(power - previous_power)
@@ -1132,17 +1187,22 @@ class JointModel:
             )
             service_deficits.append(deficit)
             causal_deficits.append(deficit - values[v["non_grid_cumulative"][k]])
-        for name, deficit_values in (
-            ("causal_witness", causal_deficits),
-            ("service_energy_witness", service_deficits),
+        grid_delivered = values[v["grid_cumulative"][-1]]
+        delivered = values[v["non_grid_cumulative"][-1]] + grid_delivered
+        tolerance = MIP_FEASIBILITY_TOLERANCE
+        for name, deficit_values, required_gap, needs_witness in (
+            ("causal_witness", causal_deficits, TOL + 1e-6, grid_delivered > tolerance),
+            ("service_energy_witness", service_deficits, 0., delivered > tolerance),
         ):
             if name in v:
-                threshold = TOL if name == "causal_witness" else 1e-6
-                choice = (
-                    max(range(len(deficit_values)), key=deficit_values.__getitem__) + 1
-                    if deficit_values and max(deficit_values) > threshold
-                    else 0
-                )
+                choice = 0
+                if deficit_values:
+                    largest = max(range(len(deficit_values)), key=deficit_values.__getitem__)
+                    deficit = deficit_values[largest]
+                    # The zero witness removes the rounding allowance. A tied
+                    # goal can keep it when the modeled delivery already uses it.
+                    if deficit > required_gap or (needs_witness and deficit >= required_gap - tolerance):
+                        choice = largest + 1
                 for j, index in enumerate(v[name]):
                     values[index] = float(j == choice)
         if "service_energy_maximum" in v:
@@ -1156,6 +1216,27 @@ class JointModel:
             * c.minimum_current_a
         )
         for key, slots in self.quarters.items():
+            # The purchase rows exclude the measured prefix. The ceiling rows
+            # retain it and may use a solver-selected scoped grant.
+            grid_connection = c.grid_connection_kw
+            for resource in ("grid_ev", "grid_store"):
+                sources = (resource, "induced_grid_ev") if self.joint_routes and resource == "grid_ev" else (resource,)
+                bought = sum(values[v[name][t]] * s.intervals[t].hours for t in slots for name in sources)
+                guard = max(
+                    values[v["grid_house"][t]] + grid_connection * (values[v["pv_store_mode"][t]] - 1.)
+                    for t in slots
+                ) if self.joint_routes and resource == "grid_store" else 0.
+                column = v[f"quarter_control_{resource}_{key}"][0]
+                control = values[column]
+                if bought <= tolerance and guard <= tolerance:
+                    values[column] = 0.
+                elif bought - control * grid_connection * .25 > tolerance or guard - control * grid_connection > tolerance:
+                    values[column] = 1.
+            if self.joint_routes or not values[v[f"quarter_control_grid_ev_{key}"][0]]:
+                continue
+            extensions = self.quarter_extensions.get((key, "grid_ev"), ())
+            if any(values[index] > .5 for index in extensions):
+                continue
             month = s.intervals[slots[0]].start.astimezone(ZoneInfo(p.timezone)).strftime("%Y-%m")
             baseline = self.linear.lower[self.months[month]]
             total = sum(
@@ -1163,28 +1244,32 @@ class JointModel:
                 * s.intervals[t].hours
                 for t in slots
             ) + (o.quarter_import_kwh if slots[0] == 0 else 0)
-            for resource in ("grid_ev", "grid_store"):
-                values[v[f"quarter_control_{resource}_{key}"][0]] = float(
-                    any(values[v[resource][t]] > 1e-8 for t in slots)
-                )
-            used = False
+            if total * 4 <= max(baseline, p.automatic_peak_kw) + tolerance:
+                continue
             charged = (
                 values[v["non_grid_cumulative"][slots[-1] + 1]] + values[v["grid_cumulative"][slots[-1] + 1]]
             )
             for goal in s.goals:
                 name = f"quarter_grant_{key}_{goal.id}"
-                if name not in v:
+                if name not in v or v[name][0] not in extensions or total * 4 > (goal.approved_peak_kw or 0.) + tolerance:
                     continue
                 k = s.checkpoint_index(goal.deadline)
                 deficit = goal.target(c, p) + sum(i.withdrawal_kwh for i in s.intervals[:k]) - o.ev_kwh
-                use = (
-                    not used
-                    and total * 4 > max(baseline, p.automatic_peak_kw) + 1e-7
-                    and charged <= deficit + rounding + 1e-7
-                )
-                values[v[name][0]] = float(use)
-                used = used or use
+                if charged <= deficit + rounding + tolerance:
+                    values[v[name][0]] = 1.
+                    break
         return values
+
+    def partial_start_from(self, source: JointModel, native: list[float]) -> dict[int, float]:
+        """Map shared columns on the same frozen interval, goal and permission context."""
+        if self.snapshot is not source.snapshot and self.snapshot.digest != source.snapshot.digest:
+            return {}
+        hint: dict[int, float] = {}
+        for key, source_columns in source.linear.hint_groups.items():
+            target_columns = self.linear.hint_groups.get(key)
+            if source_columns is not None and target_columns is not None and len(source_columns) == len(target_columns):
+                hint.update((target, native[column]) for target, column in zip(target_columns, source_columns))
+        return hint
 
     def warm_from(self, flows: dict[str, list[float]]) -> list[float]:
         """Transfer by contract name; diagnostics can have different auxiliary columns."""
@@ -1237,9 +1322,12 @@ class JointModel:
         on_candidate: Callable[[list[float]], None] | None = None,
         objective_abs_gap: float | None = None,
         partial_warm: dict[int, float] | None = None,
+        capture_seed: bool = False,
     ) -> dict[str, Any]:
         before = monotonic()
         m = self.linear
+        if capture_seed and not self.exact_ev:
+            raise ValueError("Native seed capture requires the EV command-path model")
         if objective is not None and any(index in objective for index in m.variables["phase_change"]):
             self.add_continuity_limits()
         if objective is self.operations and "ess_change" not in m.variables:
@@ -1270,9 +1358,10 @@ class JointModel:
                 model.setSolution(len(integers), integers, np.rint(np.asarray(warm)[integers]))
             else:
                 model.setSolution(len(warm), np.arange(len(warm), dtype=np.int32), np.asarray(warm))
+        hint_submission = None
         if partial_warm:
             indexes = np.asarray(list(partial_warm), dtype=np.int32)
-            model.setSolution(len(indexes), indexes, np.asarray(list(partial_warm.values())))
+            hint_submission = model.setSolution(len(indexes), indexes, np.asarray(list(partial_warm.values())))
         if on_candidate is not None:
             if not self.exact_ev:
                 raise ValueError("Native candidate streaming requires the EV command-path model")
@@ -1296,6 +1385,8 @@ class JointModel:
             "bound": None,
             "gap": None,
         }
+        if hint_submission is not None:
+            result["hint_submission"] = {"columns": len(partial_warm or {}), "api_status": hint_submission.name}
         for key, value in (
             ("objective", info.objective_function_value),
             ("bound", info.mip_dual_bound),
@@ -1331,7 +1422,17 @@ class JointModel:
                         return {**result, "feasible": False, "status": "Transition candidate unresolved",
                                 "seconds": monotonic() - before}
                     result["status"] = "Transition candidate checked"
-            values = self.canonical_values(list(model.getSolution().col_value))
+            native = list(model.getSolution().col_value)
+            values = self.canonical_values(native)
+            if capture_seed:
+                audit = m.audit_seed(native, values)
+                result["seed_matrix_audit"] = audit
+                if not audit["native"]["feasible"]:
+                    return {**result, "feasible": False, "status": "Native seed failed matrix verification",
+                            "seconds": monotonic() - before}
+                if not audit["canonical"]["feasible"]:
+                    values = native
+                result["native_values"] = native
             result["canonical_objective"] = self.value(
                 objective if objective is not None else self.economic, values
             )

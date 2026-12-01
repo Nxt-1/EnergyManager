@@ -14,6 +14,12 @@ Synthetic checks on a draft based on `1f8fafa` interleaved AC Solar, P1, EV and 
 
 See `checkpoints/live-measurement-settling.md` in the external development workspace for the checkout, actual checks and environment limits. The exercise used synthetic measurements and endpoints.
 
+## V5 seed canonicalization and transfer
+
+The retained commissioning audit on 5.0.2 (`a1cca4b`) found 199 row violations after canonicalization and zero in the native seed. A bounded replay on the same revision and protocol-2 digest reproduced both counts. On HiGHS 1.15.1 the canonical hint was rejected and the raw hint was accepted. Both returned independently valid plans at EUR 82.957269. The original evidence is in external `runs/readiness-warm-start-seed-audit/` and `runs/readiness-warm-start-historical-20261130-221249/`. The repeat is in `runs/arch-038-protocol-2-replay/`.
+
+The 5.0.5 baseline rejects retired protocol 2. Labelled protocol-3 fixtures reproduced the EV induced-purchase, ESS import-guard and scoped-grant defects on that baseline. The candidate passes the complete seed matrix checks for those cases, direct purchases and house-only import with a measured prefix. Regression coverage also exercises raw semantic transfer, completion by an unrestricted HiGHS solve, and checked-seed fallback under missed starts, independent validation failures and the request deadline. See the [seed contract](specifications/OPTIMIZATION_MODEL.md#canonical-results-and-seed-hints) and external `checkpoints/arch-038-warm-start-correctness.md` for the audit and run evidence.
+
 ## V5 acceptance by area
 
 - **PostgreSQL / ARCH-029.** `42b2ea5`, `research/arch-029-recorder/REPORT.md` and `runs/v5-release-5.0.0/postgres-recorder.json`. Isolated real PostgreSQL 18.7/Recorder schema 53 verified separate ownership, source/analysis queries, Recorder cleanup and schema independence, bounded asynchronous writes, app recovery and planning exports. Historical queries used independent connections. The release fixture and `runs/v5-stage3/` also exercised pushed P1, the normal V5 worker and acceptance/reopen on a shared synthetic database. Production capacity, retention, native HA migration and cutover remain open.

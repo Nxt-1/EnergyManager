@@ -157,6 +157,9 @@ def add_ev_path(
             commands = [((committed_phase, round(kw * 1000 / (c.voltage * committed_phase)))
                          if kw and interval.available else (0, 0))]
         selector = m.variable("_ev_command", len(commands), 1., integer=True)
+        for (phase, amps), column in zip(commands, selector):
+            m.register_hint_group(("_ev_command", t, phase, amps), (column,))
+        # Compressed arcs depend on the states and commands available to this graph.
         m.equality([(column, 1.) for column in selector], 1.)
         for mode, suffix in ((1, "one"), (3, "three")):
             m.equality([(m.variables[suffix][t], 1.)] + [

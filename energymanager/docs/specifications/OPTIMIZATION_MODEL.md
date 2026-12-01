@@ -84,6 +84,16 @@ Compile the joint model and, where ESS reserve recovery is active, establish the
 
 Check matrix feasibility, variable bounds/integrality, then independently check route/stock conservation, subinterval device power, authorization, quarter totals, required service, and score calculations. Preserve best independently checked incumbents and scope. Full exact-model infeasibility can trigger the compatibility routes in [Planning](PLANNING.md#route-selection). Restricted feasibility search failure, missing data, time limit and an independently rejected result each have separate meanings. A checked incumbent may be usable with an unresolved gap. Absence of such a candidate leaves only still-usable prior authority under the application admission rules.
 
+### Canonical results and seed hints
+
+Requirement: ARCH-038
+
+Canonicalization preserves the physical decisions and their feasibility. For the V5 EV quarter indicator, integrate direct and induced purchases with the actual interval hours. For the ESS indicator, include direct purchase energy and the interval guard for house import while the PV-to-ESS mode is active, even if the realised PV-to-ESS flow is zero. The measured prefix belongs to the ceiling rows. Keep the feasible scoped grant choices from the solver.
+
+Check both the native and canonical seed against every effective seed row, column bound and integrality declaration at the solver's feasibility tolerance. Record changed columns and residuals. Reject a native vector that fails this check. If a canonical adjustment fails it, retain the matrix-checked native vector for the independent trajectory checks.
+
+Construct a primary hint from unmodified native values with matching semantic identities on the frozen inputs. Match interval, resource, quarter, scoped grant and score-tranche context as applicable. Include a command only when its interval and phase/current identify the same decision in both graphs. Omit ambiguous columns and graph-local arcs without an established match. The hint supplies initialization to the unrestricted primary. Its submission or acceptance does not establish a checked plan. Keep the independently checked seed available within the original request deadline if the hint or primary search produces no better checked plan.
+
 ## Compatibility audit
 
 Use the [compatibility source and permission policy](ECONOMICS.md#v4-compatibility-policy) for the guarded calculation. Its zero-delivery readiness prefix comes from the same frozen EV forecast as ordinary V5. Keep the exact effective snapshot and candidate context for every comparison.

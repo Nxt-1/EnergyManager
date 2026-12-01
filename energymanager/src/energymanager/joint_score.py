@@ -148,8 +148,9 @@ class JointScore:
             for cap, sign in ((tranche.cumulative_kwh, -1.), (tranche.previous_kwh, 1.)):
                 if cap <= TOL:
                     continue
-                credits = m.variable("score_credit", tranche.checkpoint + 1, cap)
-                saturated = m.variable("score_credit_saturation", len(credits), 1., integer=True)
+                scope = (tranche, cap, sign)
+                credits = m.variable("score_credit", tranche.checkpoint + 1, cap, scope=scope)
+                saturated = m.variable("score_credit_saturation", len(credits), 1., integer=True, scope=scope)
                 for k, (credit, at_cap) in enumerate(zip(credits, saturated)):
                     charged = [(flow[k], -1.) for flow in powers]
                     m.row([(credit, 1.), *charged], upper=self.entered_credit)
@@ -182,8 +183,9 @@ class JointScore:
                 continue
             required = min(capacity, self.care_caps[t])
             cuts = sorted({0., .8 * capacity, .95 * capacity, capacity, required})
-            for stock, withdrawal in ((energy[t], 0.), (energy[t + 1], interval.withdrawal_kwh)):
-                care = m.variable("score_care", 1, OPTIONAL_CARE_EUR_PER_DAY)[0]
+            for endpoint, withdrawal in ((t, 0.), (t + 1, interval.withdrawal_kwh)):
+                stock = energy[endpoint]
+                care = m.variable("score_care", 1, OPTIONAL_CARE_EUR_PER_DAY, scope=(t, endpoint))[0]
                 for low, high in zip(cuts, cuts[1:]):
                     minimum = self.care_value(low, required)
                     slope = (self.care_value(high, required) - minimum) / (high - low)
