@@ -1,3 +1,7 @@
+## 5.0.9 - ESS reserve refill timeout
+
+- On large planning grids without forecast solar in the wait window, use a checked starting plan when it proves the earliest authorized grid refill. Retain the checked plan during the ordinary search so it can be used if the search times out.
+
 ## 5.0.8 - Configurable planning budget
 
 - Use the configured planning budget through snapshot construction, the solver and admission. In configured mode, edit the limit in Advanced Settings and restart. The Home Assistant add-on option applies in demo mode.

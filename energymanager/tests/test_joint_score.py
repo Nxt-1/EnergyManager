@@ -16,6 +16,7 @@ from energymanager.optimization import JointModel
 from energymanager.planner import Planner
 from energymanager.publication import admit
 from energymanager.required_work import capture_required_work
+from energymanager.reserve_refill import prioritize_refill
 from energymanager.store import Store
 from energymanager.validation import validate
 from test_first_slice import tiny
@@ -514,6 +515,25 @@ def test_reserve_defers_to_expected_solar_and_uses_grid_if_that_pv_disappears():
     assert grid["valid"], grid.get("reason")
     assert grid["flows"]["reserve_refill_grid"][0] == pytest.approx(.1, abs=2e-6)
     assert revision.execution["ess_reserve_recovery"] == snapshot.execution["ess_reserve_recovery"]
+
+@pytest.mark.parametrize(("mandatory_first", "solar"), [(False, False), (True, False), (False, True)])
+def test_reserve_prefix_seed_requires_a_witness_without_displacing_solar_or_required_ev(mandatory_first, solar):
+    snapshot = reserve_case(mandatory_first=mandatory_first, solar=solar)
+    deadline = monotonic() + 5.
+    model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=deadline)
+    stages = []
+    blocker, seed = prioritize_refill(model, deadline, stages, seed_seconds=2.)
+    assert blocker is None
+    if mandatory_first or solar:
+        assert seed is None
+        assert stages[0]["name"] == ("reserve_solar_feasibility" if solar else "reserve_priority:0")
+    else:
+        assert seed is not None
+        _, result = seed
+        assert stages[0]["name"] == "reserve_grid_prefix_seed"
+        assert result["flows"]["reserve_refill_grid"][0] == pytest.approx(.1)
+        assert not validate(snapshot, result["flows"], joint_routes=True, exact_ev=True)
+
 
 def test_due_grid_refill_command_clears_when_measured_stock_reaches_automatic_minimum():
     snapshot = reserve_case(mandatory_first=False, solar=False)

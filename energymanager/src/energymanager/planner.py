@@ -583,13 +583,16 @@ class Planner:
             return self.failure(snapshot, "unresolved", str(exc))
         score = JointScore(model)
         self.stages = [{"name": "joint_construction", "seconds": monotonic() - compiled_at}]
-        if model.exact_ev:
-            refill_blocker = prioritize_refill(model, self.deadline, self.stages)
-            if refill_blocker:
-                return self.failure(snapshot, "unresolved", refill_blocker)
         # Native solves can return after their own limit. Reserve part of the
         # request for that delay, the audit, serialization and parent admission.
         finalization_seconds = min(8., max(.25, len(snapshot.intervals) * .004))
+        large_grid = len(snapshot.intervals) * .0015 >= 1.
+        refill_seed = None
+        if model.exact_ev:
+            seed_seconds = min(12., (self.deadline - monotonic() - finalization_seconds) * .2) if large_grid else 0.
+            refill_blocker, refill_seed = prioritize_refill(model, self.deadline, self.stages, seed_seconds=seed_seconds)
+            if refill_blocker:
+                return self.failure(snapshot, "unresolved", refill_blocker)
         remaining = self.deadline - monotonic()
         if remaining <= finalization_seconds:
             return self.failure(snapshot, "unresolved", "Joint model construction exhausted the request budget")
@@ -636,6 +639,10 @@ class Planner:
                 self.on_checked(witness)
 
         partial_warm = None
+        if refill_seed is not None:
+            seed_model, candidate = refill_seed
+            retain(candidate["values"], seed=seed_model)
+            partial_warm = model.partial_start_from(seed_model, candidate["native_values"])
         envelope = required_envelope(snapshot, o.ev_kwh)
         last_service = snapshot.checkpoint_index(envelope[-1][0]) if envelope else 0
         # Try a service-only EV path when the last increment of required work
@@ -645,13 +652,12 @@ class Planner:
         seed_prefix = None
         recovery = execution.get("ess_reserve_recovery")
         running_task = execution.get("running_task")
-        large_grid = len(snapshot.intervals) * .0015 >= 1.
         if large_grid and last_service < len(snapshot.intervals) // 2 and not recovery:
             seed_prefix = last_service
         # For late required work on a large cold-start grid, fix only the
         # continuation commands and optimize the rest of the seed trajectory.
         late_service_seed = large_grid and last_service >= len(snapshot.intervals) // 2 and not running_task and not recovery
-        if model.exact_ev and (running_task or seed_prefix is not None or late_service_seed):
+        if model.exact_ev and best_checked is None and (running_task or seed_prefix is not None or late_service_seed):
             seed_limit = 20. if seed_prefix is not None or late_service_seed else 12.
             seed_seconds = min(seed_limit, remaining * .255)
             seed_cutoff = min(monotonic() + seed_seconds, self.deadline - finalization_seconds)
