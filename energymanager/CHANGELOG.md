@@ -1,3 +1,7 @@
+## 5.0.10 - ESS reserve refill with EV goals met
+
+- Allow the checked ESS refill starting plan to leave the EV idle when all required EV charging is already satisfied. The ordinary optimizer still considers EV charging.
+
 ## 5.0.9 - ESS reserve refill timeout
 
 - On large planning grids without forecast solar in the wait window, use a checked starting plan when it proves the earliest authorized grid refill. Retain the checked plan during the ordinary search so it can be used if the search times out.
