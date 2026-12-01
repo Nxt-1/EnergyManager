@@ -516,9 +516,14 @@ def test_reserve_defers_to_expected_solar_and_uses_grid_if_that_pv_disappears():
     assert grid["flows"]["reserve_refill_grid"][0] == pytest.approx(.1, abs=2e-6)
     assert revision.execution["ess_reserve_recovery"] == snapshot.execution["ess_reserve_recovery"]
 
-@pytest.mark.parametrize(("mandatory_first", "solar"), [(False, False), (True, False), (False, True)])
-def test_reserve_prefix_seed_requires_a_witness_without_displacing_solar_or_required_ev(mandatory_first, solar):
+@pytest.mark.parametrize(("mandatory_first", "solar", "ev_goal_met"),
+                         [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
+def test_reserve_prefix_seed_requires_a_witness_without_displacing_solar_or_required_ev(
+    mandatory_first, solar, ev_goal_met,
+):
     snapshot = reserve_case(mandatory_first=mandatory_first, solar=solar)
+    if ev_goal_met:
+        snapshot = replace(snapshot, goals=(replace(snapshot.goals[0], target_soc_percent=30.),))
     deadline = monotonic() + 5.
     model = JointModel(snapshot, optional=True, joint_routes=True, exact_ev_deadline=deadline)
     stages = []
@@ -532,6 +537,8 @@ def test_reserve_prefix_seed_requires_a_witness_without_displacing_solar_or_requ
         _, result = seed
         assert stages[0]["name"] == "reserve_grid_prefix_seed"
         assert result["flows"]["reserve_refill_grid"][0] == pytest.approx(.1)
+        if ev_goal_met:
+            assert not any(result["flows"]["one"] + result["flows"]["three"])
         assert not validate(snapshot, result["flows"], joint_routes=True, exact_ev=True)
 
 

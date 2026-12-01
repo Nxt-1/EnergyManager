@@ -9,6 +9,7 @@ from typing import Any
 from .domain import instant
 from .ev_path import continued_service_path
 from .optimization import JointModel
+from .required_work import required_envelope
 from .validation import validate
 
 
@@ -145,10 +146,13 @@ def prove_grid_refill(
         return None
     # Reserve the prefix for the ESS when proposing EV commands. The seed then
     # checks those commands on the original grid with every required goal intact.
-    commands = continued_service_path(replace(s, intervals=tuple(
-        replace(interval, available=interval.available and t >= len(prefix), house_kw=interval.house_kw + idle_kw)
-        for t, interval in enumerate(s.intervals)
-    )))
+    if required_envelope(s, s.observation.ev_kwh):
+        commands = continued_service_path(replace(s, intervals=tuple(
+            replace(interval, available=interval.available and t >= len(prefix), house_kw=interval.house_kw + idle_kw)
+            for t, interval in enumerate(s.intervals)
+        )))
+    else:
+        commands = [(0, 0)] * len(s.intervals)
     if commands is None or monotonic() >= cutoff:
         return None
     try:
