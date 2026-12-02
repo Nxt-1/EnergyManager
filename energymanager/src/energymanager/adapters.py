@@ -224,11 +224,16 @@ class HomeAssistantAdapter:
             return None
         counter = self.inputs.readings["quarter_import_kwh"]
         quarter_at = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
-        prefix = self.options.quarter_energy(quarter, at)
-        prefix_known = not quarter or (counter.reported_at or counter.received_at) >= quarter_at
+        counter_row = self.subscription.rows.get(counter.entity_id, {})
+        value_received_at = counter_row.get("state_received_at", counter.received_at)
+        # Re-evaluating the cache or receiving attributes cannot make an old total newer.
+        counter_at = min(at, value_received_at, counter.reported_at or value_received_at)
+        prefix = self.options.quarter_energy(quarter, counter_at)
+        elapsed_hours = max(0.0, (counter_at - quarter_at).total_seconds()) / 3600
+        # A delayed meter reset can report a prior-quarter total with a current timestamp.
+        prefix_known = (not quarter or counter_at >= quarter_at) and prefix <= c.grid_connection_kw * elapsed_hours
         if not prefix_known:
-            # A carried nonzero counter cannot be attributed to this quarter.
-            prefix = 0.0
+            prefix = 0.0  # Keep direct grid power available for LivePeak's import estimate.
         meter = self.p1_sample
         response = self.ess_response
         confirmed = prefix_known and meter is not None

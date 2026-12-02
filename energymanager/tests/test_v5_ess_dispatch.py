@@ -2,14 +2,16 @@
 
 from copy import deepcopy
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from energymanager.adapters import HomeAssistantAdapter
 from energymanager.control import FastControl
 from energymanager.ess_reserve import EssReserve
 from energymanager.domain import Capabilities, Snapshot, json_data
 from energymanager.live_peak import DirectPeak
+from energymanager.measurements import MeasurementOptions
 from energymanager.optimization import JointModel
 from energymanager.validation import validate
 from test_first_slice import tiny
@@ -51,6 +53,99 @@ def test_idle_and_measured_allowance_across_replan_with_unchanged_power():
     replacement = deepcopy(plan)
     replacement.update(id="synthetic-replan", adopted_at=spent_at.isoformat())
     assert control.tick(replace(measured, at=spent_at), spent_at, replacement, 3).ess_kw == pytest.approx(0.)
+
+
+def test_recorded_p1_rollover_does_not_spend_ess_reserve_on_a_false_peak():
+    # Recorded timestamps and counter totals, with synthetic import power and ESS state.
+    quarter = datetime(2026, 12, 1, 23, 30, tzinfo=UTC)  # 00:30 local on 2 December.
+    s = tiny()
+    c = replace(s.capabilities, ess_automatic_soc_percent=20, ess_lower_soc_percent=5)
+    o = replace(s.observation, ess_kwh=.10 * c.ess_capacity_kwh, monthly_peak_kw=3.5, connected=False)
+    units = {"grid_import_kw": "kW", "quarter_import_kwh": "kW", "monthly_peak_kw": "kW",
+             "ess_kw": "kW", "ess_soc": "%", "pv_dc_kw": "kW"}
+    entities = {key: f"sensor.{key}" for key in units}
+    ha = HomeAssistantAdapter(
+        "http://127.0.0.1/api", entities,
+        measurement_options=MeasurementOptions(house_source="separate_grid", quarter_source="fixed_quarter_average"),
+    )
+    ha.subscription.ready = True
+    control = FastControl(c, s.policy)
+
+    def push(key, value, at):
+        ha.subscription.rows[entities[key]] = {
+            "state": str(value), "attributes": {"unit_of_measurement": units[key]},
+            "last_reported": at.isoformat(), "state_received_at": at,
+        }
+
+    def tick(seconds, energy, power):
+        at = quarter + timedelta(seconds=seconds)
+        changed = {entities["grid_import_kw"]}
+        push("grid_import_kw", power, at)
+        if energy is not None:
+            push("quarter_import_kwh", energy * 4, at)
+            changed.add(entities["quarter_import_kwh"])
+        ha.update_inputs(changed, at)
+        direct = ha.direct_peak(c, at)
+        assert direct is not None
+        command = control.tick(replace(o, at=at, house_kw=power), at, None, 1,
+                                  direct=direct, require_direct=True)
+        return direct, command
+
+    before = quarter - timedelta(seconds=.963)
+    for key, value in {"monthly_peak_kw": 3.5, "ess_kw": 0., "ess_soc": 10., "pv_dc_kw": 0.}.items():
+        push(key, value, before)
+    old, _ = tick(-.963, .663, .7)
+    rollover, _ = tick(.017, .664, .7)
+    rollover_estimate = control.estimated_quarter_kwh
+    tick(.517, None, .7)
+    fallback_estimate = control.estimated_quarter_kwh
+    reset, _ = tick(1.230, .00075, .7)
+    later, _ = tick(8.036, .0055, .837)
+    at_risk, command = tick(868., .20075, 1.53)
+
+    assert command.ess_kw == 0.
+    assert not control.peak_evidence["ess_peak_override"]
+    assert control.peak_evidence["protection_target_kw"] == 3.5
+    assert control.estimated_quarter_kwh == pytest.approx(.0055 + .837 * (868. - 8.036) / 3600)
+    assert old.prefix_kwh == pytest.approx(.663)
+    assert (rollover.prefix_kwh, rollover.response_confirmed) == (0., False)
+    assert rollover_estimate == 0.
+    assert fallback_estimate == pytest.approx(.7 * .5 / 3600)
+    assert reset.prefix_kwh == pytest.approx(.00075) and reset.response_confirmed
+    assert later.prefix_kwh == pytest.approx(.0055)
+    assert at_risk.response_confirmed
+
+    # A separate synthetic quarter has a genuine late threat in the same operating state.
+    genuine, command = tick(900. + 868., .86547, 1.53)
+    assert genuine.response_confirmed
+    assert control.peak_evidence["ess_peak_override"]
+    assert command.ess_kw > 0.
+
+
+def test_rejected_cached_p1_total_does_not_become_plausible_with_age():
+    at = datetime(2026, 12, 2, 0, 30, 0, 17000, tzinfo=UTC)
+    values = {"grid_import_kw": (.7, "kW"), "quarter_import_kwh": (.664, "kWh"), "monthly_peak_kw": (3.5, "kW"),
+              "ess_kw": (0., "kW"), "ess_soc": (10., "%"), "pv_dc_kw": (0., "kW")}
+    entities = {key: f"sensor.{key}" for key in values}
+    ha = HomeAssistantAdapter(
+        "http://127.0.0.1/api", entities,
+        measurement_options=MeasurementOptions(house_source="separate_grid", quarter_source="energy"),
+    )
+    ha.subscription.ready = True
+    ha.subscription.configure(set(entities.values()))
+    initial = {"a": {entities[key]: {"s": str(value), "lu": at.timestamp(), "a": {"unit_of_measurement": unit}}
+                     for key, (value, unit) in values.items()}}
+    ha.update_inputs(ha.subscription.update(ha.subscription.epoch, initial, at), at)
+    # After three minutes the value fits the evaluation time, but the cached reading was impossible when sampled.
+    later = at + timedelta(minutes=3)
+    direct = ha.direct_peak(Capabilities(), later)
+    assert direct is not None and direct.prefix_kwh == 0.
+
+    entity = entities["quarter_import_kwh"]
+    metadata = {"c": {entity: {"+": {"lu": later.timestamp(), "a": {"icon": "mdi:flash"}}}}}
+    ha.update_inputs(ha.subscription.update(ha.subscription.epoch, metadata, later), later)
+    direct = ha.direct_peak(Capabilities(), later)
+    assert direct is not None and direct.prefix_kwh == 0.
 
 
 def test_direct_p1_harmless_spike_and_late_threat_with_or_without_reserve():
