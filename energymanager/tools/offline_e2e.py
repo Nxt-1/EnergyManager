@@ -30,8 +30,8 @@ from energymanager.store import Store
 from energymanager.load_forecast import LoadSample
 from energymanager.bosch import FIELDS
 from energymanager.web import create_web
-from energymanager.journeys import Journeys
-from energymanager.routing import GoogleRoutesClient, RefereeJourneyRouter
+from energymanager.google_calendar import GoogleCalendarClient
+from trip_calendar_preview import SyntheticProviders
 
 
 class VerificationResolver(AbstractResolver):
@@ -49,7 +49,7 @@ class VerificationResolver(AbstractResolver):
 
 
 async def run(*, serve: bool = False, preview_fault: str | None = None,
-              history_fixture: bool = False, calendar_fixture: bool = False, routing_fixture: bool = False,
+              history_fixture: bool = False, routing_fixture: bool = False,
               ev_fault_fixture: bool = False, planner_failure_fixture: bool = False,
               profiles_fixture: bool = False, deadline_margin_fixture: bool = False,
               feedback_fixture: bool = False, port: int = 8102, artifacts_dir: Path | None = None) -> None:
@@ -88,8 +88,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                            "finish": "unavailable", "progress": "0"}.items():
             values[bosch_entities[key].split(".")[1]] = value, "%" if key == "progress" else None
         values["synthetic_bosch_delay"] = 0, "s"
-    if calendar_fixture:
-        values["ev_soc"] = (90, "%")  # Enough measured energy for both provisional trips and daily readiness.
+    if routing_fixture:
+        values["ev_soc"] = (90, "%")  # Enough measured energy for the referee drives and daily readiness.
 
     def state_row(entity: str) -> dict:
         key = entity.split(".", 1)[-1]
@@ -261,14 +261,19 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         distance = 47000 if "address" in body["origin"] else 42000
         return web.json_response({"routes": [{"distanceMeters": distance, "duration": "1800s"}]})
 
-    async def calendar_feed(request: web.Request) -> web.Response:
-        def item(uid: str, hours: int) -> str:
-            start = (issued + timedelta(hours=hours)).strftime("%Y%m%dT%H%M%SZ")
-            return f"BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART:{start}\r\nSUMMARY:SYNTHETIC {uid}\r\nLOCATION:Fixture hall, Test town\r\nEND:VEVENT\r\n"
-        events = item("referee-match", 24)
-        if request.match_info["name"] == "second":
-            events += item("second-match", 48)
-        return web.Response(text="BEGIN:VCALENDAR\r\nVERSION:2.0\r\n" + events + "END:VCALENDAR\r\n")
+    class SyntheticRefereeCalendar(SyntheticProviders):
+        async def calendar(self, request: web.Request) -> web.Response:
+            if request.match_info.get("calendar") == "synthetic-work":
+                start = issued + timedelta(hours=24)
+                event = {
+                    "id": "referee-match", "iCalUID": "synthetic-referee-match", "summary": "SYNTHETIC referee match",
+                    "location": "Fixture hall, Test town", "start": {"dateTime": start.isoformat()},
+                    "end": {"dateTime": (start + timedelta(hours=2)).isoformat()},
+                }
+                return web.json_response({"items": [event], "nextSyncToken": "synthetic-referee"})
+            return await super().calendar(request)
+
+    provider = SyntheticRefereeCalendar()
     fake.add_routes(
         [
             web.get("/core/websocket", websocket),
@@ -277,7 +282,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
             web.get("/core/api/states", states),
             web.get("/core/api/services", services),
             web.get("/weather", weather),
-            web.get("/calendar/{name}", calendar_feed),
+            web.get("/calendar/v3/users/me/calendarList", provider.calendar),
+            web.route("*", "/calendar/v3/calendars/{calendar}/events", provider.calendar),
+            web.route("*", "/calendar/v3/calendars/{calendar}/events/{tail:.*}", provider.calendar),
             web.post("/synthetic-google-routes", google_routes),
             web.post("/core/api/services/{domain}/{service}", service),
         ]
@@ -299,10 +306,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         config["allow_remote"] = False
         config["ev_diagnostics"] = {key: f"sensor.{key}" for key in
                                     ("ev_status", "charger_status", "charger_error", "heartbeat", "charge_allowed", "vehicle_charging")}
-        if calendar_fixture:
-            config["calendars"] = [{"id": name, "label": f"SYNTHETIC {name}",
-                                     "url": f"https://calendar.example/{name}",
-                                     **({"routing": True} if routing_fixture else {})} for name in ("referee", "second")]
+        if routing_fixture:
+            config["maps"] = {"api_key": "synthetic-routing-key"}
         path = stem.with_suffix(".json")
         path.write_text(json.dumps(config), encoding="utf-8")
         store = Store(stem.with_suffix(".sqlite"))
@@ -315,14 +320,12 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
             kwargs.setdefault("connector", aiohttp.TCPConnector(resolver=VerificationResolver(endpoint.port)))
             return original_session(*args, **kwargs)
 
-        async def local_calendar(url: str) -> bytes:
-            assert calendar_fixture and url in ("https://calendar.example/referee", "https://calendar.example/second")
-            async with original_session() as session:
-                async with session.get(endpoint.make_url("/calendar/" + url.rsplit("/", 1)[-1])) as response:
-                    assert response.status == 200
-                    return await response.read()
+        def local_calendar(oauth):
+            return GoogleCalendarClient(oauth.session, "synthetic", str(endpoint.make_url("/calendar/v3")))
 
-        with patch("energymanager.routing.ROUTES_URL", str(endpoint.make_url("/synthetic-google-routes"))), patch("aiohttp.ClientSession", local_session), patch("energymanager.calendars.fetch_calendar", local_calendar), patch.dict("os.environ", {
+        with patch("energymanager.routing.ROUTES_URL", str(endpoint.make_url("/synthetic-google-routes"))), patch(
+            "aiohttp.ClientSession", local_session
+        ), patch("energymanager.trip_calendar.AuthorizedCalendar", local_calendar), patch.dict("os.environ", {
             "SUPERVISOR_TOKEN": "synthetic-supervisor-credential"
         }):
             application = configured_application(path, store, addon=True,
@@ -395,16 +398,18 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         raise web.HTTPBadRequest(text="Unknown SYNTHETIC feedback fixture action")
                     return web.json_response({"synthetic":True,"action":action})
                 server_app.router.add_post('/synthetic/feedback', feedback_preview)
-            if routing_fixture:
-                application.journeys = Journeys(application, router=RefereeJourneyRouter(
-                    GoogleRoutesClient("synthetic-routing-key", allow_requests=True)))
             async with TestClient(TestServer(server_app, port=port if serve else None)) as client:
+                if routing_fixture:
+                    application.trips.oauth.data["webhook_uri"] = "https://synthetic.invalid/push"
+                    response = await client.post("/api/ev/calendar", headers={"X-EnergyManager": "1"}, json={
+                        "action": "connect", "calendar": "synthetic-ev", "referee_selected": ["synthetic-work"],
+                    })
+                    assert response.status == 200, await response.text()
                 # Cancel an actual full-horizon HiGHS solve through the public button API.
                 async with asyncio.timeout(30):
                     while (application.planning_activity.get("state") != "calculating"
                            or application.planning_activity.get("stage") == "inputs"
-                           or routing_fixture and (len(application.journeys.requests) != 2
-                                                       or application.journeys.needs_attention)):
+                           or routing_fixture and len(application.goals) != 2):
                         await asyncio.sleep(.05)
                 cancelled_request = application.planning_request_id
                 cancelled_pid = application.worker.process.pid
@@ -419,7 +424,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 while monotonic() < deadline and (
                         application.accepted is None or routing_fixture and (
                             application.accepted["revision"] != application.revision
-                            or application.journeys.needs_attention)):
+                            or len(provider.events) != 2)):
                     await asyncio.sleep(0.2)
                 assert application.accepted is not None, (application.status, application.error)
                 energy = await (await client.get("/api/daily-energy")).json()
@@ -443,13 +448,15 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     "SELECT 1 FROM events WHERE kind='planning_cancelled' "
                     "AND json_extract(body,'$.request_id')=? LIMIT 1", (cancelled_request,)).fetchone()
                 assert cancelled is not None
-                if calendar_fixture:
-                    assert len([goal for goal in current["goals"] if goal.get("calendar")]) == 2
-                    assert len(current["calendars"]) == 2 and not any(item["error"] for item in current["calendars"])
-                    assert all(goal["distance_km"] == (89 if routing_fixture else 50) for goal in current["goals"])
-                    if routing_fixture:
-                        assert len(route_queries) == 6
-                        assert all(item["state"] == "resolved" for item in current["routes"]["items"])
+                if routing_fixture:
+                    matches = current["trip_calendar"]["matches"]
+                    assert len(matches) == 1
+                    assert current["trip_calendar"]["referee_sync"] == "synchronized"
+                    assert len(provider.events) == 2 and len(route_queries) == 3
+                    goals = {goal["id"]: goal for goal in current["goals"]}
+                    planned = {goal["id"] for goal in current["accepted"]["goals"]}
+                    assert len(goals) == 2 and goals.keys() <= planned
+                    assert sorted(goal["distance_km"] for goal in goals.values()) == [42, 47]
                 assert current["accepted"]["valid"] and current["provenance"].startswith("SYNTHETIC")
                 assert abs(current["observation"]["house_kw"] - 0.4) < 1e-9
                 assert current["observation"]["ev_phase_source"] == "goe_selector"
@@ -550,8 +557,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     "switch_control_max_seconds": max(application.response_seconds[baseline_ticks:], default=0),
                     "switch_control_ticks": len(application.response_seconds) - baseline_ticks,
                     "fake_service_calls": len(calls),
-                    "calendar_imports": len([goal for goal in current["goals"] if goal.get("calendar")]),
-                    "calendar_fixture": calendar_fixture,
+                    "referee_matches": len(current["trip_calendar"]["matches"]),
                     "routing_fixture": routing_fixture,
                     "synthetic_route_queries": len(route_queries),
                     "initial_ev_soc_percent": values["ev_soc"][0],
@@ -690,10 +696,8 @@ if __name__ == "__main__":
                         help="Seed labelled synthetic appliance recordings and fake power sensors; requires --serve")
     parser.add_argument("--history-fixture", action="store_true",
                         help="Seed explicitly SYNTHETIC old graph measurements, including gaps")
-    parser.add_argument("--calendar-fixture", action="store_true",
-                        help="Sync two SYNTHETIC calendar feeds served only by the local fake endpoint")
     parser.add_argument("--routing-fixture", action="store_true",
-                        help="Route two calendar journeys through a local fake Google endpoint")
+                        help="Route a synthetic Google referee match through fake Maps and the full planner")
     parser.add_argument("--ev-fault-fixture", action="store_true",
                         help="Show a SYNTHETIC unresolved EV incident and five-minute diagnostic trace")
     parser.add_argument("--planner-failure-fixture", action="store_true",
@@ -719,7 +723,6 @@ if __name__ == "__main__":
         parser.error("--deadline-margin-fixture requires --serve")
     asyncio.run(run(serve=arguments.serve, preview_fault=arguments.input_fault,
                     history_fixture=arguments.history_fixture,
-                    calendar_fixture=arguments.calendar_fixture or arguments.routing_fixture,
                     routing_fixture=arguments.routing_fixture,
                     ev_fault_fixture=arguments.ev_fault_fixture,
                     planner_failure_fixture=arguments.planner_failure_fixture,

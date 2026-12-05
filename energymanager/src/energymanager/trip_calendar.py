@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable, Iterable
 from copy import deepcopy
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -14,7 +15,8 @@ import aiohttp
 
 from .calendar_oauth import AuthorizedCalendar, CalendarOAuth
 from .domain import Goal, instant
-from .google_calendar import CalendarError
+from .google_calendar import CalendarError, SupersededCalendarRequest, calendar_request_guard
+from .referee_calendar import DETAIL_ROLES, SOURCE_WINDOW, legacy_occurrences, referee_events
 from .routing import GoogleRoutesClient, Location, RouteLeg, RoutingUnavailable, home_coordinates
 from .trip_events import validate_drive
 from .trip_places import TripPlaces
@@ -43,6 +45,10 @@ class TripCalendar:
         self.router: GoogleRoutesClient | None = None
         self.last_sync: datetime | None = None
         self.force_routes = False
+        self.maps_key = ""
+        self.last_referee_sync: datetime | None = None
+        self.referee_sync = "inactive"
+        self.referee_generation = 0
 
     def save(self) -> None:
         self.app.store.put("trip_calendar_v1", self.data)
@@ -66,8 +72,6 @@ class TripCalendar:
     def enable(self) -> None:
         self.data["enabled"] = True
         self.save()
-        if self.app.calendars:
-            self.app.calendars.reconcile()
         self.wake.set()
 
     def upsert(self, data: dict[str, Any], identity: str | None = None) -> dict[str, Any]:
@@ -177,8 +181,6 @@ class TripCalendar:
         else:
             self.trips.delete(identity, self.app.now())
         self.save()
-        if self.app.calendars:
-            self.app.calendars.reconcile()
         self.project()
         self.wake.set()
 
@@ -296,15 +298,127 @@ class TripCalendar:
                     self.trips.acknowledge(child["id"], self.trips.state["trips"][child["id"]]["revision"])
             self.save()
 
-    def sources(self, source: str, events: list[dict[str, Any]], complete: bool) -> None:
+    def referee_selection_changed(self) -> None:
+        self.referee_generation += 1
+        self.last_referee_sync = None
+        self.wake.set()
+
+    async def reconcile_referees(self) -> None:
+        if not self.sync or not self.sync.state["connected"] or not self.data.get("referee_selected"):
+            self.referee_sync = "inactive"
+            return
+        sync = self.sync
+        generation = (self.referee_generation, sync.generation)
+        refresh_token = self.oauth.data.get("refresh_token") if self.oauth else None
+        selected = set(self.data["referee_selected"]) - {self.trips.state["binding"]}
+        if not selected:
+            self.referee_sync = "inactive"
+            return
+
+        def current() -> bool:
+            return (
+                generation == (self.referee_generation, sync.generation)
+                and sync.state["connected"]
+                and (not self.oauth or self.oauth.data.get("refresh_token") == refresh_token)
+            )
+
+        now = self.app.now()
+        self.last_referee_sync = now
+        guard = calendar_request_guard.set(current)
+        try:
+            calendars = await sync.client.calendars()
+            sources = {item["id"]: item for item in calendars if item.get("accessRole") in DETAIL_ROLES}
+            if not selected <= sources.keys():
+                raise ValueError("Referee calendars require access to event details")
+            canonical: dict[str, dict[str, Any]] = {}
+            rolling: set[str] = set()
+            for calendar in sorted(selected):
+                events, unbounded = await referee_events(sync.client, calendar, now)
+                rolling.update(unbounded)
+                label = sources[calendar].get("summaryOverride") or sources[calendar].get("summary")
+                for event in events:
+                    item = canonical.setdefault(event["key"], {**event, "source_label": label, "calendars": []})
+                    item["calendars"].append(calendar)
+            if not current():
+                return
+            self.adopt_referee_identities(canonical.values())
+        except SupersededCalendarRequest:
+            return
+        except (CalendarError, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+            if current():
+                self.referee_sync = "unavailable"
+            return
+        finally:
+            calendar_request_guard.reset(guard)
+
+        def covered(event: dict[str, Any]) -> bool:
+            source_calendars = set(event.get("calendars", []))
+            if not source_calendars <= selected:
+                return False  # Deselecting a calendar supplies no evidence about its events.
+            if source_calendars and not event.get("rolling") and event.get("uid") not in rolling:
+                return True
+            limit = now + SOURCE_WINDOW
+            return instant(event["start"]) < limit and (
+                not event.get("recurrence_id") or not source_calendars or instant(event["recurrence_id"]) < limit
+            )
+
+        for event in canonical.values():
+            event["rolling"] = event["uid"] in rolling
+        self.sources("referee", list(canonical.values()), True, covered=covered)
+        self.referee_sync = "synchronized"
+
+    def adopt_referee_identities(self, events: Iterable[dict[str, Any]]) -> None:
+        # Legacy feed IDs also identify provisional or routed goals that predate the trip store.
+        legacy: dict[str, list[tuple[dict[str, Any], str]]] = {}
+        for feed, cached in self.app.store.get("calendar_cache", {}).items():
+            for event in cached.get("events", []):
+                goal_id = "calendar-" + sha256(f"{feed}:{event['key']}".encode()).hexdigest()[:32]
+                legacy.setdefault(event["uid"], []).append((event, goal_id))
+        known: dict[str, list[tuple[dict[str, Any], str]]] = {}
+        for identity, match in self.data["matches"].items():
+            event = match["event"]
+            if match["source"] == "referee" and event.get("uid"):
+                known.setdefault(event["uid"], []).append((event, identity))
+
+        for event in events:
+            uid = event["uid"]
+            occurrence = event["recurrence_id"]
+            zones = {event.get("timezone") or self.app.policy.timezone}
+
+            def corresponds(old: dict[str, Any]) -> bool:
+                raw = old.get("recurrence_id", "")
+                if raw == occurrence:
+                    return True
+                try:
+                    return occurrence in legacy_occurrences(raw, zones)
+                except (ValueError, KeyError):
+                    return False
+
+            adopted = [(saved, identity) for saved, identity in known.get(uid, []) if corresponds(saved)]
+            if adopted:
+                # The canonical Google identity takes precedence once it has been adopted.
+                previous, identity = min(adopted, key=lambda pair: (not pair[0].get("calendars"), pair[1]))
+                event["match_id"] = identity
+                event["legacy_ids"] = previous.get("legacy_ids", ["calendar-" + identity])
+            event["legacy_ids"] = sorted(set(event.get("legacy_ids", [])) | {
+                identity for saved, identity in legacy.get(uid, []) if corresponds(saved)
+            })
+
+    def sources(
+        self, source: str, events: list[dict[str, Any]], complete: bool,
+        *, covered: Callable[[dict[str, Any]], bool] | None = None,
+    ) -> None:
         known = set()
         changed = False
         for event in events:
-            key = sha256(f"{source}:{event['key']}".encode()).hexdigest()[:32]
+            key = event.get("match_id") or sha256(f"{source}:{event['key']}".encode()).hexdigest()[:32]
             known.add(key)
             previous = self.data["matches"].get(key)
-            fingerprint = sha256(f"{event['start']}:{event['location']}".encode()).hexdigest()
-            if previous is None or previous["fingerprint"] != fingerprint:
+            start = instant(event["start"])
+            fingerprint = sha256(f"{start.isoformat()}:{event['location']}".encode()).hexdigest()
+            if previous is None or (
+                instant(previous["event"]["start"]), previous["event"]["location"]
+            ) != (start, event["location"]):
                 changed = True
                 self.data["matches"][key] = {
                     "id": key,
@@ -316,10 +430,9 @@ class TripCalendar:
                     "missing": False,
                     "removed": False,
                 }
-            elif previous.get("missing"):
-                previous["missing"] = False
-                changed = True
-            elif previous.get("event") != event:
+            elif previous.get("missing") or previous["event"] != event:
+                if previous.get("missing"):
+                    previous["missing"] = False
                 previous["event"] = event
                 changed = True
         if complete:
@@ -328,6 +441,7 @@ class TripCalendar:
                     item["source"] == source
                     and key not in known
                     and not item.get("removed")
+                    and (covered is None or covered(item["event"]))
                     and instant(item["event"]["start"]) + timedelta(hours=3) > self.app.now()
                 ):
                     if not item.get("missing"):
@@ -364,10 +478,7 @@ class TripCalendar:
         return sha256(f"{match}:{leg}".encode()).hexdigest()[:32]
 
     async def leg(self, origin: str, destination: str, at: datetime, traffic: bool) -> RouteLeg:
-        settings = self.app.journeys.settings if self.app.journeys else {}
-        router = self.router or GoogleRoutesClient(
-            settings.get("api_key", ""), allow_requests=bool(settings.get("api_key"))
-        )
+        router = self.router or GoogleRoutesClient(self.maps_key, allow_requests=bool(self.maps_key))
         left: Location = origin
         right: Location = destination
         if "Home" in (origin, destination):
@@ -459,10 +570,16 @@ class TripCalendar:
             "start": (start + timedelta(hours=2.5)).isoformat(),
             "end": (start + timedelta(hours=3.5)).isoformat(),
         }
+        maps_key = self.maps_key
         estimates = [await self.estimate(outward), await self.estimate(back)]
-        if self.data["matches"].get(key) is not match:
+        if self.data["matches"].get(key) is not match or self.maps_key != maps_key:
             return  # Ignore route responses for a superseded source revision.
         # Both routes must be checked before replacing either last-good drive.
+        staged = TripStore(self.app.store)
+        staged.state = deepcopy(self.trips.state)
+        staged.defer_writes = True
+        resolved = self.data["resolved"].copy()
+        updated = {**match}
         for leg, drive, estimate in zip(("out", "back"), (outward, back), estimates, strict=True):
             identity = self.leg_id(key, leg)
             drive.update(
@@ -472,32 +589,40 @@ class TripCalendar:
                     if field in estimate
                 }
             )
-            trip = self.trips.edit(
+            trip = staged.edit(
                 drive, self.app.now(), identity=identity, actor="automatic", source_change=True
             )
-            self.data["resolved"][identity] = {
+            resolved[identity] = {
                 **estimate,
                 "revision": trip["revision"],
                 "checked_at": self.app.now().isoformat(),
             }
-        match["regenerate"] = False
-        match.pop("error", None)
+        updated["regenerate"] = False
+        updated.pop("error", None)
         if match["changed"]:
-            self.trips.notice(key, match["fingerprint"], "match_changed")
-        self.save()
+            staged.notice(key, match["fingerprint"], "match_changed")
+        matches = {**self.data["matches"], key: updated}
+        data = {**self.data, "resolved": resolved, "matches": matches}
+        self.app.store.put_states({"ev_trips_v1": staged.state, "trip_calendar_v1": data})
+        self.trips.state = staged.state
+        self.data = data
 
     async def refresh_routes(self) -> None:
+        force_routes, self.force_routes = self.force_routes, False
         for match in list(self.data["matches"].values()):
-            if match.get("regenerate") and not match.get("removed"):
+            if match.get("regenerate") and not match.get("removed") and not match.get("missing"):
                 if (
                     match.get("retry_at")
                     and instant(match["retry_at"]) > self.app.now()
-                    and not self.force_routes
+                    and not force_routes
                 ):
                     continue
+                maps_key = self.maps_key
                 try:
                     await self.generate(match)
                 except (RoutingUnavailable, ValueError, aiohttp.ClientError, TimeoutError):
+                    if self.data["matches"].get(match["id"]) is not match or self.maps_key != maps_key:
+                        continue
                     match["error"] = "Routes unavailable; previous drives retained"
                     match["failures"] = match.get("failures", 0) + 1
                     delay = min(14400, 300 * 2 ** min(6, match["failures"] - 1))
@@ -524,7 +649,7 @@ class TripCalendar:
                     instant(drive["start"]) > self.app.now() + timedelta(days=7)
                     or self.app.now() - instant(old["checked_at"]) < timedelta(hours=4)
                 )
-                and not self.force_routes
+                and not force_routes
             ):
                 continue
             revision = drive["revision"]
@@ -532,12 +657,15 @@ class TripCalendar:
                 old.get("attempt_revision") == revision
                 and old.get("retry_at")
                 and instant(old["retry_at"]) > self.app.now()
-                and not self.force_routes
+                and not force_routes
             ):
                 continue
+            maps_key = self.maps_key
             try:
                 estimate = await self.estimate(drive)
             except (RoutingUnavailable, ValueError, aiohttp.ClientError, TimeoutError):
+                if self.trips.state["trips"][key]["revision"] != revision or self.maps_key != maps_key:
+                    continue
                 failures = old.get("failures", 0) + 1 if old.get("attempt_revision") == revision else 1
                 delay = min(14400, 300 * 2 ** min(6, failures - 1))
                 self.data["resolved"][key] = {
@@ -549,7 +677,7 @@ class TripCalendar:
                 }
                 self.trips.notice(key, revision, "invalid_endpoints")
                 continue
-            if self.trips.state["trips"][key]["revision"] != revision:
+            if self.trips.state["trips"][key]["revision"] != revision or self.maps_key != maps_key:
                 continue
             changed = {
                 field: estimate[field]
@@ -586,9 +714,6 @@ class TripCalendar:
             if warning:
                 self.trips.notice(key, drive.get("edit_revision", revision), "duration")
         self.save()
-        self.force_routes = False
-        if self.app.calendars:
-            self.app.calendars.reconcile()
         self.project()
 
     def project(self) -> None:
@@ -697,6 +822,12 @@ class TripCalendar:
             async with self.lock:
                 self.adopt_series()
                 self.expand(self.app.now(), self.app.now() + timedelta(days=7))
+                if (
+                    self.last_referee_sync is None
+                    or self.app.now() - self.last_referee_sync >= timedelta(minutes=5)
+                    or self.force_routes
+                ):
+                    await self.reconcile_referees()
                 await self.refresh_routes()
                 if (
                     self.sync
@@ -767,11 +898,12 @@ class TripCalendar:
             "pending": len(self.trips.pending()),
             "calendar": self.trips.state["binding"],
             "selected": self.data["selected"],
+            "referee_selected": self.data.get("referee_selected", []),
+            "referee_sync": self.referee_sync,
             "oauth": self.oauth.status() if self.oauth else {"configured": False, "authorized": False},
         }
 
     def places(self) -> TripPlaces:
         if not self.session:
             raise ValueError("Calendar service is starting")
-        settings = self.app.journeys.settings if self.app.journeys else {}
-        return TripPlaces(self.session, settings.get("api_key", ""))
+        return TripPlaces(self.session, self.maps_key)

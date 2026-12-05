@@ -92,6 +92,7 @@ class GoogleCalendarClient:
         if token:
             params["syncToken"] = token
         result: list[dict[str, Any]] = []
+        pages = set()
         while True:
             page = await self.request("GET", self.events_path(calendar), params=params)
             items = page.get("items", [])
@@ -103,7 +104,11 @@ class GoogleCalendarClient:
                 if not isinstance(next_token, str) or not next_token:
                     raise ValueError("Calendar response has no reconciliation token")
                 return result, next_token
-            params["pageToken"] = page["nextPageToken"]
+            next_page = page["nextPageToken"]
+            if next_page in pages:
+                raise ValueError("Repeated Calendar event page")
+            pages.add(next_page)
+            params["pageToken"] = next_page
 
     async def get(self, calendar: str, identity: str) -> dict[str, Any]:
         return await self.request("GET", self.events_path(calendar) + "/" + quote(identity, safe=""))
@@ -117,6 +122,29 @@ class GoogleCalendarClient:
             if not page.get("nextPageToken"):
                 return result
             params["pageToken"] = page["nextPageToken"]
+
+    async def referee_instances(
+        self, calendar: str, master: str, start: str, end: str | None
+    ) -> list[dict[str, Any]]:
+        path = self.events_path(calendar) + "/" + quote(master, safe="") + "/instances"
+        params = {"timeMin": start, "maxResults": "250"}
+        if end:
+            params["timeMax"] = end
+        events: list[dict[str, Any]] = []
+        pages = set()
+        while True:
+            page = await self.request("GET", path, params=params)
+            items = page.get("items", [] if page.get("kind") == "calendar#events" else None)
+            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+                raise ValueError("Invalid Calendar instance page")
+            events.extend(items)
+            token = page.get("nextPageToken")
+            if not token:
+                return events
+            if token in pages:
+                raise ValueError("Repeated Calendar instance page")
+            pages.add(token)
+            params["pageToken"] = token
 
     async def instance(self, calendar: str, master: str, original_start: str) -> dict[str, Any]:
         return await self.request(

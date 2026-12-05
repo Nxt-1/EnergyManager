@@ -23,7 +23,6 @@ from .connections import HomeAssistantConnection
 from .notifications import NotificationTarget
 from .domain import Capabilities, Policy
 from .measurements import installation_configuration
-from .calendars import calendar_sources
 
 
 @dataclass(frozen=True)
@@ -48,8 +47,6 @@ def setting_fields() -> tuple[SettingField, ...]:
         SettingField("maps.api_key", "Google Routes API key", "Google Maps", "secret", required=False,
                      help="Save a valid Routes API key to activate routing immediately. Leave blank to keep the saved key, or clear it to stop new requests."),
     ])
-    result.append(SettingField("calendars", "Subscribed calendars", "EV calendars", "calendars", required=False,
-                               help="Label each iCalendar link. Enable Google Maps per calendar to calculate attendance journeys. Other calendars retain labelled provisional 50 km/four-hour trips. Save and restart to sync."))
     measurements = (
         ("ev_soc", "EV state of charge", ("%",)),
         ("ev_total_kwh", "go-e Total energy · eto", ("Wh", "kWh")),
@@ -219,12 +216,6 @@ class ConfigurationFile:
             errors["maps.api_key"] = "Maps settings must be an object"
         for field in SETTING_FIELDS:
             value = field_value(document, field.path)
-            if field.kind == "calendars":
-                try:
-                    calendar_sources(value)
-                except ValueError as exc:
-                    errors[field.path] = str(exc)
-                continue
             if not field.required and (value is None or value == ""):
                 continue
             if field.kind == "notification":
@@ -313,11 +304,7 @@ class ConfigurationFile:
                 if path == "maps.api_key" and value == "":
                     continue  # An empty redacted field never erases a saved credential.
                 parent[keys[-1]] = "" if path == "maps.api_key" and value is None else value
-            if "calendars" in document:
-                try:
-                    document["calendars"] = calendar_sources(document["calendars"])
-                except ValueError as exc:
-                    raise SettingsValidationError({"calendars": str(exc)}) from exc
+            document.pop("calendars", None)
             self.validate(document)
             if document == json.loads(original):
                 return {**self.read(), "backup": None}

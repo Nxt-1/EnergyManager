@@ -17,14 +17,13 @@ from aiohttp.http_exceptions import HttpProcessingError
 
 from .domain import instant, json_data
 from .service import Application
+from .referee_calendar import DETAIL_ROLES
 from .settings import ConfigurationConflict, ConfigurationFile, SettingsValidationError
 from .hardware import HardwareControl
 from .control import GuardedActuator
 from . import __version__
 from .dashboard import dashboard_manifest
 from .graph_history import graph_history
-from .calendars import CalendarSync
-from .journeys import Journeys
 from .ev_faults import incident_report
 from .google_calendar import CalendarError
 from .diagnostics import Diagnostics
@@ -63,8 +62,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
     if configuration:
         application.hardware = HardwareControl(application, configuration)
         if not application.demo and not application.configuration_error:
-            application.journeys = Journeys(application, configuration.routing_settings())
-            application.calendars = CalendarSync(application, configuration.started_values.get("calendars"))
+            application.trips.maps_key = configuration.routing_settings().get("api_key", "")
     @web.middleware
     async def boundary(request: web.Request, handler: Any) -> web.StreamResponse:
         # These two exact endpoints are the only proxy-exposed exceptions. OAuth
@@ -91,6 +89,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             except Exception as exc:
                 logger.error("Calendar OAuth callback failed (%s)", type(exc).__name__)
                 raise web.HTTPInternalServerError() from None
+            application.trips.referee_selection_changed()
             return web.Response(text="Calendar authorized. Return to EnergyManager to select your calendars.")
         peer = request.transport.get_extra_info("peername") if request.transport else None
         ingress = (
@@ -176,24 +175,29 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             sync = owner.sync
             if sync and sync.state["connected"]:
                 generation = sync.generation
+                selected = owner.data["selected"]
+
+                def current_context() -> bool:
+                    return sync.current(generation) and owner.data["selected"] == selected
+
                 try:
-                    for calendar in owner.data["selected"]:
+                    for calendar in selected:
                         if calendar == owner.trips.state["binding"]:
                             continue
                         events = await sync.client.window(calendar, start.isoformat(), end.isoformat())
-                        if not sync.current(generation):
+                        if not current_context():
                             context.clear()
                             break
                         context.extend({"id": calendar + ":" + item["id"], "title": item.get("summary", "Appointment"),
                                         "start": item["start"].get("dateTime", item["start"].get("date")),
                                         "end": item["end"].get("dateTime", item["end"].get("date")), "editable": False}
                                        for item in events if item.get("status") != "cancelled")
-                    if sync.current(generation):
+                    if current_context():
                         owner.data["context"] = {"start": start.isoformat(), "end": end.isoformat(), "events": context}
                         owner.save()
                 except (CalendarError, aiohttp.ClientError, TimeoutError):
                     context.clear()
-                    if sync.current(generation):
+                    if current_context():
                         sync.status = "unavailable"
                         cached = owner.data.get("context", {})
                         context = cached.get("events", []) if isinstance(cached, dict) else []
@@ -206,6 +210,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             if not owner.oauth:
                 raise ValueError("Calendar service is starting")
             owner.oauth.configure(data)
+            owner.referee_selection_changed()
         elif action == "authorize":
             if not owner.oauth:
                 raise ValueError("Calendar service is starting")
@@ -226,18 +231,30 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             if (not isinstance(selected, list) or len(selected) > 20 or
                     any(not any(item["id"] == key for item in calendars) for key in selected)):
                 raise ValueError("Choose visible Google calendars")
-            calendar_data = {**owner.data, "selected": selected, "enabled": True}
-            if data["calendar"] != owner.trips.state["binding"]:
+            roles = {item["id"]: item["accessRole"] for item in calendars}
+            referee = data.get(
+                "referee_selected", [key for key in owner.data.get("referee_selected", []) if key != data["calendar"]]
+            )
+            if not isinstance(referee, list) or len(referee) > 20 or any(
+                not isinstance(key, str) or key == data["calendar"] or roles.get(key) not in DETAIL_ROLES
+                for key in referee
+            ):
+                raise ValueError("Choose referee calendars with access to event details, excluding the dedicated EV calendar")
+            calendar_data = {
+                **owner.data, "selected": selected, "referee_selected": sorted(set(referee)), "enabled": True,
+            }
+            if data["calendar"] != owner.trips.state["binding"] or selected != owner.data["selected"]:
                 calendar_data["context"] = []
             owner.sync.connect(data["calendar"], application.now(), calendar_data=calendar_data)
             owner.data = calendar_data
-            owner.enable()
+            owner.referee_selection_changed()
         elif action == "disconnect":
             if owner.sync:
                 owner.sync.disconnect()
+                owner.referee_selection_changed()
         elif action == "sync":
             owner.force_routes = True
-            owner.wake.set()
+            owner.referee_selection_changed()
         elif action == "match":
             owner.match_action(data["id"], data["operation"])
         elif action == "dismiss":
@@ -286,13 +303,13 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 if (not isinstance(body, dict) or not isinstance(body.get("revision"), str)
                         or not isinstance(body.get("values"), dict)):
                     raise ValueError("A settings revision and field values are required")
-                routing_before = configuration.routing_settings()
                 result = await asyncio.to_thread(configuration.save, body["revision"], body["values"])
-                if application.journeys:
-                    application.journeys.apply_settings(configuration.routing_settings())
-                if routing_before != configuration.routing_settings():
-                    application.trips.force_routes = True
-                    application.trips.wake.set()
+                if not application.demo and not application.configuration_error:
+                    key = configuration.routing_settings().get("api_key", "")
+                    if key != application.trips.maps_key:
+                        application.trips.maps_key = key
+                        application.trips.force_routes = True
+                        application.trips.wake.set()
                 application.store.event("configuration_saved", {
                     "revision": result["revision"], "fields": sorted(body["values"]),
                     "restart_required": result["restart_required"],
@@ -329,28 +346,6 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                                   "goals", "sessions", "summary", "reasons", "stages", "input_digest", "forecast_at")
                 result["accepted"] = {key: plan[key] for key in display_fields if key in plan}
         return web.json_response(result, headers={"Cache-Control": "no-store"})
-
-    async def sync_calendars(request: web.Request) -> web.Response:
-        if application.calendars is None:
-            raise ValueError("Calendar sync requires configured mode and complete installation settings")
-        await application.calendars.refresh()
-        return web.json_response({"calendars": application.calendars.status()})
-
-    async def journeys(request: web.Request) -> web.Response:
-        if application.journeys is None:
-            raise ValueError("Routed journeys require configured mode")
-        identity = request.match_info.get("id")
-        if request.method == "DELETE":
-            application.journeys.delete(request.match_info["id"])
-            return web.json_response({"deleted": True})
-        if request.path.endswith("/reset"):
-            application.journeys.reset(request.match_info["id"])
-            return web.json_response({"reset": True})
-        if request.path.endswith("/refresh"):
-            application.journeys.request_refresh()
-            return web.json_response({"requested": True}, status=202)
-        result = application.journeys.upsert(await request.json(), identity)
-        return web.json_response(result, status=201)
 
     async def energy(request: web.Request) -> web.Response:
         now = application.now()
@@ -419,10 +414,20 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response({"requested": body["option"]})
 
     async def goals(request: web.Request) -> web.Response:
-        return web.json_response(json_data(application.upsert_goal(await request.json())), status=201)
+        data = await request.json()
+        if not isinstance(data, dict):
+            raise ValueError("Use a JSON object for a SoC goal")
+        if data.get("kind", "manual") != "manual" or any(
+            goal.id == data.get("id") and goal.kind == "trip" for goal in application.goals
+        ):
+            raise ValueError("Use the Drive editor for trips")
+        return web.json_response(json_data(application.upsert_goal(data)), status=201)
 
     async def delete(request: web.Request) -> web.Response:
-        application.delete_goal(request.match_info["id"])
+        identity = request.match_info["id"]
+        if any(goal.id == identity and goal.kind == "trip" for goal in application.goals):
+            raise ValueError("Use the Drive editor for trips")
+        application.delete_goal(identity)
         return web.json_response({"deleted": True})
 
     async def approve(request: web.Request) -> web.Response:
@@ -592,12 +597,6 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             web.get("/api/daily-energy", energy),
             web.get("/api/history", history),
             web.get("/api/dashboard", dashboard),
-            web.post("/api/calendars/sync", sync_calendars),
-            web.post("/api/journeys/refresh", journeys),
-            web.post("/api/journeys", journeys),
-            web.post("/api/journeys/{id}/reset", journeys),
-            web.post("/api/journeys/{id}", journeys),
-            web.delete("/api/journeys/{id}", journeys),
             web.post("/api/control", control),
             web.post("/api/ev/control", ev_control),
             web.post("/api/ev/control/phase", ev_phase),

@@ -19,7 +19,6 @@ from .connections import HomeAssistantConnection
 from .measurements import MeasurementOptions, installation_configuration
 from .forecast_service import InstallationForecast
 from .open_meteo import FORECAST_URL
-from .calendars import calendar_sources
 from .ev_faults import EVFaults
 from .goe import GoEReadings
 
@@ -67,7 +66,6 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
             raise ValueError("Planning budget must be between 1 and 600 seconds")
         connection = HomeAssistantConnection.resolve(data, addon=addon)
         target = NotificationTarget.from_data(data.get("notification_target"))
-        calendar_sources(data.get("calendars"))
     except (ValueError, TypeError) as exc:
         return pending_configuration(store, str(exc))
     if not data.get("actuators", {}).get("phase"):

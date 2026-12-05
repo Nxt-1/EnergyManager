@@ -1,3 +1,9 @@
+## 5.0.11 - Google referee calendars and the Drive editor
+
+- Select Google referee calendars separately from appointment visibility. EnergyManager syncs referee fixtures in the background and generates two drives per match in the existing dedicated EV calendar. Matching drives and Google events keep their IDs during the cutover.
+- Use Drive for routed and distance-only trips and SoC goal for timed battery targets. The direct iCalendar importer and separate Journey editor have been retired.
+- Reject stale P1 quarter measurements at the quarter boundary so grid protection does not act on the preceding quarter's import.
+
 ## 5.0.10 - ESS reserve refill with EV goals met
 
 - Allow the checked ESS refill starting plan to leave the EV idle when all required EV charging is already satisfied. The ordinary optimizer still considers EV charging.

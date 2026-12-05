@@ -146,21 +146,13 @@ export async function mountApplication(root, options = {}) {
       await refresh(true);
     },
     entities: options.native ? options.entities : null,
-    sync: async () => {
-      await api('calendars/sync', 'POST', {});
-      pointerUntil = 0;
-      await refresh(true);
-    },
     replan: async () => {
       await planningActivity.recalculate();
       pointerUntil = 0;
       await refresh(true);
     }
   });
-  dateTimePicker.bind($('goal-form').elements.deadline, 'Deadline / departure', true);
-  dateTimePicker.bind($('goal-form').elements.return_at, 'Return time');
-  dateTimePicker.bind($('goal-form').elements.arrival, 'Desired venue arrival');
-  dateTimePicker.bind($('goal-form').elements.venue_departure, 'Venue departure');
+  dateTimePicker.bind($('goal-form').elements.deadline, 'Deadline', true);
   const graphCursor = new GraphCursor(root, at => new Date(at).toLocaleString('en-GB', {
     timeZone: state.policy.timezone, day: '2-digit', month: 'short',
     hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset'
@@ -500,7 +492,7 @@ export async function mountApplication(root, options = {}) {
     $('goal-card').hidden = false;
     $('goal-card').querySelector('h2').textContent = page === 'overview' ? 'Goals · next 24 hours' : 'Goals & progress';
     $('goals').innerHTML = visibleGoals.map(goalCard).join('') || (page === 'overview' ?
-      '<p class="empty">No goals due in the next 24 hours.</p>' : '<p class="empty">Add a journey or timed SoC goal.</p>');
+      '<p class="empty">No goals due in the next 24 hours.</p>' : '<p class="empty">Add a drive or timed SoC goal.</p>');
     $('cost-card').hidden = page !== 'planning';
     const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
     const displayIssues = state.display_issues || state.issues;
@@ -616,44 +608,18 @@ export async function mountApplication(root, options = {}) {
       evPage.tripCalendar.open(drive || null);
       return;
     }
-    const routed = state?.routes?.items.find(item => item.id === goal?.id);
-    if (goal?.calendar && !routed) { showGoalDetail(goal.id); return; }
-    if (!state) return;
+    if (!state || goal && goal.kind !== 'manual') return;
     const form = $('goal-form');
     form.reset();
     form.elements.id.value = goal?.id || '';
-    form.elements.destination.value = routed?.destination || '';
-    form.elements.route_override.checked = !!routed?.override;
-    dateTimePicker.setValue(form.elements.arrival, routed?.arrival || new Date(Date.parse(state.now) + 24 * 3600000).toISOString());
-    dateTimePicker.setValue(form.elements.venue_departure, routed?.venue_departure || new Date(Date.parse(state.now) + 26 * 3600000).toISOString());
     form.elements.title.value = goal?.title || '';
-    form.elements.kind.value = goal?.kind || kind;
     form.elements.target_soc_percent.value = goal?.target_soc_percent ?? 70;
-    form.elements.distance_km.value = routed?.override?.distance_km ?? goal?.distance_km ?? 120;
-    dateTimePicker.setValue(form.elements.deadline, routed?.override?.deadline || goal?.deadline || new Date(Date.parse(state.now) + 24 * 3600000).toISOString());
-    dateTimePicker.setValue(form.elements.return_at, routed?.override?.return_at || goal?.return_at || null);
+    dateTimePicker.setValue(form.elements.deadline, goal?.deadline || new Date(Date.parse(state.now) + 24 * 3600000).toISOString());
     form.elements.priority.value = goal?.priority ?? 50;
-    $('form-title').textContent = goal ? 'Edit EV goal' : 'Add an EV goal';
+    $('form-title').textContent = goal ? 'Edit SoC goal' : 'Add a SoC goal';
     $('form-error').textContent = '';
     $('goal-power-profile').innerHTML = goal?.id ? '<p class="muted">For the currently saved requirement.</p>' + goalPowerProfileMarkup(state, goal) : '';
-    toggleKind();
     $('goal-dialog').showModal();
-  }
-
-  function toggleKind() {
-    const form = $('goal-form');
-    const trip = form.elements.kind.value === 'trip';
-    const routed = trip && (!!form.elements.destination.value.trim() ||
-      state.routes?.items.some(item => item.id === form.elements.id.value));
-    const overridden = routed && form.elements.route_override.checked;
-    $('soc-field').hidden = trip;
-    $('destination-field').hidden = !trip;
-    $('arrival-field').hidden = $('venue-departure-field').hidden = !routed;
-    $('override-field').hidden = !routed;
-    $('distance-field').hidden = $('return-field').hidden = !trip || routed && !overridden;
-    form.elements.deadline.closest('label').hidden = routed && !overridden;
-    form.elements.arrival.required = form.elements.venue_departure.required = routed;
-    form.elements.deadline.required = !routed || overridden
   }
 
   function detail(title, body) {
@@ -667,12 +633,10 @@ export async function mountApplication(root, options = {}) {
       if (goal) openGoal(goal);
       return;
     }
-    const routed = state.routes?.items.find(item => item.id === id);
-    if (routed) { openGoal(state.goals.find(item => item.id === id) || {id, title: routed.title, kind: 'trip', priority: routed.priority}); return; }
     const goal = state.goals.find(goal => goal.id === id) || state.schedule_goals.find(goal => goal.id === id);
     if (!goal) return;
     detail(goal.title,
-      `<p>Deadline ${time(goal.deadline)}</p><p>${goal.kind === 'trip' ? `Total journey ${num(goal.distance_km, 0)} km · ${num(journeyEnergyKwh(goal, state.policy))} kWh driving, arrival reserve ${state.policy.arrival_reserve_km} km. ${goal.return_at ? 'Expected return ' + time(goal.return_at) : 'Return unknown; unavailable until reconnection.'}` : 'Timed state-of-charge requirement. No journey or withdrawal is assumed.'}</p>${goal.calendar ? `<p>Calendar: ${esc(goal.calendar.source)}. Provisional 50 km total / four hours from event start.<br>${esc(goal.calendar.location)}</p>` : ''}<p>Priority ${goal.priority}. ${goal.approval_state === 'granted' ? 'Approved task ceiling ' + watts(goal.approved_peak_kw) + ' W' : 'Normal automatic peak policy applies.'}</p>${goalPowerProfileMarkup(state, goal)}`);
+      `<p>Deadline ${time(goal.deadline)}</p><p>${goal.kind === 'trip' ? `Total journey ${num(goal.distance_km, 0)} km · ${num(journeyEnergyKwh(goal, state.policy))} kWh driving, arrival reserve ${state.policy.arrival_reserve_km} km. ${goal.return_at ? 'Expected return ' + time(goal.return_at) : 'Return unknown; unavailable until reconnection.'}` : 'Timed state-of-charge requirement. No journey or withdrawal is assumed.'}</p><p>Priority ${goal.priority}. ${goal.approval_state === 'granted' ? 'Approved task ceiling ' + watts(goal.approved_peak_kw) + ' W' : 'Normal automatic peak policy applies.'}</p>${goalPowerProfileMarkup(state, goal)}`);
   }
 
   async function showFaultHistory() {
@@ -816,55 +780,21 @@ export async function mountApplication(root, options = {}) {
       $('graph-history-status').textContent = error.message;
     }
   };
-  root.addEventListener('click', async event => {
-    const button = event.target.closest('button');
-    if (!button) return;
-    try {
-      if (button.dataset.routeRefresh) await api('journeys/refresh', 'POST', {});
-      if (button.dataset.routeEdit) showGoalDetail(button.dataset.routeEdit);
-      if (button.dataset.routeReset) await api(`journeys/${encodeURIComponent(button.dataset.routeReset)}/reset`, 'POST', {});
-      if (button.dataset.routeDelete) await api(`journeys/${encodeURIComponent(button.dataset.routeDelete)}`, 'DELETE', {});
-      if (button.dataset.routeRefresh || button.dataset.routeReset || button.dataset.routeDelete) await refresh(true);
-    } catch (error) { $('ev-panel').querySelector('.ev-message').textContent = error.message; }
-  }, {signal: lifecycle.signal});
   $('new-goal').onclick = () => openGoal();
   $('close-dialog').onclick = $('cancel-dialog').onclick = () => $('goal-dialog').close();
   $('close-detail').onclick = () => $('detail-dialog').close();
-  $('goal-form').elements.kind.onchange = () => {
-    const form = $('goal-form');
-    if (form.elements.kind.value === 'trip' && !form.elements.id.value) {
-      $('goal-dialog').close(); openGoal(null, 'trip');
-    } else toggleKind();
-  };
-  $('goal-form').elements.destination.oninput = toggleKind;
-  $('goal-form').elements.route_override.onchange = toggleKind;
   $('goal-form').onsubmit = async event => {
     event.preventDefault();
     const f = event.target.elements;
     try {
-      if (f.kind.value === 'trip' && (f.destination.value.trim() || state.routes?.items.some(item => item.id === f.id.value))) {
-        const body = {title: f.title.value, destination: f.destination.value.trim(),
-          arrival: dateTimePicker.instant(f.arrival), venue_departure: dateTimePicker.instant(f.venue_departure),
-          priority: Number(f.priority.value)};
-        if (f.route_override.checked) body.override = {deadline: dateTimePicker.instant(f.deadline),
-          return_at: dateTimePicker.instant(f.return_at), distance_km: Number(f.distance_km.value)};
-        await api(f.id.value ? `journeys/${encodeURIComponent(f.id.value)}` : 'journeys', 'POST', body);
-        $('goal-dialog').close();
-        await refresh(true);
-        return;
-      }
       const body = {
         title: f.title.value,
-        kind: f.kind.value,
+        kind: 'manual',
         target_soc_percent: Number(f.target_soc_percent.value),
         deadline: dateTimePicker.instant(f.deadline),
         priority: Number(f.priority.value)
       };
       if (f.id.value) body.id = f.id.value;
-      if (body.kind === 'trip') {
-        body.distance_km = Number(f.distance_km.value);
-        body.return_at = dateTimePicker.instant(f.return_at)
-      }
       await api('goals', 'POST', body);
       $('goal-dialog').close();
       pointerUntil = 0;

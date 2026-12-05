@@ -318,3 +318,35 @@ def test_p1_energy_mapping_save_restart_and_old_configuration_upgrade(tmp_path):
         assert not app.actuator.enabled
     finally:
         store.close()
+
+
+def test_key_is_write_only_preserved_on_blank_replaceable_and_explicitly_clearable(tmp_path):
+    editor = configuration_file(tmp_path)
+    key = "synthetic-only-secret"
+    result = editor.save(editor.read()["revision"], {"maps.api_key": key})
+    assert key not in json.dumps(result)
+    assert result["secrets"]["maps.api_key"] and not result["restart_required"]
+    result = editor.save(result["revision"], {"maps.api_key": ""})
+    assert editor.routing_settings()["api_key"] == key
+    result = editor.save(result["revision"], {"maps.api_key": None})
+    assert not result["secrets"]["maps.api_key"] and editor.routing_settings()["api_key"] == ""
+
+
+def test_retired_calendar_configuration_opens_and_saves_without_validating_old_links(tmp_path):
+    editor = configuration_file(tmp_path)
+    old = json.loads(editor.path.read_bytes())
+    old["calendars"] = [{"url": "invalid formerly stored subscription", "routing": True}]
+    original = json.dumps(old).encode()
+    editor.path.write_bytes(original)
+    store = Store(tmp_path / "upgrade.sqlite")
+    try:
+        # The starter file can report missing installation entities but never validates old subscriptions.
+        app = configured_application(editor.path, store)
+        assert not app.configuration_error or "calendar" not in app.configuration_error.lower()
+    finally:
+        store.close()
+    read = editor.read()
+    assert "calendars" not in read["values"]
+    result = editor.save(read["revision"], {})
+    assert "calendars" not in json.loads(editor.path.read_bytes())
+    assert (editor.path.parent / result["backup"]).read_bytes() == original

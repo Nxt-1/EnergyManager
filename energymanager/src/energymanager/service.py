@@ -28,8 +28,6 @@ from .measured_peaks import MeasuredPeaks
 from .deadline_warnings import DeadlineWarnings, retain_checked_fallback
 from .worker import PlanningWorker, PlanningOverrun, WorkerExited
 from .hardware import HardwareControl
-from .calendars import CalendarSync
-from .journeys import Journeys
 from .trip_calendar import TripCalendar
 from .ev_faults import EVFaults
 from .daily_estimates import DailyEstimates
@@ -119,10 +117,7 @@ class Application:
         self.deadline_activation_key: str | None = None
         self.hardware: HardwareControl | None = None
         self.configuration_error: str | None = None
-        self.journeys: Journeys | None = None
-        self.calendars: CalendarSync | None = None
         self.trips = TripCalendar(self)
-        self.calendar_items: dict[str, dict[str, Any]] = {}
         self.ev_faults: EVFaults | None = None
         self.daily_estimates = DailyEstimates(self)
         self.last_live_sample: datetime | None = None
@@ -152,8 +147,6 @@ class Application:
         self.daily_estimates.start()
         if self.hardware:
             self.hardware.start()
-        if self.calendars:
-            self.calendars.start()
         self.worker = PlanningWorker(plan_default_snapshot)
         self.control_task = asyncio.create_task(self.control_loop())
         self.feedback_notifications = asyncio.create_task(self.feedback_notification_loop())
@@ -171,8 +164,6 @@ class Application:
                 self.learning_task = asyncio.create_task(self.learning_loop(self.forecast))
         elif not self.configuration_error:
             self.request_plan("startup")
-        if self.journeys:
-            self.journeys.start()
         if self.ev_faults:
             self.ev_faults.start()
         self.appliance_profiles.start()
@@ -186,12 +177,8 @@ class Application:
         await self.deadline_warnings.close()
         await self.appliance_profiles.close()
         await self.daily_estimates.close()
-        if self.journeys:
-            await self.journeys.close()
         if self.ev_faults:
             await self.ev_faults.close()
-        if self.calendars:
-            await self.calendars.close()
         if self.hardware:
             await self.hardware.close()
         self.revision += 1
@@ -1252,9 +1239,7 @@ class Application:
         """Retire manual requirements durably; calendar and routed sources own their records."""
         completed = []
         for goal in self.goals:
-            if goal.id.startswith(("calendar-", "journey-")) or (
-                self.journeys and goal.id in self.journeys.requests
-            ):
+            if goal.id.startswith(("calendar-", "journey-", "drive-")):
                 continue
             reconnected = (
                 goal.kind == "trip" and observed is not None and observed.connected
@@ -1275,11 +1260,8 @@ class Application:
 
     def upsert_goal(self, data: dict[str, Any]) -> Goal:
         old = next((g for g in self.goals if g.id == data.get("id")), None)
-        if (str(data.get("id", "")).startswith(("calendar-", "journey-", "drive-"))
-                or self.journeys and data.get("id") in self.journeys.requests):
-            raise ValueError("Use the routed journey editor for managed trips")
-        if old and old.id.startswith("calendar-"):
-            raise ValueError("This journey is managed by its calendar; change the source event or calendar link")
+        if str(data.get("id", "")).startswith(("calendar-", "journey-", "drive-")):
+            raise ValueError("Use the Drive editor for managed trips")
         allowed = {
             "id",
             "title",
@@ -1309,11 +1291,8 @@ class Application:
         if identity.startswith("drive-"):
             self.trips.delete(identity[6:])
             return
-        if self.journeys and identity in self.journeys.requests and not identity.startswith("calendar-"):
-            self.journeys.delete(identity)
-            return
-        if identity.startswith("calendar-"):
-            raise ValueError("This journey is managed by its calendar; remove the source event or calendar link")
+        if identity.startswith(("calendar-", "journey-")):
+            raise ValueError("This trip is source-managed")
         if not any(g.id == identity for g in self.goals):
             raise KeyError(identity)
         self.store.event("goal_cancelled", next(g for g in self.goals if g.id == identity))
@@ -1607,13 +1586,9 @@ class Application:
             "live_inputs": live_inputs,
             "capabilities": json_data(self.snapshot.capabilities),
             "policy": json_data(self.policy),
-            "goals": [{**json_data(goal), **({"calendar": self.calendar_items[goal.id]}
-                       if goal.id in self.calendar_items else {})} for goal in current_goals],
-            "schedule_goals": [{**json_data(goal), **({"calendar": self.calendar_items[goal.id]}
-                                if goal.id in self.calendar_items else {})} for goal in (*current_goals, *requirements)],
-            "calendars": self.calendars.status() if self.calendars else [],
+            "goals": [json_data(goal) for goal in current_goals],
+            "schedule_goals": [json_data(goal) for goal in (*current_goals, *requirements)],
             "trip_calendar": self.trips.status(),
-            "routes": self.journeys.status() if self.journeys else {"items": []},
             "accepted": self.accepted,
             "ev_plan_valid": self.ev_valid,
             "plan_authority": {"ev": self.ev_valid, "ess": self.ess_valid,

@@ -21,7 +21,8 @@ function syncLabel(info) {
     push_unavailable_reconciling: 'Push updates unavailable · periodic synchronization continues. Check the webhook and proxy setup.',
     needs_correction: 'A drive needs correction'
   };
-  return `${labels[info.sync] || info.sync} · ${info.pending} pending ${info.pending === 1 ? 'change' : 'changes'}`;
+  const referee = info.referee_sync === 'unavailable' ? ' \u00b7 Referee calendars unavailable. Saved matches retained.' : '';
+  return `${labels[info.sync] || info.sync} · ${info.pending} pending ${info.pending === 1 ? 'change' : 'changes'}${referee}`;
 }
 
 function loadCalendar() {
@@ -110,7 +111,7 @@ export class TripCalendarPage {
     });
     this.root.addEventListener('click', event => {
       const button = event.target.closest('button');
-      if (!button) return;
+      if (!button || button.type === "submit" && button.form) return;
       this.perform(async () => {
         if (button.hasAttribute('data-new')) this.open();
         if (button.hasAttribute('data-sync')) {
@@ -164,7 +165,9 @@ export class TripCalendarPage {
           await this.api('ev/calendar', 'POST', {
             action: 'connect',
             calendar,
-            selected
+            selected,
+            referee_selected: [...this.connectionForm.querySelectorAll('[data-referee]:checked')].map(input =>
+              input.value)
           });
           this.connection.close();
           await this.reload();
@@ -541,16 +544,28 @@ export class TripCalendarPage {
     } = await this.api('ev/calendar', 'POST', {
       action: 'calendars'
     });
-    const calendarLabel = item => esc(item.summaryOverride || item.summary);
+    const calendarLabel = item => esc(item.summaryOverride?.trim() || item.summary);
     const writableOptions = calendars.filter(item => ['owner', 'writer'].includes(item.accessRole)).map(item =>
       `<option value="${esc(item.id)}"${item.id === this.info.calendar ? ' selected' : ''}>${calendarLabel(item)}</option>`
     ).join('');
-    const contextOptions = calendars.map(item =>
-      `<label><input type="checkbox" data-visible value="${esc(item.id)}"${this.info.selected.includes(item.id) ? ' checked' : ''}> ${calendarLabel(item)}</label>`
+    const options = calendars.map(item =>
+      `<fieldset class="trip-source"><legend>${calendarLabel(item)}</legend>
+        <label><input type="checkbox" data-visible value="${esc(item.id)}"${this.info.selected.includes(item.id) ? ' checked' : ''}> Show appointments</label>
+        ${['reader', 'writer', 'owner'].includes(item.accessRole) ?
+          `<label><input type="checkbox" data-referee value="${esc(item.id)}"${(this.info.referee_selected || []).includes(item.id) ? ' checked' : ''}> Referee calendar</label>` : ''}
+      </fieldset>`
     ).join('');
-    this.connectionForm.querySelector('[data-calendar-list]').innerHTML =
-      `<label>Dedicated writable EV calendar<select name="ev_calendar">${writableOptions}</select></label>
-      <fieldset><legend>Show appointments (read-only)</legend>${contextOptions}</fieldset>`;
+    const list = this.connectionForm.querySelector('[data-calendar-list]');
+    list.innerHTML = `<label>Dedicated writable EV calendar<select name="ev_calendar">${writableOptions}</select></label>${options}`;
+    const destination = list.querySelector('[name="ev_calendar"]');
+    const restrictDestination = () => {
+      for (const input of list.querySelectorAll('[data-referee]')) {
+        input.disabled = input.value === destination.value;
+        if (input.disabled) input.checked = false;
+      }
+    };
+    destination.onchange = restrictDestination;
+    restrictDestination();
   }
 
   dispose() {

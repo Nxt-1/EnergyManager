@@ -474,32 +474,35 @@ test('Google calendar pickers render personal titles with fallback and restore s
     {id: 'synthetic-empty', summary: 'SYNTHETIC fallback', summaryOverride: '', accessRole: 'writer'},
     {id: 'synthetic-reader', summary: 'Aanduidingen', summaryOverride: 'SYNTHETIC Appointments', accessRole: 'reader'},
   ];
-  const list = {innerHTML: ''};
+  calendars.push({id: 'synthetic-busy', summary: 'SYNTHETIC busy', accessRole: 'freeBusyReader'});
+  const destination = {value: 'synthetic-ev&trips'};
+  const dedicated = {value: destination.value, checked: true};
+  const referee = {value: 'synthetic-reader', checked: true};
+  const list = {innerHTML: '', querySelector: () => destination, querySelectorAll: () => [dedicated, referee]};
   await TripCalendarPage.prototype.listCalendars.call({
     api: async (...args) => {
       assert.deepEqual(args, ['ev/calendar', 'POST', {action: 'calendars'}]);
       return {calendars};
     },
-    connectionForm: {querySelector: selector => selector === '[data-calendar-list]' ? list : null},
-    info: {calendar: 'synthetic-ev&trips', selected: ['synthetic-home', 'synthetic-reader']},
+    connectionForm: {querySelector: () => list},
+    info: {calendar: destination.value, selected: ['synthetic-home'], referee_selected: [referee.value]},
   });
 
   const [, writable] = list.innerHTML.match(/<select name="ev_calendar">(.*?)<\/select>/);
-  const [, context] = list.innerHTML.match(/<fieldset><legend>Show appointments \(read-only\)<\/legend>(.*?)<\/fieldset>/);
   assert.deepEqual(Array.from(writable.matchAll(/<option value="([^"]+)"( selected)?>([^<]*)<\/option>/g), match => match.slice(1)), [
     ['synthetic-home', undefined, 'SYNTHETIC Home'],
     ['synthetic-ev&amp;trips', ' selected', 'SYNTHETIC &lt;Trips&gt; &amp; &quot;EV&quot;'],
     ['synthetic-default', undefined, 'SYNTHETIC default'],
     ['synthetic-empty', undefined, 'SYNTHETIC fallback'],
   ]);
-  assert.deepEqual(Array.from(context.matchAll(/<input type="checkbox" data-visible value="([^"]+)"( checked)?> ([^<]*)<\/label>/g), match => match.slice(1)), [
-    ['synthetic-home', ' checked', 'SYNTHETIC Home'],
-    ['synthetic-ev&amp;trips', undefined, 'SYNTHETIC &lt;Trips&gt; &amp; &quot;EV&quot;'],
-    ['synthetic-default', undefined, 'SYNTHETIC default'],
-    ['synthetic-empty', undefined, 'SYNTHETIC fallback'],
-    ['synthetic-reader', ' checked', 'SYNTHETIC Appointments'],
-  ]);
-  assert.ok(!writable.includes('synthetic-reader'));
+  assert.match(list.innerHTML, /data-visible value="synthetic-home" checked/);
+  assert.match(list.innerHTML, /data-visible value="synthetic-reader">/);
+  assert.match(list.innerHTML, /data-referee value="synthetic-reader" checked/);
+  assert.doesNotMatch(list.innerHTML, /data-referee value="synthetic-busy"/);
+  assert.ok(dedicated.disabled && !dedicated.checked && referee.checked);
+  destination.value = 'synthetic-default';
+  destination.onchange();
+  assert.ok(!dedicated.disabled && referee.checked);
 });
 
 test('calendar alignment, leap years and invalid dates', () => {
@@ -593,16 +596,14 @@ test('EV schedule shows requirements without presenting an obsolete plan as curr
   assert.equal(evSchedule(restarted).events.some(event => event.type === 'charge'), false);
 });
 
-test('subscribed journeys preserve source and placeholder metadata in departure, away and return items', () => {
+test('a projected referee drive supplies departure, away and return items', () => {
   const state = syntheticSchedule();
-  state.schedule_goals = [{id: 'calendar-synthetic', revision: 3, kind: 'trip', title: 'Referee · fixture',
-    deadline: '2026-10-25T01:00Z', return_at: '2026-10-25T05:00Z', distance_km: 50,
-    calendar: {source: 'Referee', location: 'Fixture hall', placeholder: true}}];
+  state.schedule_goals = [{id: 'drive-synthetic', revision: 3, kind: 'trip', title: 'Referee · fixture',
+    deadline: '2026-10-25T01:00Z', return_at: '2026-10-25T05:00Z', distance_km: 42}];
   state.accepted = null;
   const schedule = evSchedule(state);
   assert.deepEqual(schedule.events.map(event => event.type), ['trip', 'away', 'return']);
-  assert.ok(schedule.events.every(event => event.goal.calendar.placeholder));
-  assert.equal(schedule.goals[0].distance_km, 50);
+  assert.equal(schedule.goals[0].distance_km, 42);
   assert.equal(schedule.events[1].end - schedule.events[1].start, 4 * 3600000);
 });
 
@@ -1260,7 +1261,7 @@ test('past trips show underway or awaiting return rather than waiting for a new 
 });
 
 
-test('journey route failures render an escaped reason and clear it after successful resolution', () => {
+test('EV page offers Drive and SoC goal entry alongside the charging forecast', () => {
   const scroller = {scrollLeft: 0};
   const root = {hidden: true, innerHTML: '', addEventListener() {}, contains: () => false,
     getRootNode: () => ({activeElement: null}),
@@ -1270,18 +1271,12 @@ test('journey route failures render an escaped reason and clear it after success
   const state = {...syntheticEVStatus(), ...syntheticSchedule(), accepted: null};
   Object.assign(state.policy, {arrival_reserve_km: 30, consumption_kwh_per_100km: 18});
   state.schedule_goals = state.schedule_goals.map(goal => ({distance_km: 44, target_soc_percent: 50, ...goal}));
-  const error = 'Route timed out <img src=x onerror=alert(1)> & retry';
-  state.routes = {items: [{id: 'journey-synthetic', title: 'SYNTHETIC route', state: 'unresolved',
-    error, destination: 'SYNTHETIC venue', arrival: '2026-10-25T17:00Z', venue_departure: '2026-10-25T20:00Z'}]};
   try {
     page.render(state);
-    assert.match(root.innerHTML, /Route timed out &lt;img src=x onerror=alert\(1\)&gt; &amp; retry/);
-    assert.doesNotMatch(root.innerHTML, /<img src=x/);
-    state.routes.items[0] = {...state.routes.items[0], state: 'resolved', provider: 'Google Maps',
-      deadline: '2026-10-25T16:29Z', return_at: '2026-10-25T20:30Z', distance_km: 81};
-    page.render(state);
-    assert.doesNotMatch(root.innerHTML, /Route timed out/);
-    assert.match(root.innerHTML, /81\.0 km total/);
+    assert.match(root.innerHTML, /data-ev-add="trip"[^>]*>[^<]*Drive/);
+    assert.match(root.innerHTML, /data-ev-add="manual"[^>]*>[^<]*SoC goal/);
+    assert.match(root.innerHTML, /Planned EV charging/);
+    assert.doesNotMatch(root.innerHTML, /Journey routes|Subscribed calendars/);
   } finally { page.dispose(); }
 });
 

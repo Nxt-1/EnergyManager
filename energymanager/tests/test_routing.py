@@ -1,28 +1,11 @@
 """Synthetic routing replies only; no paid Google requests."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 
-from energymanager.routing import GoogleRoutesClient, RouteLeg, RoutingUnavailable, journey_estimate, route_leg, waypoint
-from energymanager.routing import RefereeJourneyRouter, home_coordinates, referee_journey_estimate
-
-
-def test_asymmetric_round_trip_and_explicit_margin_cross_dst():
-    start = datetime.fromisoformat("2026-10-25T03:30:00+01:00")
-    venue_departure = start + timedelta(hours=2)
-    estimate = journey_estimate(start, venue_departure, timedelta(hours=1), RouteLeg(42.5, 2700), RouteLeg(47, 3600))
-    assert estimate.distance_km == 89.5
-    assert estimate.departure == datetime(2026, 10, 25, 0, 45, tzinfo=UTC)
-    assert estimate.return_at == datetime(2026, 10, 25, 5, 30, tzinfo=UTC)
-
-
-def test_referee_policy_uses_elapsed_time_across_clock_change_and_separate_leg_distances():
-    start = datetime.fromisoformat("2026-10-25T02:30:00+01:00")
-    estimate = referee_journey_estimate(start, RouteLeg(42, 3600), RouteLeg(47, 2700))
-    assert estimate.departure == datetime(2026, 10, 24, 23, 30, tzinfo=UTC)
-    assert estimate.return_at == datetime(2026, 10, 25, 4, 15, tzinfo=UTC)
-    assert estimate.distance_km == 89
+from energymanager.routing import GoogleRoutesClient, RouteLeg, RoutingUnavailable, route_leg, waypoint
+from energymanager.routing import home_coordinates
 
 
 @pytest.mark.parametrize("state", [None, [], {}, {"attributes": {"latitude": None, "longitude": 4}},
@@ -31,68 +14,6 @@ def test_referee_policy_uses_elapsed_time_across_clock_change_and_separate_leg_d
 def test_referee_origin_never_substitutes_missing_or_invalid_home(state):
     with pytest.raises(ValueError):
         home_coordinates(state)
-
-
-@pytest.mark.parametrize("durations,expected_departure,expected_calls", [
-    ([2700, 2700], "2030-01-01T16:14:00+00:00", 3),
-    ([2700, 3000, 2900], "2030-01-01T16:09:00+00:00", 4),
-])
-async def test_referee_router_uses_ha_home_both_ways_and_checks_actual_departure(
-        durations, expected_departure, expected_calls):
-    calls = []
-    event_start = datetime(2030, 1, 1, 18, tzinfo=UTC)
-
-    class SyntheticRoutes(GoogleRoutesClient):
-        async def leg(self, origin, destination, departure, *, traffic_aware):
-            calls.append((origin, destination, departure, traffic_aware))
-            if origin == "SYNTHETIC hall":
-                return RouteLeg(47, 3600)
-            return RouteLeg(42, durations[len(calls) - 1])
-
-    router = RefereeJourneyRouter(SyntheticRoutes("synthetic-key"))
-    home_state = {"entity_id": "zone.home", "attributes": {"latitude": 50, "longitude": 4}}
-    estimate = await router.estimate(home_state, "SYNTHETIC hall", event_start, traffic_aware=True)
-    assert estimate.departure == datetime.fromisoformat(expected_departure)
-    assert estimate.return_at == datetime(2030, 1, 1, 21, tzinfo=UTC)
-    assert estimate.distance_km == 89 and len(calls) == expected_calls
-    assert calls[0][:2] == ((50, 4), "SYNTHETIC hall")
-    assert calls[-1][:3] == ("SYNTHETIC hall", (50, 4), event_start + timedelta(hours=2))
-    assert calls[-2][2] == estimate.departure
-
-
-async def test_referee_static_routing_needs_only_two_legs_and_ignores_event_end():
-    calls = []
-
-    class SyntheticRoutes(GoogleRoutesClient):
-        async def leg(self, origin, destination, departure, *, traffic_aware):
-            calls.append((origin, destination, departure, traffic_aware))
-            return RouteLeg(40, 1800)
-
-    router = RefereeJourneyRouter(SyntheticRoutes("synthetic-key"))
-    estimate = await router.estimate({"attributes": {"latitude": 50, "longitude": 4}}, "SYNTHETIC hall",
-                                     datetime(2030, 1, 1, 18, tzinfo=UTC), traffic_aware=False)
-    assert estimate.departure == datetime(2030, 1, 1, 16, 30, tzinfo=UTC)
-    assert estimate.return_at == datetime(2030, 1, 1, 20, 30, tzinfo=UTC)
-    assert len(calls) == 2 and all(not call[3] for call in calls)
-
-
-async def test_referee_router_rejects_unsettled_traffic_and_passed_arrival_without_guessing():
-    calls = []
-
-    class SyntheticRoutes(GoogleRoutesClient):
-        async def leg(self, origin, destination, departure, *, traffic_aware):
-            calls.append(departure)
-            return RouteLeg(40, 1800 + len(calls) * 300)
-
-    router = RefereeJourneyRouter(SyntheticRoutes("synthetic-key"))
-    home = {"attributes": {"latitude": 50, "longitude": 4}}
-    with pytest.raises(RoutingUnavailable, match="arrival time has already passed"):
-        await router.estimate(home, "SYNTHETIC hall", datetime(2020, 1, 1, 18, tzinfo=UTC), traffic_aware=True)
-    assert calls == []
-    with pytest.raises(RoutingUnavailable, match="could not establish") as failure:
-        await router.estimate(home, "SYNTHETIC hall", datetime(2030, 1, 1, 18, tzinfo=UTC), traffic_aware=True)
-    assert failure.value.code == "traffic_timing"
-    assert len(calls) == 3  # No unbounded fixed-point loop and no invented return estimate.
 
 
 def test_response_units_and_unknown_route_are_explicit():
@@ -186,51 +107,6 @@ async def test_real_transport_against_local_synthetic_google_endpoint(monkeypatc
     assert len(calls) == 1 and calls[0]["key"] == "synthetic-key"
     assert calls[0]["body"]["routingPreference"] == "TRAFFIC_AWARE"
     assert calls[0]["body"]["departureTime"] == "2030-01-01T00:00:00Z"
-
-
-@pytest.mark.parametrize(
-    "durations", [[1800, 1801], [1800, 1799], [1800, 1800.001], [1800, 1860], [1800, 1861, 1862]]
-)
-async def test_small_traffic_changes_still_have_a_checked_on_time_departure(durations):
-    calls = []
-    arrival = datetime(2030, 1, 1, 17, tzinfo=UTC)
-
-    class SyntheticRoutes(GoogleRoutesClient):
-        async def leg(self, origin, destination, departure, *, traffic_aware):
-            if origin == "SYNTHETIC venue":
-                return RouteLeg(45, 2000)
-            duration = durations[len(calls)]
-            calls.append((departure, duration))
-            return RouteLeg(40 + len(calls), duration)
-
-    router = RefereeJourneyRouter(SyntheticRoutes("synthetic-key"))
-    estimate = await router.journey(
-        {"attributes": {"latitude": 50, "longitude": 4}},
-        "SYNTHETIC venue",
-        arrival,
-        arrival + timedelta(hours=3),
-    )
-    assert len(calls) <= 3
-    assert calls[-1][0] == estimate.departure
-    assert estimate.departure + timedelta(seconds=calls[-1][1]) <= arrival
-    assert estimate.distance_km == 45 + 40 + len(calls)  # Distance from the checked departure response.
-
-
-async def test_traffic_allowance_cannot_turn_a_past_departure_into_an_accepted_route():
-    class SyntheticRoutes(GoogleRoutesClient):
-        async def leg(self, *args, **kwargs):
-            return RouteLeg(40, 120)
-
-    router = RefereeJourneyRouter(SyntheticRoutes("synthetic-key"))
-    now = datetime.now(UTC)
-    with pytest.raises(RoutingUnavailable) as failure:
-        await router.journey(
-            {"attributes": {"latitude": 50, "longitude": 4}},
-            "SYNTHETIC venue",
-            now + timedelta(seconds=150),
-            now + timedelta(hours=3),
-        )
-    assert failure.value.code == "past_departure"
 
 
 @pytest.mark.parametrize(

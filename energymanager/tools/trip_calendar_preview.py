@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+from json import loads
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -206,8 +207,30 @@ class SyntheticProviders:
         return app
 
 
+class TripPreviewProviders(SyntheticProviders):
+    def __init__(self) -> None:
+        super().__init__()
+        self.kickoff = (datetime.now(UTC) + timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)
+
+    async def calendar(self, request: web.Request) -> web.Response:
+        if request.path.endswith("/calendarList"):
+            response = await super().calendar(request)
+            calendars = loads(response.text)["items"]
+            calendars.append({
+                "id": "synthetic-referee", "summary": "SYNTHETIC referee fixtures", "accessRole": "reader",
+            })
+            return web.json_response({"items": calendars})
+        if request.match_info.get("calendar") == "synthetic-referee":
+            return web.json_response({"items": [{
+                "id": "synthetic-match", "iCalUID": "synthetic-match", "summary": "SYNTHETIC referee match",
+                "start": {"dateTime": self.kickoff.isoformat()}, "location": "SYNTHETIC stadium",
+                "end": {"dateTime": (self.kickoff + timedelta(hours=2)).isoformat()},
+            }], "nextSyncToken": "synthetic-source"})
+        return await super().calendar(request)
+
+
 async def run(port: int) -> None:
-    fake = SyntheticProviders()
+    fake = TripPreviewProviders()
     async with TestServer(fake.app()) as endpoint:
         with TemporaryDirectory(prefix="energymanager-synthetic-trips-") as temporary:
             application = Application(
@@ -235,6 +258,7 @@ async def run(port: int) -> None:
                 )
                 owner.sync.connect("synthetic-ev")
                 owner.data["selected"] = ["synthetic-work"]
+                owner.data["referee_selected"] = ["synthetic-referee"]
                 owner.places = lambda: TripPlaces(
                     owner.session, "synthetic-key", str(endpoint.make_url("/places/v1"))
                 )
@@ -251,20 +275,7 @@ async def run(port: int) -> None:
                         "end": tomorrow.replace(hour=10, minute=0, second=0, microsecond=0).isoformat(),
                     }
                 )
-                owner.sources(
-                    "SYNTHETIC referee",
-                    [
-                        {
-                            "key": "synthetic-match",
-                            "title": "SYNTHETIC referee match",
-                            "start": (tomorrow + timedelta(days=1))
-                            .replace(hour=12, minute=0, second=0, microsecond=0)
-                            .isoformat(),
-                            "location": "SYNTHETIC stadium",
-                        }
-                    ],
-                    True,
-                )
+                await owner.reconcile_referees()
                 await owner.refresh_routes()
                 print(
                     f"SYNTHETIC trip calendar: http://127.0.0.1:{port} — all providers and storage are fake/local",

@@ -7,7 +7,7 @@ import json
 import math
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 import aiohttp
@@ -110,39 +110,6 @@ def route_leg(document: dict[str, Any]) -> RouteLeg:
         raise RoutingUnavailable("Google Routes returned an invalid route", code="invalid_response") from exc
 
 
-@dataclass(frozen=True)
-class JourneyEstimate:
-    departure: datetime
-    return_at: datetime
-    distance_km: float
-
-
-def journey_estimate(
-    event_start: datetime,
-    venue_departure: datetime,
-    arrival_margin: timedelta,
-    outward: RouteLeg,
-    homeward: RouteLeg,
-) -> JourneyEstimate:
-    """Combine independently routed legs and explicit attendance policy; never double one leg."""
-    event_start, venue_departure = instant(event_start), instant(venue_departure)
-    if venue_departure < event_start or arrival_margin < timedelta(0):
-        raise ValueError("Venue departure must follow event start and arrival margin cannot be negative")
-    return JourneyEstimate(
-        event_start - arrival_margin - timedelta(seconds=outward.duration_seconds),
-        venue_departure + timedelta(seconds=homeward.duration_seconds),
-        outward.distance_km + homeward.distance_km,
-    )
-
-
-def referee_journey_estimate(event_start: datetime, outward: RouteLeg, homeward: RouteLeg) -> JourneyEstimate:
-    """Arrive one hour early and leave the venue two elapsed hours after event start."""
-    event_start = instant(event_start)
-    return journey_estimate(
-        event_start, event_start + timedelta(hours=2), timedelta(hours=1), outward, homeward
-    )
-
-
 def home_coordinates(home_state: dict[str, Any]) -> tuple[float, float]:
     """Read validated zone.home coordinates supplied by the existing HA connection."""
     if not isinstance(home_state, dict):
@@ -230,79 +197,3 @@ class GoogleRoutesClient:
             raise RoutingUnavailable("Google Routes connection failed", code="connection") from exc
         except ValueError as exc:
             raise RoutingUnavailable("Google Routes returned invalid JSON", code="invalid_response") from exc
-
-
-class RefereeJourneyRouter:
-    """Prepare home–venue–home estimates; activation remains separate from calendar import."""
-
-    def __init__(self, client: GoogleRoutesClient) -> None:
-        self.client = client
-
-    async def estimate(
-        self, home_state: dict[str, Any], venue: str, event_start: datetime, *, traffic_aware: bool
-    ) -> JourneyEstimate:
-        event_start = instant(event_start)
-        return await self.journey(
-            home_state,
-            venue,
-            event_start - timedelta(hours=1),
-            event_start + timedelta(hours=2),
-            traffic_aware=traffic_aware,
-        )
-
-    async def journey(
-        self,
-        home_state: dict[str, Any],
-        venue: str,
-        arrival: datetime,
-        venue_departure: datetime,
-        *,
-        traffic_aware: bool = True,
-    ) -> JourneyEstimate:
-        """Check an arrival deadline using at most three outward queries and one return query."""
-        try:
-            home = home_coordinates(home_state)
-        except ValueError as exc:
-            raise RoutingUnavailable("Home coordinates are invalid", code="home_location") from exc
-        try:
-            waypoint(venue)
-        except ValueError as exc:
-            raise RoutingUnavailable("Destination is invalid", code="destination") from exc
-        try:
-            arrival, venue_departure = instant(arrival), instant(venue_departure)
-            if venue_departure < arrival:
-                raise ValueError("Venue departure cannot precede arrival")
-        except ValueError as exc:
-            raise RoutingUnavailable("Journey times are invalid", code="invalid_journey") from exc
-        if arrival <= datetime.now(UTC):
-            raise RoutingUnavailable("The venue arrival time has already passed", code="past_arrival")
-
-        # DRIVE has no arrival-time routing. Seed a duration, then check the resulting departure.
-        outward = await self.client.leg(home, venue, arrival, traffic_aware=traffic_aware)
-        duration_budget = outward.duration_seconds + (TRAFFIC_SLACK_SECONDS if traffic_aware else 0)
-        departure = arrival - timedelta(seconds=duration_budget)
-        if departure <= datetime.now(UTC):
-            raise RoutingUnavailable("The estimated home departure has already passed", code="past_departure")
-        if traffic_aware:
-            for _ in range(2):
-                outward = await self.client.leg(home, venue, departure, traffic_aware=True)
-                if outward.duration_seconds <= duration_budget:
-                    break  # This request predicts arrival by the required time, with any slack retained.
-                # Reserve a minute against small changes, then check this exact departure.
-                duration_budget = outward.duration_seconds + TRAFFIC_SLACK_SECONDS
-                departure = arrival - timedelta(seconds=duration_budget)
-                if departure <= datetime.now(UTC):
-                    raise RoutingUnavailable(
-                        "The estimated home departure has already passed", code="past_departure"
-                    )
-            else:
-                raise RoutingUnavailable(
-                    "Traffic estimates could not establish the required arrival time", code="traffic_timing"
-                )
-
-        homeward = await self.client.leg(venue, home, venue_departure, traffic_aware=traffic_aware)
-        return JourneyEstimate(
-            departure,
-            venue_departure + timedelta(seconds=homeward.duration_seconds),
-            outward.distance_km + homeward.distance_km,
-        )

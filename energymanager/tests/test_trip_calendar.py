@@ -5,7 +5,6 @@ from datetime import UTC, datetime
 
 import pytest
 
-from energymanager.calendars import CalendarSync, parse_known_calendar
 from energymanager.domain import Goal
 from energymanager.routing import RouteLeg, RoutingUnavailable
 from energymanager.service import Application
@@ -206,13 +205,6 @@ async def test_distant_match_routes_once_without_traffic(app):
     assert len(app.trips.router.calls) == calls
 
 
-def test_finite_source_beyond_90_days_and_unending_rule_bounded():
-    body = b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:far\r\nDTSTART:20270701T120000Z\r\nSUMMARY:Far match\r\nLOCATION:Synthetic\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:unending\r\nDTSTART:20261115T120000Z\r\nRRULE:FREQ=WEEKLY\r\nEND:VEVENT\r\nEND:VCALENDAR"
-    events, _ = parse_known_calendar(body, datetime(2026, 11, 12, tzinfo=UTC), "Europe/Brussels")
-    assert any(item["uid"] == "far" for item in events)
-    assert len([item for item in events if item["uid"] == "unending"]) < 15
-
-
 def test_recurrence_split_and_independent_reverse(app):
     owner = app.trips
     master = owner.upsert(drive(rule={"weeks": 1, "weekdays": [6], "until": None}))
@@ -270,41 +262,3 @@ async def test_same_endpoint_manual_distance_and_snapshot_withdrawals_count_once
     assert sum(interval.withdrawal_kwh for interval in snapshot.intervals) == pytest.approx(77 * 0.18)
     with pytest.raises(ValueError, match="fixed start and end"):
         app.trips.upsert(drive(origin="Home", destination="Home", manual_km=77, timing="depart"))
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("legacy_routing", [False, True])
-async def test_duplicate_feed_occurrence_has_one_match_and_replaces_all_legacy_ids(app, legacy_routing):
-    sources = [
-        {"id": name, "label": name, "url": f"https://calendar.example/{name}", "routing": legacy_routing}
-        for name in ("first", "second")
-    ]
-    app.calendars = CalendarSync(app, sources)
-    event = {
-        "uid": "same-source-occurrence",
-        "recurrence_id": "",
-        "key": "stable-occurrence",
-        "title": "Synthetic match",
-        "start": "2026-11-15T12:00:00+00:00",
-        "location": "Synthetic stadium",
-    }
-    for source in sources:
-        app.calendars.cache[source["id"]] = {
-            "events": [event],
-            "all_known": True,
-            "last_success": app.now().isoformat(),
-        }
-    app.trips.enable()
-    assert len(app.trips.data["matches"]) == 1
-    match = next(iter(app.trips.data["matches"].values()))
-    assert len(match["event"]["legacy_ids"]) == 2
-    app.goals = tuple(
-        Goal(identity, "Legacy copy", datetime(2026, 11, 15, tzinfo=UTC), kind="trip", distance_km=80)
-        for identity in match["event"]["legacy_ids"]
-    )
-    await app.trips.refresh_routes()
-    assert len(app.goals) == 2 and all(goal.id.startswith("drive-") for goal in app.goals)
-    assert sum(goal.distance_km for goal in app.goals) == 80
-    app.trips.wake.clear()
-    app.calendars.reconcile()
-    assert not app.trips.wake.is_set()

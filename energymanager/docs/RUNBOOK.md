@@ -182,8 +182,7 @@ Choose only scenarios relevant to the task; flags can be combined where supporte
 
 | Fixture/option | Purpose and important limit |
 | --- | --- |
-| `--routing-fixture` | Two synthetic subscribed-calendar journeys through fake Maps and a real seven-day joint solve. This is also a CI fixture. |
-| `--calendar-fixture` | Legacy subscription import, recurrence and duplicate-feed handling with fake feeds; distinct from the new trip calendar. |
+| `--routing-fixture` | A synthetic Google referee match produces one outbound and one return drive through fake Calendar and Maps and a real seven-day joint solve. This is also a CI fixture. |
 | `--history-fixture` | Synthetic older five-second archive samples, peaks, an outage and unknown EV stock; leaves current readings and control authority unchanged. |
 | `--profiles-fixture` | Synthetic appliance recordings, incomplete/gapped reviews and fake Bosch feedback. Requires `--serve`. |
 | `--feedback-fixture` | Counter/connection faults, manual-stock completion and changed-report recovery via the local-only `/synthetic/feedback` endpoint. Requires `--serve`. |
@@ -196,8 +195,8 @@ Stop owned preview processes after inspection; do not disturb another chat's ser
 For alternate ports, pass `--port` to the backend and both `--backend` and `--port` to
 the native preview.
 
-`tools/trip_calendar_preview.py` is the lightweight new-trip-calendar fixture: fake
-OAuth/Calendar/Places/Routes and disposable storage, deliberately without a plan solve.
+`tools/trip_calendar_preview.py` is the lightweight Drive editor fixture: fake
+Google Calendar, Places and Routes and disposable storage, deliberately without a plan solve.
 Use it for calendar interactions; use the full application fixture when planning/control
 integration is part of acceptance.
 
@@ -545,6 +544,14 @@ application API. Configure proxy access and error logs to omit callback query st
 and webhook token headers. Saving settings or passing fake-provider tests does not validate
 real account, billing, certificate, proxy or webhook reachability. See the
 [calendar integration prerequisites](specifications/EV.md#trip-calendar-and-synchronization).
+
+For an authorized referee cutover, open **Load calendars** and mark **Referee calendar**
+on the subscribed source calendars. **Show appointments** controls visibility independently.
+Keep the existing writable calendar selected, then use **Sync**. Check matched drives
+and any pending disappearance confirmations on the EV page. The Settings editor accepts
+the former subscription configuration and removes it when saving, with the old file
+retained in the normal configuration backup.
+
 
 ## Documentation validation
 
