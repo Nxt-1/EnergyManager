@@ -339,6 +339,7 @@ class TripCalendar:
                 for event in events:
                     item = canonical.setdefault(event["key"], {**event, "source_label": label, "calendars": []})
                     item["calendars"].append(calendar)
+                    item.setdefault("calendar_events", {})[calendar] = event["provider_id"]
             if not current():
                 return
             self.adopt_referee_identities(canonical.values())
@@ -887,8 +888,25 @@ class TripCalendar:
             )
             if active:
                 notices.append({"key": key, **notice})
+        pending = self.trips.state["pending"]
+        export_failures = self.sync.failed_exports if self.sync else {}
+        blocked = self.sync.state["blocked"] if self.sync else {}
+        blocked_imports: dict[str, dict[str, str]] = {identity: {} for identity in blocked}
+        if blocked and self.sync:
+            for mapping in self.sync.state["remote"].values():
+                identity = mapping["trip"]
+                if identity not in blocked or identity in self.trips.state["trips"]:
+                    continue
+                title = mapping["body"].get("summary")
+                if isinstance(title, str):
+                    blocked_imports[identity]["title"] = title[:300]
         return {
             "enabled": self.data["enabled"],
+            "calendar_labels": self.data.get("calendar_labels", {}),
+            "failed_exports": [
+                identity for identity, revision in export_failures.items() if pending.get(identity) == revision
+            ],
+            "blocked_imports": blocked_imports,
             "trips": list(self.trips.state["trips"].values()),
             "resolved": self.data["resolved"],
             "matches": list(self.data["matches"].values()),

@@ -1261,22 +1261,26 @@ test('past trips show underway or awaiting return rather than waiting for a new 
 });
 
 
-test('EV page offers Drive and SoC goal entry alongside the charging forecast', () => {
+test('EV page mounts the trip calendar alongside the EV controls and forecast', () => {
   const scroller = {scrollLeft: 0};
+  const calendarRoot = {contains: () => false};
+  let mounted;
   const root = {hidden: true, innerHTML: '', addEventListener() {}, contains: () => false,
     getRootNode: () => ({activeElement: null}),
     querySelector: selector => selector === '.ev-calendar-scroll' ? scroller :
-      selector === '.ev-status' ? {after(){}} : selector === '.ev-layout' ? {} : null};
-  const page = new EVSchedulePage(root, {entities: {}, tripCalendar: {root:{},busy:false,update(){},dispose(){}}});
+      selector === '.ev-status' ? {after(element) { mounted = element; }} : selector === '.ev-layout' ? {} : null};
+  const page = new EVSchedulePage(root, {
+    entities: {}, tripCalendar: {root: calendarRoot, busy: false, update(){}, dispose(){}}
+  });
   const state = {...syntheticEVStatus(), ...syntheticSchedule(), accepted: null};
   Object.assign(state.policy, {arrival_reserve_km: 30, consumption_kwh_per_100km: 18});
   state.schedule_goals = state.schedule_goals.map(goal => ({distance_km: 44, target_soc_percent: 50, ...goal}));
   try {
     page.render(state);
-    assert.match(root.innerHTML, /data-ev-add="trip"[^>]*>[^<]*Drive/);
-    assert.match(root.innerHTML, /data-ev-add="manual"[^>]*>[^<]*SoC goal/);
-    assert.match(root.innerHTML, /Planned EV charging/);
-    assert.doesNotMatch(root.innerHTML, /Journey routes|Subscribed calendars/);
+    assert.equal(mounted, calendarRoot);
+    assert.match(root.innerHTML, /EV fault history/);
+    assert.match(root.innerHTML, /Seven-day calendar/);
+    assert.doesNotMatch(root.innerHTML, /data-ev-add|Next requirement|Planned EV charging/);
   } finally { page.dispose(); }
 });
 

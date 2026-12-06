@@ -625,8 +625,6 @@ body.planning aside .card {
   .ev-diagnostic-readings { border-left:0; border-top:1px solid var(--line); padding:10px 0 0; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:0 16px; }
   .ev-on-power > strong,.ev-on-battery > strong { font-size:24px; }
 }
-.ev-summary { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px; }
-.ev-summary strong small { display:inline; font-size:13px; }
 .ev-layout { display:grid; grid-template-columns:minmax(0,2.4fr) minmax(280px,1fr); gap:20px; align-items:start; }
 .ev-calendar { min-width:0; }
 .ev-calendar .subtle { margin-bottom:0; }
@@ -667,9 +665,6 @@ body.planning aside .card {
 @media(max-width:620px) {
   nav { gap:0; }
   nav button { padding:0 10px; }
-  .ev-summary { grid-template-columns:1fr; gap:8px; }
-  .ev-summary .live-item { padding:10px 14px; }
-  .ev-summary .live-item strong { font-size:22px; }
 }
 @media(max-width:950px) {
   .layout {

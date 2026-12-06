@@ -31,6 +31,7 @@ class TripSync:
         self.wake = asyncio.Event()
         self.status = "synchronizing" if self.state["connected"] else "disconnected"
         self.generation = 0
+        self.failed_exports: dict[str, int] = {}
 
     def save(self) -> None:
         self.trips.store.put_states({"ev_calendar_sync_v1": self.state, "ev_trips_v1": self.trips.state})
@@ -72,6 +73,8 @@ class TripSync:
             self.generation += 1
             self.status = "synchronizing"
         self.trips.state, self.state = trip_state, sync_state
+        if switching:
+            self.failed_exports.clear()
         self.wake.set()
 
     def current(self, generation: int) -> bool:
@@ -380,7 +383,13 @@ class TripSync:
             if not self.current(generation):
                 return
             calendar = self.trips.state["binding"]
+            pending = self.trips.state["pending"]
+            self.failed_exports = {
+                identity: revision for identity, revision in self.failed_exports.items()
+                if pending.get(identity) == revision
+            }
             guard = calendar_request_guard.set(lambda: self.current(generation))
+            exporting: dict[str, Any] | None = None
             try:
                 full_read = self.state["token"] is None
                 try:
@@ -415,7 +424,12 @@ class TripSync:
                         return
                     if self.state["blocked"].get(trip["id"]) == trip["revision"]:
                         continue
+                    exporting = trip
                     await self.publish(calendar, trip, generation)
+                    if not self.current(generation):
+                        return
+                    self.failed_exports.pop(trip["id"], None)
+                    exporting = None
                 if not self.current(generation):
                     return
                 self.state["auth_required"] = False
@@ -423,19 +437,19 @@ class TripSync:
                 self.status = "needs_correction" if self.state["blocked"] else "synchronized"
             except SupersededCalendarRequest:
                 return
-            except CalendarError as exc:
+            except (CalendarError, TimeoutError, OSError, ValueError, aiohttp.ClientError) as exc:
                 if not self.current(generation):
                     return
-                self.status = "reauthorization_required" if exc.status in (401, 403) else "unavailable"
+                if exporting is not None:
+                    self.failed_exports[exporting["id"]] = exporting["revision"]
+                authorization_failed = isinstance(exc, CalendarError) and exc.status in (401, 403)
+                self.status = "reauthorization_required" if authorization_failed else "unavailable"
                 if self.status == "reauthorization_required":
                     if not self.state.get("auth_required"):
                         self.state["auth_epoch"] = self.state.get("auth_epoch", 0) + 1
                     self.state["auth_required"] = True
                     self.save()
                     self.trips.notice("calendar", self.state["auth_epoch"], "reauthorization")
-            except (TimeoutError, OSError, ValueError, aiohttp.ClientError):
-                if self.current(generation):
-                    self.status = "unavailable"
             finally:
                 calendar_request_guard.reset(guard)
 
