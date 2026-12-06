@@ -403,6 +403,8 @@ async def test_default_worker_publishes_ordinary_and_guarded_routes(tmp_path, mo
 
     if mode == "manual_advisory":
         store, _, snapshot = context(tmp_path)
+        # This worker test requires a checked advisory. The planner tests cover exhausted budgets.
+        snapshot = replace(snapshot, policy=replace(snapshot.policy, planning_budget_seconds=10))
     elif mode == "manual":
         store = Store(tmp_path / "manual.sqlite")
         progress = EVProgress(store)
@@ -464,7 +466,8 @@ async def test_default_worker_publishes_ordinary_and_guarded_routes(tmp_path, mo
                 assert plan["manual_refinement"]["status"] == "checked"
                 assert max(plan["flows"]["ev_energy"]) == pytest.approx(snapshot.ev_ceiling_kwh)
             else:
-                assert plan["manual_advisory"]["status"] == "checked"
+                advisory = plan["manual_advisory"]
+                assert advisory["status"] == "checked", (advisory.get("reason"), advisory.get("errors"))
                 assert not plan["manual_advisory"]["executable"]
                 assert plan["manual_advisory"]["context"]["execution"]["charger"] == snapshot.execution["charger"]
     finally:
