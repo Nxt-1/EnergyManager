@@ -26,6 +26,8 @@ Show forecast cash, stock-adjusted comparison and preferences separately. A task
 
 Planning activity provides stage, elapsed time, the effective limit for that request and cancel/recalculate. Show when a request reaches its time limit. Preserve usable accepted progress during calculation. Distinguish a checked time-limited result, planned service, approval and measured delivery. See the [EV page contract](EV.md#ev-page-and-manual-soc-presentation) for device-specific controls.
 
+The shared [EV trip calendar](EV.md#trip-calendar-and-synchronization) reflows its toolbar and calendar sidebar on narrow displays. Calendar events and issue entries open the same details by pointer or keyboard. Closing details returns focus to the originating event or issue entry when available. The **Issues** controls provide a focus target when the originating item has disappeared.
+
 ## Graph history and quarter peaks
 
 Overview supports time navigation, Now, horizontal pan, wheel zoom, mobile/touch inspection and selectable text. Preserve series identity, readable legends, current-quarter shading, actual gaps and cursor interactions. History days use installation-local 23/24/25-hour boundaries. Historical points retain measurement sources. Keep gaps local to the affected series and interval. Retain valid neighbours and break the line when a plotted bucket contains both observations and a gap. The continuous-trace point budget can be exceeded by these run boundaries within the bounded history range. Never fabricate zero for gaps or interpolate unavailable battery stock. Old records use archived capacity where possible, with labelled fallback. Archive queries remain bounded and independent of control.

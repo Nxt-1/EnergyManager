@@ -76,6 +76,7 @@ async def test_connect_endpoint_switches_writer_and_preserves_saved_context(tmp_
         body = await response.json()
         assert response.status == 200 and body["calendar"] == "synthetic-b"
         assert body["selected"] == ["synthetic-work"] == store.get("trip_calendar_v1")["selected"]
+        assert body["calendar_labels"] == {"synthetic-b": "SYNTHETIC new trips", "synthetic-work": "SYNTHETIC work"}
         calendars = (await (await action(action="calendars")).json())["calendars"]
         assert next(item for item in calendars if item["id"] == "synthetic-b")["summaryOverride"] == (
             "SYNTHETIC new trips"
@@ -335,4 +336,55 @@ async def test_oauth_state_pkce_refresh_and_secrets_stay_server_side(tmp_path):
         assert "synthetic-secret" not in str(oauth.status()) and "synthetic-refresh" not in str(
             oauth.status()
         )
+    store.close()
+
+@pytest.mark.asyncio
+async def test_calendar_reports_export_failure_for_the_attempted_revision_only(tmp_path):
+    class RejectExport(SyntheticProviders):
+        reject_writes = False
+
+        async def calendar(self, request):
+            if self.reject_writes and request.method == "POST" and request.path.endswith("/events"):
+                return web.json_response({"error": "Synthetic export failure"}, status=503)
+            return await super().calendar(request)
+
+    fake = RejectExport()
+    store = Store(tmp_path / "synthetic.sqlite")
+    app = Application(store)
+    app.now = lambda: datetime(2026, 12, 8, 8, tzinfo=UTC)
+    owner = app.trips
+    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
+        client = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3")))
+        owner.sync = TripSync(owner.trips, client)
+        owner.sync.connect("synthetic-ev", app.now())
+        drive = owner.upsert({"mode": "distance_only", "timing": "fixed", "manual_km": 10,
+                              "start": "2026-12-10T09:00:00Z", "end": "2026-12-10T10:00:00Z"})
+        await owner.refresh_routes()
+        assert owner.status()["resolved"][drive["id"]]["distance_km"] == 10
+        fake.failed = True
+        await owner.sync.reconcile()
+        assert owner.status()["sync"] == "unavailable"
+        assert owner.status()["failed_exports"] == []
+        fake.failed = False
+        fake.reject_writes = True
+        await owner.sync.reconcile()
+        assert owner.status()["failed_exports"] == [drive["id"]]
+        assert owner.status()["resolved"][drive["id"]]["distance_km"] == 10
+        updated = owner.upsert({**drive, "manual_km": 12}, drive["id"])
+        assert updated["revision"] > drive["revision"]
+        assert owner.status()["failed_exports"] == []
+        await owner.sync.reconcile()
+        assert owner.status()["failed_exports"] == [drive["id"]]
+        fake.reject_writes = False
+        await owner.sync.reconcile()
+        assert not owner.status()["failed_exports"] and owner.status()["pending"] == 0
+
+        fake.events["bad-drive"] = fake.stamp({
+            "id": "bad-drive", "summary": "SYNTHETIC malformed drive",
+            "start": {"dateTime": "2026-12-10T11:00:00Z"}, "end": {"dateTime": "2026-12-10T12:00:00Z"},
+        })
+        await owner.sync.reconcile()
+        blocked = owner.status()["blocked_imports"]
+        assert list(blocked.values()) == [{"title": "SYNTHETIC malformed drive"}]
+        assert next(iter(blocked)) not in owner.trips.state["trips"]
     store.close()

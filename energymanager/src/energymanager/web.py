@@ -176,10 +176,25 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             if sync and sync.state["connected"]:
                 generation = sync.generation
                 selected = owner.data["selected"]
+                referee_selected = owner.data.get("referee_selected", [])
+                labels = owner.data.get("calendar_labels", {})
+                bound = owner.trips.state["binding"]
+                relevant = {bound, *selected, *referee_selected} - {None}
 
                 def current_context() -> bool:
                     return sync.current(generation) and owner.data["selected"] == selected
 
+                if not relevant <= labels.keys():
+                    try:
+                        calendars = await sync.client.calendars()
+                        if current_context() and owner.data.get("referee_selected", []) == referee_selected:
+                            owner.data["calendar_labels"] = {
+                                item["id"]: (item.get("summaryOverride") or "").strip() or item.get("summary")
+                                for item in calendars if item["id"] in relevant
+                            }
+                            owner.save()
+                    except (CalendarError, aiohttp.ClientError, TimeoutError):
+                        pass  # The calendar IDs still identify each display preference.
                 try:
                     for calendar in selected:
                         if calendar == owner.trips.state["binding"]:
@@ -188,7 +203,8 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                         if not current_context():
                             context.clear()
                             break
-                        context.extend({"id": calendar + ":" + item["id"], "title": item.get("summary", "Appointment"),
+                        context.extend({"id": calendar + ":" + item["id"], "calendar_id": calendar,
+                                        "title": item.get("summary", "Appointment"),
                                         "start": item["start"].get("dateTime", item["start"].get("date")),
                                         "end": item["end"].get("dateTime", item["end"].get("date")), "editable": False}
                                        for item in events if item.get("status") != "cancelled")
@@ -242,6 +258,10 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 raise ValueError("Choose referee calendars with access to event details, excluding the dedicated EV calendar")
             calendar_data = {
                 **owner.data, "selected": selected, "referee_selected": sorted(set(referee)), "enabled": True,
+                "calendar_labels": {
+                    item["id"]: (item.get("summaryOverride") or "").strip() or item.get("summary")
+                    for item in calendars if item["id"] in {data["calendar"], *selected, *referee}
+                },
             }
             if data["calendar"] != owner.trips.state["binding"] or selected != owner.data["selected"]:
                 calendar_data["context"] = []

@@ -1,3 +1,8 @@
+## 5.0.12 - EV calendar workspace
+
+- Create drives and timed SoC goals from the shared EV calendar toolbar. Use the Calendars sidebar to manage visibility, colors and the Google connection.
+- Review failed exports, unresolved routes and missing matches from calendar events and the Issues panel. Calendar visibility leaves referee trip generation active.
+
 ## 5.0.11 - Google referee calendars and the Drive editor
 
 - Select Google referee calendars separately from appointment visibility. EnergyManager syncs referee fixtures in the background and generates two drives per match in the existing dedicated EV calendar. Matching drives and Google events keep their IDs during the cutover.

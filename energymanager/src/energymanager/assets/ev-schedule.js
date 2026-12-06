@@ -207,8 +207,7 @@ export class EVSchedulePage {
               behavior: 'smooth'
             });
         }
-        if (button.dataset.evAdd === 'trip') this.tripCalendar.open();
-        else if (button.dataset.evAdd) actions.add(button.dataset.evAdd);
+        if (button.dataset.evAdd) actions.add(button.dataset.evAdd);
         if (button.dataset.evGoal) actions.goal(button.dataset.evGoal);
         if (button.dataset.evSession) actions.session(button.dataset.evSession);
         if (button.dataset.evEdit) actions.edit(button.dataset.evEdit);
@@ -230,7 +229,8 @@ export class EVSchedulePage {
   render(state) {
     const calendarScroll = [...this.tripCalendar.root?.querySelectorAll?.('.fc-scroller') || []]
       .map(element => ({element, top:element.scrollTop, left:element.scrollLeft}));
-    if (this.manual.focused || this.manual.busy || this.tripCalendar.busy) {
+    const active = this.root.getRootNode().activeElement;
+    if (this.manual.focused || this.manual.busy || this.tripCalendar.busy || this.tripCalendar.root?.contains(active)) {
       this.deferredRender = true;
       this.updateStatus(state);
       return;
@@ -238,7 +238,6 @@ export class EVSchedulePage {
     this.deferredRender = false;
     const scroller = this.root.querySelector('.ev-calendar-scroll');
     const scrollLeft = scroller?.scrollLeft || 0;
-    const active = this.root.getRootNode().activeElement;
     const focused = this.root.contains(active) ? active : null;
     const focusAttribute = focused?.getAttributeNames().find(name => name.startsWith('data-ev-') || name === 'data-ha-entities');
     const focusValue = focusAttribute ? focused.getAttribute(focusAttribute) : null;
@@ -289,9 +288,6 @@ export class EVSchedulePage {
     if (!schedule.days.some(day => day.date === this.selectedDate)) this.selectedDate = schedule.days[0].date;
     const selectedDay = schedule.days.find(day => day.date === this.selectedDate);
     const selectedEvents = eventsOnDay(schedule.events, selectedDay, schedule.start, schedule.end);
-    const nextGoal = schedule.goals.filter(goal => Date.parse(goal.deadline) >= schedule.start)
-      .sort((a, b) => Date.parse(a.deadline) - Date.parse(b.deadline))[0];
-    const charging = schedule.events.filter(event => event.type === 'charge' && event.end > schedule.start);
     const calendar = schedule.days.map(day => {
       const events = eventsOnDay(schedule.events, day, schedule.start, schedule.end);
       const position = instant => (instant - day.start) / (day.end - day.start) * 100;
@@ -331,11 +327,8 @@ export class EVSchedulePage {
     </section>`).join('');
     this.root.innerHTML = `
       <section class="page-heading"><div><h1>EV schedule</h1><p class="muted">${stamp(schedule.start)} — ${stamp(schedule.end)} · ${esc(zone)}</p></div>
-      <div class="actions"><button data-ev-add="trip" class="primary">＋ Drive</button><button data-ev-add="manual">＋ SoC goal</button><button data-fault-history="true">EV fault history</button></div></section>
+      <div class="actions"><button data-fault-history="true">EV fault history</button></div></section>
       <article class="card ev-status" id="ev-live-status">${evStatusMarkup(state, this)}</article>
-      <div class="ev-summary">
-      <article class="live-item"><span class="muted">Next requirement</span><strong>${nextGoal ? `${number(target(nextGoal))}%` : '—'}</strong><small>${nextGoal ? `${esc(nextGoal.title)} · ${stamp(nextGoal.deadline)}` : 'No upcoming requirements'}</small></article>
-      <article class="live-item"><span class="muted">Planned EV charging</span><strong>${schedule.current ? charging.length : '—'} <small>sessions</small></strong><small>${charging[0] ? `Next ${stamp(Math.max(schedule.start, charging[0].start))}` : schedule.current ? 'No charging selected' : 'Awaiting a current validated plan'}</small></article></div>
       <p class="ev-message error" role="alert">${esc(this.error || '')}</p>
       <p class="status-line" role="status">${schedule.current ? 'Charging and deadline outcomes are forecasts from the accepted plan.' : 'Charging and deadline outcomes will appear after a current plan is accepted. Drives and requirements remain visible.'}${state.status === 'planning' ? ' Recalculating…' : ''}${state.error ? ` <span class="error">${esc(powerText(state.error))}</span>` : ''}</p>
       <div class="ev-layout"><article class="card ev-calendar"><div class="card-heading"><div><h2>Seven-day calendar</h2><p class="subtle">Expected away · planned charging · minimum SoC / ↗ departure</p></div><button data-ev-today="true">Today</button></div>
@@ -370,7 +363,8 @@ export class EVSchedulePage {
     const focusAttribute = card.contains(focused) ?
       ['data-ev-phase', 'data-ev-history', 'data-ha-entities', 'data-ev-sources', 'data-ev-manual-value', 'data-ev-manual-toggle'].find(name => focused.hasAttribute(name)) : null;
     const focusValue = focusAttribute ? focused.getAttribute(focusAttribute) : null;
-    if (this.deferredRender && !this.manual.focused && !this.manual.busy && !this.tripCalendar.busy) {
+    if (this.deferredRender && !this.manual.focused && !this.manual.busy && !this.tripCalendar.busy &&
+        !this.tripCalendar.root?.contains(focused)) {
       this.render(state);
       return;
     }

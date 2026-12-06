@@ -71,6 +71,8 @@ def parse_event(item: dict[str, Any], master: dict[str, Any] | None) -> dict[str
         "uid": uid,
         "recurrence_id": recurrence_id,
         "start": start.isoformat(),
+        "end": item.get("end", {}).get("dateTime"),
+        "provider_id": item["id"],
         "location": item.get("location", "").strip()[:1000],
         "title": item.get("summary", "Calendar event")[:300],
         "timezone": zone,
