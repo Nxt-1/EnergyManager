@@ -42,11 +42,16 @@ def test_timeout_and_malformed_solution_are_not_infeasibility(monkeypatch):
 
 
 async def test_real_solve_does_not_block_control_and_disconnect_cannot_be_resurrected(tmp_path):
-    short = tiny(hours=2, ev=24, house=0.4, planning_budget_seconds=3)
-    short = replace(short, goals=(Goal("charge", "Charge", short.intervals[-1].end, 45),))
-    accepted = await asyncio.to_thread(Planner().plan,week(short))
-    accepted["adopted_at"]=short.observation.at.isoformat()
-    assert accepted["valid"]
+    # This first solve only supplies the prior plan. Its search must not
+    # depend on fitting worker startup and verification into three seconds.
+    short = tiny(hours=2, ev=24, house=0.4)
+    goal = Goal("charge", "Charge", short.intervals[-1].end, 45)
+    prior = week(replace(short, goals=(goal,)))
+    accepted = await asyncio.to_thread(Planner().plan, prior)
+    assert accepted["valid"], (accepted["status"], accepted["seconds"], accepted["stages"][-3:])
+    assert accepted["status"] == "verified"
+    assert any(power > 0 for power in accepted["flows"]["ev_kw"])
+    accepted["adopted_at"] = short.observation.at.isoformat()
     full = demo_snapshot(
         start=short.observation.at,
         policy=replace(short.policy, planning_budget_seconds=4, control_period_seconds=0.02),

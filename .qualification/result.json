@@ -147,7 +147,7 @@
   "energymanager/tests/test_ev_live_protection.py": "e8578164e6b95fd56e5c65bc45543bb145baa08b022cdf6fe5a6bc2fd74062b0",
   "energymanager/tests/test_ev_progress.py": "d9c1233a49777e18a31b79f5f5f01dbdd28957f3dd9e36576a4ca904fcb88c12",
   "energymanager/tests/test_ev_schedule.py": "1be99f8f88da74c147f38d142917f4b656dd1a298356db91f50062446509501b",
-  "energymanager/tests/test_events_failures.py": "e286293840f19209dadbca4c5fca3ddce5d995f23fc8d80d1d13acbedb2df757",
+  "energymanager/tests/test_events_failures.py": "42319b105fda4d7a8b8abaaf82309e3e53088c631172c921f8ad46a81e38cd2d",
   "energymanager/tests/test_execution.py": "5b600f169b4f99036b82580b4cfdb4115e293ceaa0488b3f24f28fcf5b1fb727",
   "energymanager/tests/test_first_slice.py": "8b71e8669acecd77c5a05cfb883ff143683604246544ece10b818770dc50fe23",
   "energymanager/tests/test_goe.py": "4c15a34b15e2f8993b5c9a86072edc58821af70c5b0d2ff4f0926fb4d57c77b0",
