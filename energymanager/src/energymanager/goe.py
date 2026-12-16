@@ -1,0 +1,595 @@
+"""go-e APIv2 status interpretation and asynchronous command confirmation."""
+
+from __future__ import annotations
+
+import math
+from datetime import datetime, timedelta
+from typing import TYPE_CHECKING, Any
+
+from .ev_timing import CURRENT_STEP_SECONDS, PHASE_STOP_SECONDS, RESTART_SETTLE_SECONDS
+from .vehicle_charging import VehicleCharging
+
+if TYPE_CHECKING:
+    from .control import Command, GuardedActuator
+    from .domain import Observation
+
+
+WAITING = {
+    0: "No charge-controller data", 2: "Waiting for authorization", 5: "Charger schedule",
+    6: "Charger energy limit", 16: "Charger tariff", 17: "Charger tariff",
+    18: "Charger automatic stop", 22: "Simulated unplugging", 23: "Phase switching",
+    24: "Minimum charging pause", 27: "Load management", 28: "OCPP control",
+    29: "Reconnect delay", 30: "Adapter blocking", 31: "Frequency protection",
+    32: "Unbalanced-load protection", 34: "Grid monitoring", 35: "OCPP fallback",
+}
+CHARGING = {3, 7, 8, 9, 10, 11, 12, 13, 14, 15, 19, 20, 33}
+WAITING_TIMEOUT_SECONDS = 120
+ACKNOWLEDGEMENT_TIMEOUT_SECONDS = 30
+STUCK_STOP_TIMEOUT_SECONDS = 30
+PHASE_TIMEOUT_SECONDS = 180
+NON_DELIVERY_TIMEOUT_SECONDS = 90
+
+
+class GoEReadings:
+    """A validated sampler frame; HA read success alone is not a device heartbeat."""
+
+    def __init__(self, actuators: dict[str, str], diagnostics: dict[str, str], maximum_age: float = 30) -> None:
+        self.entities = {key: actuators.get(key, "") for key in ("force", "current", "phase")}
+        self.entities.update({key: diagnostics.get(key, "") for key in
+                              ("ev_status", "charger_status", "charger_error", "charge_allowed", "heartbeat", "vehicle_charging")})
+        self.vehicle = VehicleCharging(diagnostics.get("vehicle_charging", ""), maximum_age)
+        self.maximum_age = maximum_age
+        self.rows: dict[str, dict[str, Any]] = {}
+        self.at: datetime | None = None
+        self.device_at: datetime | None = None
+        self.heartbeat: float | None = None
+        self.received: dict[str, datetime] | None = None
+        self.problem = "Waiting for go-e readings"
+
+    def number(self, key: str) -> float:
+        row = self.rows.get(key, {})
+        try:
+            value = float(row.get("state", "nan"))
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{key}: numeric go-e [CODE] reading required") from exc
+        if not math.isfinite(value):
+            raise ValueError(f"{key}: numeric go-e [CODE] reading required")
+        return value
+
+    def code(self, key: str) -> int:
+        value = self.number(key)
+        if value != int(value) or not 0 <= value <= 255:
+            raise ValueError(f"{key}: invalid go-e code")
+        return int(value)
+
+    def attributes(self, key: str) -> dict[str, Any]:
+        attributes = self.rows.get(key, {}).get("attributes")
+        return attributes if isinstance(attributes, dict) else {}
+
+    def update(self, rows: dict[str, dict[str, Any]], at: datetime,
+               received: dict[str, datetime] | None = None) -> None:
+        self.rows = {key: row if isinstance(row := rows.get(entity), dict) else {}
+                     for key, entity in self.entities.items()}
+        self.at = at
+        self.received = dict(received) if received is not None else None
+        self.vehicle.update(self.rows.get("vehicle_charging", {}), at)
+        try:
+            for key, entity in self.entities.items():
+                if key not in ("charge_allowed", "vehicle_charging") and not entity:
+                    raise ValueError(f"Select go-e {key.replace('_', ' ')} for EV control")
+            for key in ("ev_status", "charger_status", "charger_error"):
+                self.code(key)
+            if self.code("force") not in (0, 1, 2) or self.code("phase") not in (1, 2):
+                raise ValueError("go-e force/phase selector is unknown or automatic")
+            attrs = self.attributes("current")
+            current, lower, upper = self.number("current"), float(attrs["min"]), float(attrs["max"])
+            if (attrs.get("unit_of_measurement") != "A" or not all(math.isfinite(v) for v in (lower, upper))
+                    or not 0 < lower <= current <= upper or current != int(current)):
+                raise ValueError("Invalid go-e current readback or limits")
+            heartbeat = self.number("heartbeat")
+            if heartbeat < 0 or self.attributes("heartbeat").get("unit_of_measurement") != "s":
+                raise ValueError("Use go-e last Status change age in seconds; uptime in whole hours is unsuitable")
+            if self.heartbeat is not None and heartbeat != self.heartbeat:
+                self.device_at = self.received.get(self.entities["heartbeat"]) if self.received is not None else at
+            self.heartbeat = heartbeat
+            self.problem = ""
+        except (ValueError, TypeError, KeyError) as exc:
+            self.problem = str(exc)
+            self.device_at = None
+            self.heartbeat = None
+
+    def confirmed_after(self, key: str, at: datetime) -> bool:
+        if self.device_at is None or self.device_at <= at:
+            return False
+        if self.received is None:
+            return True
+        received = self.received.get(self.entities[key])
+        updated = self.rows.get(key, {}).get("last_updated")
+        return received is not None and received > at and (updated is None or updated > at)
+
+    def issue(self, at: datetime) -> str | None:
+        if self.problem:
+            return self.problem
+        if self.at is None or not -5 <= (at - self.at).total_seconds() <= self.maximum_age:
+            return "go-e read watchdog expired"
+        if self.device_at is None or not -5 <= (at - self.device_at).total_seconds() <= self.maximum_age:
+            return "Waiting for advancing go-e status age; charger data may be cached"
+        return None
+
+    def waiting(self) -> str | None:
+        car, model = self.code("ev_status"), self.code("charger_status")
+        if car == 4:
+            return "Car reports charging complete"
+        if car == 1:
+            return "Charger reports no car"
+        if model == 4:
+            return "Charger reports forced stop"
+        if model in WAITING:
+            return WAITING[model]
+        if car == 3:
+            return "Waiting for car"
+        if car not in (1, 2) or model not in CHARGING | {4}:
+            return "Unknown go-e charging state"
+        return None
+
+    def error(self) -> str | None:
+        code = self.code("charger_error")
+        if code or self.code("ev_status") == 5 or self.code("charger_status") in (1, 26):
+            return f"go-e fault code {code}, car {self.code('ev_status')}, status {self.code('charger_status')}"
+        return None
+
+    def reboot_issue(self, at: datetime) -> str | None:
+        if issue := self.issue(at):
+            return issue
+        if issue := self.vehicle.reboot_issue(at):
+            return issue
+        if issue := self.error():
+            return issue + "; automatic reboot is not permitted"
+        stopped_after_request = self.code("charger_status") == 4 and self.code("ev_status") == 3
+        if (self.code("ev_status") != 2 and not stopped_after_request
+                or self.code("charger_status") not in CHARGING | {4}):
+            return "go-e is waiting, complete or unknown; automatic reboot is not permitted"
+        return None
+
+    def limits(self, configured_minimum: int, configured_maximum: int) -> tuple[int, int]:
+        attrs = self.attributes("current")
+        return max(configured_minimum, math.ceil(float(attrs["min"]))), min(configured_maximum, math.floor(float(attrs["max"])))
+
+    def view(self, at: datetime) -> dict[str, Any]:
+        issue = self.issue(at)
+        return {"issue": issue, "at": self.at.isoformat() if self.at else None,
+                "device_at": self.device_at.isoformat() if self.device_at else None,
+                "states": {key: row.get("state") for key, row in self.rows.items()},
+                "current_limits": {key: self.attributes("current").get(key)
+                                   for key in ("min", "max")},
+                "waiting": self.waiting() if not issue else None,
+                "vehicle_charging": self.vehicle.view(at)}
+
+
+class GoEControl:
+    """Non-blocking EV sequencing; all waits span sampler frames, never control-loop sleeps."""
+
+    def __init__(self, actuator: GuardedActuator, readings: GoEReadings) -> None:
+        self.actuator, self.readings = actuator, readings
+        self.pending: dict[str, tuple[int, datetime]] = {}
+        self.phase_started: datetime | None = None
+        self.waiting_since: datetime | None = None
+        self.no_power_since: datetime | None = None
+        self.unhealthy_since: datetime | None = None
+        self.stop_sent: datetime | None = None
+        self.stopping_since: datetime | None = None
+        self.disabled_stop_at: datetime | None = None
+        self.observed_phase: int | None = None
+        self.last_downward_at: datetime | None = None
+        self.stop_observed_at: datetime | None = None
+        self.restart_phase: int | None = None
+        self.start_requested_at: datetime | None = None
+        self.selector_requested_at: datetime | None = None
+        self.desired: Command | None = None
+        self.status = "Waiting for charger inputs"
+
+    def reset(self) -> None:
+        self.pending.clear()
+        self.phase_started = self.waiting_since = self.no_power_since = self.unhealthy_since = self.stop_sent = None
+        self.stopping_since = self.disabled_stop_at = None
+        self.observed_phase = None
+        self.last_downward_at = self.stop_observed_at = None
+        self.restart_phase = None
+        self.start_requested_at = self.selector_requested_at = None
+        self.desired = None
+        self.actuator.resume_after = None
+        self.actuator.last = None
+
+    def planning_state(self, at: datetime, observation: Observation) -> dict[str, Any]:
+        """Capture acknowledged state and submitted transitions without extending a command."""
+        a, r = self.actuator, self.readings
+        fresh = r.issue(at) is None
+        force = r.code("force") if fresh else None
+        pending_force = self.pending.get("force")
+        power_fresh = -5 <= (at - observation.at).total_seconds() <= r.maximum_age
+        stopped = bool(force == 1 and power_fresh and observation.ev_power_kw < .1 and (
+            pending_force is None or pending_force[0] == 1 and r.confirmed_after("force", pending_force[1])))
+        contiguous = bool(stopped and self.stop_observed_at is not None
+                          and 0 <= (at - self.stop_observed_at).total_seconds() <= r.maximum_age)
+        stopped_since = a.zero_since if contiguous else None
+        acknowledged = {1: 1, 2: 3}[r.code("phase")] if fresh else observation.ev_phases
+        selector_transitioning = fresh and r.code("charger_status") in (22, 23)
+        phase = acknowledged
+        committed = "phase" in self.pending or a.awaiting_phase is not None or self.phase_started is not None
+        if committed:
+            phase = ({1: 1, 2: 3}[self.pending["phase"][0]] if "phase" in self.pending
+                     else a.target_phase or a.awaiting_phase or observation.ev_phases)
+        return {"phase": phase, "acknowledged_phase": acknowledged,
+                "current_a": int(r.number("current")) if fresh else None, "force": force, "stopped": stopped,
+                "last_downward_at": self.last_downward_at.isoformat() if self.last_downward_at else None,
+                "stopped_since": stopped_since.isoformat() if stopped_since else None,
+                "resume_after": a.resume_after.isoformat() if contiguous and a.resume_after else None,
+                "phase_committed": committed or self.restart_phase is not None,
+                "phase_restart": self.restart_phase, "selector_transitioning": selector_transitioning,
+                "start_requested_at": self.start_requested_at.isoformat() if self.start_requested_at else None,
+                "selector_requested_at": self.selector_requested_at.isoformat() if self.selector_requested_at else None,
+                "pending": {key: {"value": value, "requested_at": when.isoformat()}
+                            for key, (value, when) in self.pending.items()},
+                "read_at": r.at.isoformat() if r.at else None}
+
+    def view(self, at: datetime, observation: Observation, command: Command | None) -> dict[str, Any]:
+        """Read-only display of controller intent, separate from charger measurements."""
+        a, r = self.actuator, self.readings
+
+        def activity(stage: str, label: str, detail: str = "", *,
+                     until: datetime | None = None, seconds: int = 0, timer: str = "") -> dict[str, Any]:
+            settings_reached = bool(command and r.issue(at) is None
+                and str(r.rows.get("phase", {}).get("state")) == str(2 if command.phases == 3 else 1)
+                and str(r.rows.get("force", {}).get("state")) == str(2 if command.current_a and not command.prepare_phase else 1)
+                and (command.prepare_phase or not command.current_a
+                     or str(r.rows.get("current", {}).get("state")) == str(command.current_a))
+                and not self.pending)
+            return {"as_of": at.isoformat(), "stage": stage, "label": label, "detail": detail,
+                    "until": until.isoformat() if until else None, "duration_seconds": seconds, "timer": timer,
+                    "desired": {"current_a": command.current_a, "phases": command.phases,
+                                "prepare_phase": command.prepare_phase} if command else None,
+                    "confirmed": {key: r.rows.get(key, {}).get("state") for key in ("force", "current", "phase")},
+                    "target_status": "fault" if stage == "fault" else "blocked" if stage in ("blocked", "disabled")
+                        else "reached" if settings_reached else "pending",
+                    "accepted": bool(command and command.phases in a.c.phases and (command.prepare_phase
+                        or command.current_a == 0 or a.c.minimum_current_a <= command.current_a <= a.c.maximum_current_a)),
+                    "settings_reached": settings_reached,
+                    "delivery_confirmed": observation.ev_power_kw >= .1
+                        and -5 <= (at - observation.at).total_seconds() <= r.maximum_age,
+                    "blocking_reason": detail, "next_eligible_at": until.isoformat() if until else None}
+
+        if not a.ev_enabled:
+            return activity("disabled", "EV hands-off", "Observation only; charging is externally controlled.")
+        if not a.enabled:
+            return activity("disabled", "Automatic EV control off")
+        if a.delivery_fault:
+            return activity("fault", "Stopped for attention", a.delivery_reason)
+        if observation.connected and (error := r.vehicle.fault(at)):
+            return activity("fault", "Stopping for vehicle fault", error)
+        if issue := r.issue(at):
+            return activity("blocked", "Waiting for charger inputs", issue)
+        if error := r.error():
+            return activity("fault", "Stopping for charger fault", error)
+        if command is None or not -5 <= (at - command.at).total_seconds() <= r.maximum_age:
+            return activity("blocked", "Waiting for current controller request")
+        pending_force = self.pending.get("force")
+        if pending_force:
+            starting = pending_force[0] == 2
+            return activity("starting" if starting else "stopping",
+                            "Confirming start" if starting else "Confirming stop",
+                            "Waiting for a newer charger readback; service acceptance is not confirmation.")
+        if (not command.current_a and not command.prepare_phase and self.phase_started is None
+                or not observation.connected):
+            return activity("idle", "Stopped as requested", command.reason)
+        if self.phase_started is not None:
+            target = a.target_phase or command.phases
+            if "phase" in self.pending:
+                return activity("settings", f"Selecting {target}-phase mode", "Waiting for charger readback.")
+            if a.awaiting_phase is not None:
+                return activity("settings", "Waiting for charger phase transition", "Waiting for device readiness.")
+            if observation.ev_power_kw >= .1:
+                return activity("stopping", "Waiting for EV power to stop", "Charging must stop before changing phases.")
+            ready = a.zero_since + timedelta(seconds=PHASE_STOP_SECONDS) if a.zero_since else None
+            return activity("stopping", "Preparing phase change", "Requires continuously confirmed stop and 6 A readback.",
+                            until=ready, seconds=PHASE_STOP_SECONDS, timer="Confirmed stop")
+        if self.stopping_since is not None:
+            return activity("stopping", "Waiting for EV power to stop", "Confirming stopped power before the restart hold.")
+        if not command.current_a and not command.prepare_phase:
+            return activity("idle", "Stopped as requested", command.reason)
+        if command.prepare_phase and not self.pending and r.code("force") == 1 and observation.ev_power_kw < .1:
+            return activity("idle", "Phase prepared", "Waiting for a fresh permitted charging target.")
+        if a.resume_after is not None and at < a.resume_after:
+            return activity("settling", "Settling before restart", "Charging is deliberately held off before starting.",
+                            until=a.resume_after, seconds=RESTART_SETTLE_SECONDS, timer="Restart hold")
+        if self.last_downward_at is not None and command.current_a < r.number("current"):
+            return activity("settings", "Reducing live current", "Each 1 A step needs readback and at least 5 seconds.",
+                            until=self.last_downward_at + timedelta(seconds=CURRENT_STEP_SECONDS),
+                            seconds=CURRENT_STEP_SECONDS, timer="Current ramp")
+        if "current" in self.pending:
+            return activity("settings", f"Confirming {command.current_a} A limit", "Current changes do not require a restart hold.")
+        if self.waiting_since is not None:
+            return activity("waiting", "Waiting for car or charger", self.status,
+                            until=self.waiting_since + timedelta(seconds=WAITING_TIMEOUT_SECONDS),
+                            seconds=WAITING_TIMEOUT_SECONDS, timer="Charging wait")
+        if observation.ev_power_kw >= .1:
+            return activity("charging", "Charging", "Measured power is reaching the car.")
+        if a.charging_since is not None:
+            delivery_deadline = a.charging_since + timedelta(seconds=NON_DELIVERY_TIMEOUT_SECONDS)
+            waiting_deadline = self.no_power_since + timedelta(seconds=WAITING_TIMEOUT_SECONDS) if self.no_power_since else delivery_deadline
+            blocked_first = waiting_deadline < delivery_deadline
+            return activity("power", "Waiting for charging power", "Start confirmed; checking measured delivery.",
+                            until=min(delivery_deadline, waiting_deadline),
+                            seconds=WAITING_TIMEOUT_SECONDS if blocked_first else NON_DELIVERY_TIMEOUT_SECONDS,
+                            timer="Charging wait" if blocked_first else "Delivery check")
+        return activity("waiting", "Waiting to start", self.status)
+
+    def observe_stopped(self, command: Command, observation: Observation, confirmed: bool) -> None:
+        """Start one settling interval when force off and low power are confirmed."""
+        a = self.actuator
+        if not confirmed or observation.ev_power_kw >= .1:
+            a.resume_after = None
+        elif a.resume_after is None:
+            a.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
+        self.waiting_since = self.no_power_since = None
+
+    def fault(self, command: Command, observation: Observation, reason: str, *, reboot: bool = False) -> None:
+        a = self.actuator
+        a.delivery_fault, a.delivery_fault_at = True, command.at
+        a.delivery_reason, a.delivery_reboot_allowed = reason, reboot
+        if a.on_delivery_fault:
+            since = (self.no_power_since or a.charging_since or self.phase_started or self.unhealthy_since
+                     or self.waiting_since or self.stopping_since or command.at)
+            a.on_delivery_fault(command, observation, since)
+
+    async def stop(self, command: Command) -> None:
+        self.no_power_since = None
+        # A stop must still be attempted when the readbacks themselves are unavailable.
+        if self.stop_sent is None or (command.at - self.stop_sent).total_seconds() >= 10:
+            await self.actuator.write("select", "select_option", "force", "option", "1")
+            self.stop_sent = command.at
+            self.actuator.resume_after = None
+
+    async def fail(self, command: Command, observation: Observation, reason: str, *, reboot: bool = False) -> None:
+        try:
+            self.fault(command, observation, reason, reboot=reboot)
+        finally:
+            await self.stop(command)  # Failed evidence storage must not prevent the stop attempt.
+
+    async def confirm(self, key: str, value: int, command: Command, observation: Observation) -> bool:
+        r, a = self.readings, self.actuator
+        pending = self.pending.get(key)
+        # A revision changes authority, not an already submitted identical device command.
+        same_request = pending is not None and pending[0] == value
+        matches = r.number(key) == value
+        if matches and (pending is None or same_request and r.confirmed_after(key, pending[1])):
+            self.pending.pop(key, None)
+            return True
+        a.charging_since = None
+        if same_request:
+            assert pending is not None
+            if (command.at - pending[1]).total_seconds() >= ACKNOWLEDGEMENT_TIMEOUT_SECONDS:
+                await self.fail(command, observation, f"go-e {key} command was not confirmed within 30 seconds")
+            return False
+        if pending is not None and key != "force":
+            if r.number(key) == pending[0] and r.confirmed_after(key, pending[1]):
+                self.pending.pop(key)
+            else:
+                if (command.at - pending[1]).total_seconds() >= ACKNOWLEDGEMENT_TIMEOUT_SECONDS:
+                    await self.fail(command, observation, f"go-e {key} command was not confirmed within 30 seconds")
+                return False
+        domain, service, value_key = ("number", "set_value", "value") if key == "current" else ("select", "select_option", "option")
+        previous_resume, previous_stop = a.resume_after, self.stop_sent
+        previous_start, previous_selector = self.start_requested_at, self.selector_requested_at
+        self.pending[key] = value, command.at
+        if key == "force" and value == 1:
+            a.resume_after = None
+            self.start_requested_at = None
+        if key == "force" and value == 2:
+            a.zero_since = self.stop_observed_at = None
+            self.stop_sent = None  # A newer start request revokes any earlier stop acknowledgement.
+            self.start_requested_at = command.at
+        if key == "phase":
+            self.selector_requested_at = command.at
+        # Import here because the actuator module also imports this sequencer.
+        from .control import StaleDispatch
+
+        try:
+            await a.write(domain, service, key, value_key, value if key == "current" else str(value))
+        except StaleDispatch:
+            # A revoked write never reached the device; do not await a phantom acknowledgement.
+            if getattr(a, "write_dispatched", False):
+                raise
+            a.resume_after, self.stop_sent = previous_resume, previous_stop
+            self.start_requested_at, self.selector_requested_at = previous_start, previous_selector
+            if pending is None:
+                self.pending.pop(key, None)
+            else:
+                self.pending[key] = pending
+            raise
+        self.status = f"Confirming go-e {key}"
+        return False
+
+    async def apply(self, command: Command, observation: Observation) -> None:
+        a, r = self.actuator, self.readings
+        if a.delivery_fault:
+            self.status = "EV fault; stopped"
+            await self.stop(command)
+            return
+        if observation.connected and (error := r.vehicle.fault(command.at)):
+            await self.fail(command, observation, error)
+            return
+        issue = r.issue(command.at)
+        if not -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age:
+            issue = "EV power read watchdog expired"
+        if issue:
+            a.zero_since = self.stop_observed_at = None
+            a.charging_since = None
+            self.pending.clear()
+            self.status = issue
+            await self.stop(command)
+            if (command.current_a or command.prepare_phase) and observation.connected:
+                self.unhealthy_since = self.unhealthy_since or command.at
+                if (command.at - self.unhealthy_since).total_seconds() >= 30:
+                    await self.fail(command, observation, issue)
+            return
+        self.unhealthy_since = None
+        if error := r.error():
+            await self.fail(command, observation, error + "; inspect before restart")
+            return
+        # Stop evidence belongs to continuous observations, not a plan/target identity.
+        pending_force = self.pending.get("force")
+        force_fresh = pending_force is None or pending_force[0] == 1 and r.confirmed_after("force", pending_force[1])
+        stopped = force_fresh and r.code("force") == 1 and observation.ev_power_kw < .1
+        fresh_power = -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age
+        contiguous = (self.stop_observed_at is not None
+                      and 0 <= (observation.at - self.stop_observed_at).total_seconds() <= r.maximum_age)
+        if stopped and fresh_power:
+            if not contiguous:
+                a.zero_since = None
+            a.zero_since = a.zero_since or observation.at
+            self.stop_observed_at = observation.at
+        else:
+            a.zero_since = self.stop_observed_at = None
+        phase = {1: 1, 2: 3}[r.code("phase")]
+        self.observed_phase = r.code("phase")
+        a.phase = phase
+        self.desired = command
+        off = (not command.current_a and not command.prepare_phase) or not observation.connected
+        if off:
+            # OFF pre-empts every start/setting. Dispatched settings remain tracked for reconciliation.
+            self.restart_phase = None
+            self.phase_started = None
+            a.target_phase = a.awaiting_phase = None
+            a.charging_since = None
+            self.waiting_since = self.no_power_since = None
+            self.pending.pop("current", None)
+            self.status = "EV stopped"
+            confirmed = await self.confirm("force", 1, command, observation)
+            self.observe_stopped(command, observation, confirmed)
+            if confirmed and (pending_phase := self.pending.get("phase")):
+                await self.confirm("phase", pending_phase[0], command, observation)
+            if observation.ev_power_kw >= .1:
+                self.stopping_since = self.stopping_since or command.at
+                if confirmed and (command.at - self.stopping_since).total_seconds() >= STUCK_STOP_TIMEOUT_SECONDS:
+                    await self.fail(command, observation, "EV power did not stop after the confirmed stop request")
+            else:
+                self.stopping_since = None
+            return
+        minimum, maximum = r.limits(a.c.minimum_current_a, a.c.maximum_current_a)
+        if (command.phases not in a.c.phases or type(command.current_a) is not int
+                or not command.prepare_phase and (not minimum <= command.current_a <= maximum
+                    or command.ev_kw + 1e-8 < command.current_a * command.phases * a.c.voltage / 1000)):
+            self.status = f"Invalid EV target: fixed supported phase and current within charger limits {minimum}–{maximum} A required"
+            await self.fail(command, observation, self.status)
+            return
+        # Reconcile an already-dispatched selector before acting on a replacement target.
+        pending_phase = self.pending.get("phase")
+        if pending_phase and not await self.confirm("phase", pending_phase[0], command, observation):
+            return
+        if command.phases != phase or self.phase_started is not None:
+            self.status = "Preparing charger phase change"
+            self.no_power_since = None
+            a.charging_since = None
+            self.phase_started = self.phase_started or command.at
+            a.target_phase = command.phases
+            if (command.at - self.phase_started).total_seconds() >= PHASE_TIMEOUT_SECONDS:
+                await self.fail(command, observation, "go-e phase change timed out; EV remains stopped")
+                return
+            if not await self.confirm("force", 1, command, observation):
+                return
+            if not stopped or not fresh_power:
+                self.status = "Waiting for EV power to stop"
+                return
+            self.observe_stopped(command, observation, True)
+            if not minimum <= 6 <= maximum:
+                await self.fail(command, observation, "Phase preparation requires a permitted 6 A setting")
+                return
+            if not await self.confirm("current", 6, command, observation):
+                return
+            if command.phases != phase:
+                if a.zero_since is None or (command.at - a.zero_since).total_seconds() < PHASE_STOP_SECONDS:
+                    return
+                if not await self.confirm("phase", 2 if command.phases == 3 else 1, command, observation):
+                    return
+            if r.code("charger_status") in (22, 23):
+                a.awaiting_phase = command.phases
+                self.status = "Waiting for charger phase transition"
+                return
+            a.phase = command.phases
+            a.target_phase = a.awaiting_phase = None
+            self.phase_started = None
+            self.restart_phase = command.phases
+        if command.prepare_phase:
+            confirmed = await self.confirm("force", 1, command, observation)
+            self.observe_stopped(command, observation, confirmed)
+            self.status = "Phase prepared; waiting for permitted charging energy"
+            return
+        if (self.no_power_since is not None and observation.ev_power_kw < .1
+                and (command.at - self.no_power_since).total_seconds() >= WAITING_TIMEOUT_SECONDS):
+            reason = r.waiting() or "Requested charging delivered less than 100 W across changing states"
+            await self.fail(command, observation, reason + "; waiting exceeded 2 minutes")
+            return
+        # Current-only changes stay live. Every actual restart waits for a settled stop.
+        pending_force = self.pending.get("force")
+        starting = (pending_force is not None and pending_force[0] == 2
+                    and (a.resume_after is None or command.at >= a.resume_after))
+        needs_resume = a.resume_after is not None or r.code("force") != 2 or pending_force is not None
+        if needs_resume and not starting:
+            confirmed = await self.confirm("force", 1, command, observation)
+            self.observe_stopped(command, observation, confirmed)
+            if not confirmed:
+                return
+            if observation.ev_power_kw >= .1:
+                self.status = "Waiting for EV power below 100 W before restart"
+                self.stopping_since = self.stopping_since or command.at
+                if (command.at - self.stopping_since).total_seconds() >= STUCK_STOP_TIMEOUT_SECONDS:
+                    await self.fail(command, observation, "EV power did not stop after the confirmed stop request")
+                return
+            self.stopping_since = None
+        target_current = command.current_a
+        if self.restart_phase is not None:
+            if observation.ev_power_kw >= .1 and r.code("force") == 2 and "force" not in self.pending:
+                self.restart_phase = None
+            else:
+                target_current = 6
+        pending_current = self.pending.get("current")
+        if pending_current and not await self.confirm("current", pending_current[0], command, observation):
+            return
+        current = int(r.number("current"))
+        if target_current < current and not (stopped and fresh_power):
+            if self.last_downward_at is not None and (command.at - self.last_downward_at).total_seconds() < CURRENT_STEP_SECONDS:
+                self.status = "Waiting for next live 1 A reduction"
+                return
+            target_current = current - 1
+            # Reserve the clock before the await; a target/generation change cannot erase a dispatched step.
+            self.last_downward_at = command.at
+        if not await self.confirm("current", target_current, command, observation):
+            return
+        if not starting and a.resume_after is not None and command.at < a.resume_after:
+            remaining = math.ceil((a.resume_after - command.at).total_seconds())
+            self.status = f"EV restart settling: {remaining} seconds remaining"
+            return
+        if not await self.confirm("force", 2, command, observation):
+            return
+        a.resume_after = None
+        self.stopping_since = None
+        self.stop_sent = None
+        self.no_power_since = (self.no_power_since or command.at) if observation.ev_power_kw < .1 else None
+        waiting = r.waiting()
+        if waiting or r.entities["charge_allowed"] and str(r.rows["charge_allowed"].get("state")).lower() not in ("on", "true"):
+            a.charging_since = None
+            self.status = waiting or "Charger does not allow charging"
+            if observation.ev_power_kw >= .1:
+                self.waiting_since = None  # Actual delivery ends a non-delivery wait, despite a lagging status.
+                return
+            self.waiting_since = self.no_power_since
+            return
+        self.waiting_since = None
+        self.status = "Charging command confirmed"
+        if observation.ev_power_kw < .1:
+            a.charging_since = a.charging_since or command.at
+            if (command.at - a.charging_since).total_seconds() >= NON_DELIVERY_TIMEOUT_SECONDS:
+                await self.fail(command, observation, "Confirmed charging request delivered less than 100 W for 90 seconds",
+                                reboot=r.vehicle.reboot_issue(command.at) is None)
+        else:
+            a.charging_since = None

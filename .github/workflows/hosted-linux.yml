@@ -1,0 +1,64 @@
+name: V6 offline qualification
+on:
+  push:
+    branches: [codex/v6-offline-qualification]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare disposable Linux image and binary wheelhouse
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP"/{wheels,source,evidence}
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/evidence/revision"
+          cp .qualification/result.json "$RUNNER_TEMP/evidence/files.json"
+          {
+            uname -a
+            nproc
+            grep -E '^Mem(Total|Available):' /proc/meminfo
+            docker info --format '{{.NCPU}} {{.MemTotal}} {{.CgroupVersion}}'
+            cat /sys/fs/cgroup/{cpu.max,memory.max}
+          } | tee "$RUNNER_TEMP/evidence/host"
+          test "$(nproc)" -ge 2
+          awk '/^MemAvailable:/{ok=$2>=8388608} END{exit !ok}' /proc/meminfo
+          docker info --format '{{.NCPU}} {{.MemTotal}} {{.CgroupVersion}}' | awk '{exit !($1>=2 && $2>=8589934592 && $3==2)}'
+          awk '{exit !($1=="max" || $1>=2*$2)}' /sys/fs/cgroup/cpu.max
+          awk '{exit !($1=="max" || $1>=8589934592)}' /sys/fs/cgroup/memory.max
+          python3 .qualification/prepare.py "$RUNNER_TEMP"
+          cp "$RUNNER_TEMP/needs.txt" "$RUNNER_TEMP/evidence/"
+          docker build --progress=plain --pull -t em-review - <<'EOF' 2>&1 | tee "$RUNNER_TEMP/evidence/build.log"
+          FROM node:22-bookworm AS js
+          FROM python:3.13-bookworm
+          COPY --from=js /usr/local/bin/node /usr/local/bin/node
+          EOF
+          docker image inspect em-review --format '{{.Id}}' | tee "$RUNNER_TEMP/evidence/image"
+          docker run --rm --user "$(id -u):$(id -g)" -v "$RUNNER_TEMP/needs.txt:/needs:ro" \
+            -v "$RUNNER_TEMP/wheels:/wheels" em-review python -m pip download --no-cache-dir \
+            --only-binary=:all: -d /wheels -r /needs
+          (cd "$RUNNER_TEMP/wheels"; sha256sum *.whl) > "$RUNNER_TEMP/evidence/wheels.sha256"
+      - name: Execute offline under cgroup limits
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/evidence/results"
+          docker run --rm --network none -v "$RUNNER_TEMP/evidence/results:/results" em-review chown 10001:10001 /results
+          docker run --rm -v "$RUNNER_TEMP/evidence/results:/results" --network none --read-only --tmpfs /tmp:exec,size=4g,mode=1777 \
+            --user 10001:10001 --cap-drop ALL --security-opt no-new-privileges \
+            --cpus=2 --memory=8g --memory-swap=8g --cgroupns=private \
+            -v "$RUNNER_TEMP/source:/source:ro" -v "$RUNNER_TEMP/wheels:/wheels:ro" \
+            -v "$PWD/.qualification:/checks:ro" em-review bash /checks/linux.sh \
+            2>&1 | tee "$RUNNER_TEMP/evidence/qualification.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          path: ${{ runner.temp }}/evidence
+          name: offline-linux
+          retention-days: 7

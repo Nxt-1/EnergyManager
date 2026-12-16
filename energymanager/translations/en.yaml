@@ -1,0 +1,13 @@
+configuration:
+  mode:
+    name: Input mode
+    description: Demo uses explicitly synthetic local signals. Configured reads the reviewed V4 JSON file; control remains disabled unless explicitly commissioned there.
+  planning_budget_seconds:
+    name: Planning budget (seconds)
+    description: Total budget for one full seven-day planning cycle, including comparisons and validation.
+  configuration_file:
+    name: V4 configuration file
+    description: Absolute path in the app configuration folder. A disabled starter file is created if missing, including in demo mode. Existing files are preserved; V3 settings are not imported.
+  postgres_dsn:
+    name: PostgreSQL connection string
+    description: Optional connection string for the EnergyManager PostgreSQL login. Leave unset to use the environment setting or SQLite.
