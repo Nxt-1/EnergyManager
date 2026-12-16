@@ -2,6 +2,12 @@
 
 Read the tested revision, scope and limitations before reusing an outcome. Current requirements are in [Architecture](ARCHITECTURE.md). External references below are relative to the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). For moved artifacts use `checkpoints/storage-migration-2026-11-13/migration.json`. Keep supplied data there and preserve original evidence.
 
+## 6.0.1 strategic explanation regression
+
+`tests/test_decision_export.py::test_19_nonempty_ess_explanation_survives_restart_and_export` exercises the diagnostic worker after synthetic acceptance, checks the unchanged accepted reference and reopens SQLite. The dashboard summary omits the detailed comparison, which must survive in the decision download with its typed intervention. On 6.0.0 the same case reports `Unknown evidence record Intervention`. The check does not exercise live devices or recover missing reports.
+
+## Qualification history
+
 **16 December 2026 · F7 closed.** [F6](research/V6_PACKAGE_4.md#approval-and-delivery-boundaries) approved the target. [F7](research/V6_F7_CASES.md#final-f7-assessment) verified all 20 cases within representative offline scope. The ledger records intermediate failures, their resolution and the remaining limits. [F5](research/V6_PLANNER_RESEARCH.md#f5-consolidation-assessment) remains research evidence. Release-image identity, actual installation compatibility, recovery and live behavior require the [separate F8 gates](research/V6_F8_WORK_PLAN.md).
 
 ## EnergyManager 5.0.0

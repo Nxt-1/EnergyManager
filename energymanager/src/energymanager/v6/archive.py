@@ -5,11 +5,14 @@ from dataclasses import fields, is_dataclass
 from datetime import datetime
 from typing import Any
 from ..domain import instant
-from . import authority, assessment, evaluation, preferences, recovery, replay, service, chronology, request
+from . import (
+    activities, authority, assessment, evaluation, preferences, recovery, replay, service, chronology, request,
+)
 
 _TYPES = {
     t.__name__: t
     for module in (
+        activities,
         authority,
         assessment,
         evaluation,

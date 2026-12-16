@@ -42,6 +42,57 @@ async def test_rejected_decision_lists_failure_and_downloads_complete_replay(tmp
         assert (await client.get("/api/decisions/missing?download=1")).status == 404
 
 
+async def test_19_nonempty_ess_explanation_survives_restart_and_export(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from energymanager.domain import json_data
+    from energymanager.v6.archive import unpack
+    from energymanager.v6.planning import Outcome
+    from test_v6_economics import diagnostic, scenario
+
+    request, search, report = diagnostic(scenario("store"))
+    row = next(r for r in report["rows"] if "tariff_shift" in r["purposes"])
+    assert row["visible"] and len(row["intervention"].periods) == 2
+
+    # Exercise the post-admission boundary with a real comparison and a synthetic archive identity.
+    path = tmp_path / "strategic.sqlite"
+    store = Store(path)
+    snapshot = tiny()
+    plan = {"id": "accepted", "format": 6, "request_id": request.identity}
+    store.record(snapshot, dict(plan, id="stage", candidate_for=plan["id"]), "adoption_candidate")
+    plan["activation"] = {"candidate_id": "stage", "request_id": request.identity}
+    store.record(snapshot, plan, "accepted")
+    app = Application(store, snapshot=snapshot)
+    app.engine.request = request
+    inputs = dict(audit=search.best.audit, scope=search.scope, grants=(), peers=(row["comparison"],))
+    app.engine.runtime.latest = Outcome("verified", search.best.candidate, {"diagnostic_inputs": inputs})
+    try:
+        await app.explain_plan(plan["id"])
+        assert app.error is None
+        assert app.accepted == plan == store.get("accepted")
+    finally:
+        store.close()
+
+    reopened = Application(Store(path), snapshot=snapshot)
+    # Keep the saved decision current while exercising the download endpoint.
+    monkeypatch.setattr(reopened, "start", AsyncMock())
+    async with TestClient(TestServer(create_web(reopened))) as client:
+        summary = reopened.store.get("v6.strategic")
+        assert summary["plan_id"] == plan["id"] and summary["status"] == "complete"
+        visible = next(r for r in summary["rows"] if "tariff_shift" in r["purposes"])
+        assert visible["intervention"] == json_data(row["intervention"])
+        assert "comparison" not in visible
+        response = await client.get("/api/decisions/accepted?download=1")
+        assert response.status == 200
+        data = await response.json()
+        assert data["result"] == plan
+        details = unpack(data["strategic"])
+        assert details["plan"] == report["plan"] and details["key"] == request.digest
+        saved = next(r for r in details["rows"] if "tariff_shift" in r["purposes"])
+        assert saved["intervention"] == row["intervention"]
+        assert saved["comparison"] == row["comparison"]
+
+
 def test_offline_replay_checks_export_digest_even_when_failed_result_has_no_digest(tmp_path, monkeypatch, capsys):
     payload = {"snapshot": json.loads(encode(tiny())), "digest": "corrupted", "result": {"valid": False}}
     path = tmp_path / "synthetic-export.json"

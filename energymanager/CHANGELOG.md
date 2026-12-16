@@ -1,3 +1,7 @@
+## 6.0.1 - Strategic battery explanations
+
+- Fixed “Unknown evidence record Intervention” when saving a battery explanation after plan acceptance. The dashboard can show the activity and the decision download retains the comparison. Previously missing explanations are not reconstructed.
+
 ## 6.0.0 - Joint household planning
 
 - Plan EV charging, home battery dispatch and appliance work together. Exact switching times and native measurement boundaries can produce intervals of different lengths.

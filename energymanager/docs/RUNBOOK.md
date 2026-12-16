@@ -4,7 +4,7 @@ Select the procedure you need. Use [AGENTS.md](../../AGENTS.md) for authorizatio
 [Architecture](ARCHITECTURE.md#documentation-routing) for behavior, and
 [WORK_STATE.md](WORK_STATE.md) for ownership and release status.
 
-For the operating V5.0.12 release use the [published specifications](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications). Local specification links describe the [approved V6 target](research/V6_PACKAGE_4.md). F6 approval changes no operating procedure or release authority.
+For historical V5.0.12 behavior use the [published specifications](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications). Local specification links describe the [approved V6 target](research/V6_PACKAGE_4.md). F6 approval changes no operating procedure or release authority.
 
 ## Development coordination and current work state
 
