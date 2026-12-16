@@ -79,6 +79,7 @@ async def test_19_nonempty_ess_explanation_survives_restart_and_export(tmp_path,
     async with TestClient(TestServer(create_web(reopened))) as client:
         summary = reopened.store.get("v6.strategic")
         assert summary["plan_id"] == plan["id"] and summary["status"] == "complete"
+        assert summary["coverage"] == json_data([(request.start, request.end)])
         visible = next(r for r in summary["rows"] if "tariff_shift" in r["purposes"])
         assert visible["intervention"] == json_data(row["intervention"])
         assert "comparison" not in visible
@@ -87,6 +88,7 @@ async def test_19_nonempty_ess_explanation_survives_restart_and_export(tmp_path,
         data = await response.json()
         assert data["result"] == plan
         details = unpack(data["strategic"])
+        assert json_data(details["coverage"]) == summary["coverage"]
         assert details["plan"] == report["plan"] and details["key"] == request.digest
         saved = next(r for r in details["rows"] if "tariff_shift" in r["purposes"])
         assert saved["intervention"] == row["intervention"]

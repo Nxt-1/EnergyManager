@@ -1,3 +1,8 @@
+## 6.0.4 - ESS timeline coverage
+
+- An unchecked battery activity no longer turns the rest of the week white. New reviews keep ordinary periods blue and show confirmed strategies in their own colours. Older incomplete reviews lack the timing needed to fill in the gaps.
+- Battery planning, control and the comparison limit are unchanged.
+
 ## 6.0.3 - Power viewer and battery strategy
 
 - The Power viewer labels both axes and keeps the five series in the legend. Use the arrows, Now, pan or zoom to explore history. The date picker and extra captions are gone.

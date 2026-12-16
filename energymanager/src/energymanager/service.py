@@ -381,7 +381,8 @@ class Application:
             if identity==(self.accepted or {}).get("id"):
                 self.store.put("v6.details."+identity,pack(response))
                 rows=[{k:v for k,v in row.items() if k!="comparison"} for row in response.get("rows",[]) if row["visible"]]
-                self.store.put("v6.strategic",dict(plan_id=identity,status=response["status"],rows=json_data(rows)))
+                self.store.put("v6.strategic",dict(plan_id=identity,status=response["status"],rows=json_data(rows),
+                                                   coverage=json_data(response.get("coverage", []))))
         except (ValueError,RuntimeError,StorageUnavailable,TypeError) as err:
             self.error=str(err)
 

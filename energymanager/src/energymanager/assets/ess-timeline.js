@@ -23,32 +23,44 @@ const reasons = {
 
 function reviewPeriods(review) {
   const periods = [];
-  if (!Array.isArray(review?.rows)) return {periods, complete: false};
-  let complete = review.status === 'complete';
+  if (!Array.isArray(review?.rows)) return {periods, coverage: []};
+  let valid = review.status === 'complete' || review.status === 'incomplete';
   for (const row of review.rows) {
     const keys = Array.isArray(row?.purposes) ? row.purposes.map(purpose => purposeKeys.get(purpose)) : [];
     if (!keys.length) {
-      complete = false;
+      valid = false;
       continue;
     }
     const ranges = row.intervention?.periods ?? row.periods ?? [[row.start, row.end]];
     if (keys.includes(undefined) || !Array.isArray(ranges) || !ranges.length) {
-      complete = false;
+      valid = false;
       continue;
     }
     for (const period of ranges) {
       const start = Date.parse(period?.[0]), end = Date.parse(period?.[1]);
       if (end > start) periods.push({start, end, keys, row});
-      else complete = false;
+      else valid = false;
     }
   }
-  return {periods, complete};
+  const coverage = [];
+  if (valid && Array.isArray(review.coverage)) {
+    for (const range of review.coverage) {
+      if (!Array.isArray(range) || range.length !== 2) return {periods, coverage: []};
+      const start = Date.parse(range[0]), end = Date.parse(range[1]);
+      if (!(end > start)) return {periods, coverage: []};
+      coverage.push({start, end});
+    }
+  } else if (valid && review.coverage === undefined && review.status === 'complete') {
+    // Older completed reviews covered their entire plan. Partial ones had no gap boundaries.
+    coverage.push({start: -Infinity, end: Infinity});
+  }
+  return {periods, coverage};
 }
 
-function operation(review, active, evidence) {
+function operation(reviewed, active, evidence) {
   const purposes = new Set(active.flatMap(item => item.keys));
   const keys = Object.keys(labels).filter(key => purposes.has(key));
-  const planned = keys[0] || (review.complete ? 'normal' : 'unavailable');
+  const planned = keys[0] || (reviewed ? 'normal' : 'unavailable');
   if (!evidence) return {key: planned, keys};
   const {mode, flow} = evidence;
   if (mode === 'protection' || mode === 'paused') return {key: 'protection', keys};
@@ -69,7 +81,8 @@ export function essSegments(state, history, start, end) {
     const previous = segments.at(-1);
     const segment = {start: left, end: right, key, ...extra};
     if (previous && previous.end === left && previous.key === key && previous.source === segment.source &&
-        previous.issue === segment.issue && previous.evidence?.mode === segment.evidence?.mode &&
+        previous.incomplete === segment.incomplete && previous.issue === segment.issue &&
+        previous.evidence?.mode === segment.evidence?.mode &&
         previous.evidence?.plan_id === segment.evidence?.plan_id &&
         previous.rows?.length === segment.rows?.length &&
         (!segment.rows || segment.rows.every((row, i) => row === previous.rows[i]))) {
@@ -78,18 +91,21 @@ export function essSegments(state, history, start, end) {
   }
 
   function covered(left, right, review, evidence) {
-    const items = review.periods.filter(period => period.start < right && period.end > left);
+    const overlaps = period => period.start < right && period.end > left;
+    const items = review.periods.filter(overlaps);
+    const coverage = review.coverage.filter(overlaps);
     const edges = new Set([left, right]);
-    for (const item of items) {
+    for (const item of [...items, ...coverage]) {
       edges.add(Math.max(left, item.start));
       edges.add(Math.min(right, item.end));
     }
     const cuts = [...edges].sort((a, b) => a - b);
     for (let i = 1; i < cuts.length; i++) {
       const active = items.filter(item => item.start < cuts[i] && item.end > cuts[i-1]);
-      const {key, keys} = operation(review, active, evidence);
+      const reviewed = coverage.some(range => range.start <= cuts[i-1] && range.end >= cuts[i]);
+      const {key, keys} = operation(reviewed, active, evidence);
       append(cuts[i-1], cuts[i], key, {keys, rows: active.map(item => item.row),
-        source: evidence ? 'history' : 'plan', evidence, incomplete: !review.complete});
+        source: evidence ? 'history' : 'plan', evidence, incomplete: !reviewed});
     }
   }
 

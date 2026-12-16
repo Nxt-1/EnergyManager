@@ -1120,6 +1120,33 @@ test('ESS coverage distinguishes empty reviews, incomplete evidence, holes and s
   assert.deepEqual(keys(run(10, 15)), [['unavailable',10,15]]);
 });
 
+test('ESS partial review limits uncertainty to uncovered periods in the matching plan and history', () => {
+  const {state, at, iso, interval, run, keys} = syntheticTimeline();
+  state.strategic = {plan_id:'current', status:'incomplete', coverage:[[iso(0),iso(40)],[iso(50),iso(120)]],
+    rows:[{...interval(5,15),purposes:['quarter_protection','tariff_shift']}]};
+  const segments = run(0,120);
+  assert.deepEqual(keys(segments), [['normal',0,5],['preparation',5,15],['normal',15,40],
+    ['unavailable',40,50],['normal',50,120]]);
+  for (const i of [0,1,2,4]) assert.doesNotMatch(essDetail(state, {}, segments[i]), /incomplete or missing/);
+  assert.match(essDetail(state, {}, segments[3]), /incomplete or missing/);
+  assert.deepEqual(keys(run(40,50)), [['unavailable',40,50]]);
+  const history = {reviews:{old:{status:'incomplete', rows:[], coverage:[[iso(-30),iso(-10)]]}},
+    spans:[{start:at(-40), end:at(0), evidence:{mode:'tracking',flow:'supply',plan_id:'old'}}]};
+  assert.deepEqual(keys(essSegments(state, history, at(-40), at(4))),
+    [['unavailable',-40,-30],['normal',-30,-10],['unavailable',-10,0],['normal',0,4]]);
+  state.strategic.rows = [{...interval(35,55), purposes:['measured_deficit_forecast_recovery']}];
+  assert.deepEqual(run(35,55).map(s => [s.key,s.incomplete]), [['recovery',false],['recovery',true],['recovery',false]]);
+  state.strategic.rows = [];
+  assert.deepEqual(keys(run(35,55)), [['normal',35,40],['unavailable',40,50],['normal',50,55]]);
+  state.strategic.plan_id = 'stale';
+  assert.deepEqual(keys(run(0,120)), [['unavailable',0,120]]);
+  state.strategic.plan_id = 'current';
+  for (const coverage of [[], null, [[iso(0),iso(40)],['invalid', iso(45)]], [[iso(60),iso(0)]]]) {
+    state.strategic.coverage = coverage;
+    assert.deepEqual(keys(run(0,120)), [['unavailable',0,120]]);
+  }
+});
+
 test('ESS lane clips constituent periods, preserves overlapping purposes and reports one quantity per activity', () => {
   const {state, iso, interval, run, keys} = syntheticTimeline();
   state.strategic.rows = [

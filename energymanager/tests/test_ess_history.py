@@ -84,4 +84,8 @@ def test_expiry_and_incomplete_reviews_do_not_create_normal_coverage(tmp_path):
     assert len(history["spans"]) == 1
     assert history["spans"][0]["end"] == (at+timedelta(seconds=5)).timestamp()*1000
     assert history["reviews"]["past"] == dict(status="incomplete", rows=[])
+    coverage = [(at, at+timedelta(seconds=2)), (at+timedelta(seconds=3), end)]
+    store.put("v6.details.past", pack(dict(status="incomplete", rows=[], coverage=coverage)))
+    history = graph_history(store, at, end, end, 100, 30, 60, 14, False)["ess_history"]
+    assert history["reviews"]["past"]["coverage"] == [[a.isoformat(), b.isoformat()] for a, b in coverage]
     store.close()

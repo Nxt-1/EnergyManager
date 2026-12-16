@@ -1,6 +1,6 @@
 name: Energy Manager
 # On main, changes to this manifest request image publication after CI passes.
-version: "6.0.3"
+version: "6.0.4"
 slug: energy_manager
 description: Joint EV, ESS and appliance planning and control for Home Assistant
 url: https://github.com/Nxt-1/EnergyManager

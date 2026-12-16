@@ -95,7 +95,10 @@ def _reviews(connection: Any, identities: set[str], deadline: float) -> dict[str
                 intervention = unpack(item.get("intervention"))
                 periods = intervention.periods if intervention else [(unpack(item["start"]), unpack(item["end"]))]
                 rows.append(dict(purposes=unpack(item["purposes"]), periods=json_data(periods)))
-            reviews[identity] = dict(status=report["status"], rows=rows)
+            review = dict(status=report["status"], rows=rows)
+            if "coverage" in report:
+                review["coverage"] = json_data(unpack(report["coverage"]))
+            reviews[identity] = review
         except (KeyError, ValueError, TypeError, AttributeError):
             # A different producer format does not establish a completed review.
             continue

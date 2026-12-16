@@ -286,6 +286,19 @@ def protection(
     return None
 
 
+def review_coverage(req: Request, gaps: list[Intervention]) -> list[tuple[datetime, datetime]]:
+    """Return reviewed plan intervals, excluding only the constituent periods of unchecked activities."""
+    cursor = req.start
+    coverage = []
+    for start, end in sorted(period for item in gaps for period in item.periods):
+        if start > cursor:
+            coverage.append((cursor, start))
+        cursor = max(cursor, end)
+    if cursor < req.end:
+        coverage.append((cursor, req.end))
+    return coverage
+
+
 def diagnose(
     req: Request,
     c: Candidate,
@@ -316,12 +329,12 @@ def diagnose(
             )
         )
     items = discover(req, c)
-    omitted = 0
+    gaps: list[Intervention] = []
     spans, _, _ = timeline(req, c.starts, Order(c.commands, c.starts))
     used: set[int] = set()
     for i, item in enumerate(items):
         if monotonic() >= deadline:
-            omitted += len(items) - i
+            gaps.extend(items[i:])
             break
         bound = protection(req, item, limits, spans)
         if bound:
@@ -342,7 +355,7 @@ def diagnose(
         source = "retained"
         if match is None:
             if checks >= maximum:
-                omitted += 1
+                gaps.append(item)
                 continue
             checks += 1
             source = "probe"
@@ -352,6 +365,7 @@ def diagnose(
                     raise Miss("Service, priority or intervention differs")
             except (Miss, ValueError) as err:
                 rows.append(dict(intervention=item, unresolved=str(err), visible=False))
+                gaps.append(item)
                 unresolved += 1
                 continue
         rows.append(dict(intervention=item, source=source, **effects(req, c, audit, item, match)))
@@ -364,10 +378,11 @@ def diagnose(
         probes=checks,
         reused=reused,
         unresolved=unresolved,
-        omitted=omitted,
+        omitted=len(gaps) - unresolved,
+        coverage=review_coverage(req, gaps),
         elapsed=monotonic() - began,
         resident=peak_resident_bytes(),
-        status="incomplete" if unresolved or omitted or monotonic() >= deadline else "complete",
+        status="incomplete" if gaps or monotonic() >= deadline else "complete",
     )
 
 

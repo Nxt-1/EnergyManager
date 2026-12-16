@@ -259,10 +259,34 @@ def test_19_threshold_and_negative_control():
     assert relevant(0.005, 0.0, 0.0) and relevant(0.0, 0.1, 0.0) and relevant(-0.01, 0.0, 0.1)
     assert not relevant(0.00499, 0.09999, 0.09999)
     assert relevant(0.0, 0.0, 0.0, recovery=True)
-    _, _, report = diagnostic(setup(amount=0))
+    req, _, report = diagnostic(setup(amount=0))
     assert report["status"] == "complete" and not report["rows"]
-    _, _, report = diagnostic(scenario("store"), maximum=0)
+    assert report["coverage"] == [(req.start, req.end)]
+    req, _, report = diagnostic(scenario("store"), maximum=0)
     assert report["status"] == "incomplete" and report["omitted"] and not report["rows"]
+    assert report["coverage"] == [(req.start + 30 * MIN, req.end)]
+
+
+def test_19_unresolved_probe_only_excludes_its_own_periods(monkeypatch):
+    from energymanager.v6 import activities
+
+    def inconclusive(*args):
+        raise activities.Miss("Synthetic unresolved comparison")
+
+    monkeypatch.setattr(activities, "probe", inconclusive)
+    req, _, report = diagnostic(scenario("store"))
+    assert report["status"] == "incomplete" and report["unresolved"] == 1 and not report["omitted"]
+    assert report["coverage"] == [(req.start + 30 * MIN, req.end)]
+
+
+def test_19_review_coverage_follows_time_not_rank_and_preserves_gaps():
+    from energymanager.v6.activities import Intervention, review_coverage
+
+    req = Request.capture(**scenario("room"))
+    a, b, c, d = (req.start + i * MIN for i in (5, 10, 15, 20))
+    gaps = [Intervention("room", ((c, d), (d, req.end)), 1.0), Intervention("hold", ((a, b),), 0.1)]
+    assert review_coverage(req, gaps) == [(req.start, a), (b, c)]
+    assert review_coverage(req, [Intervention("room", ((req.start, b), (c, req.end)), 1.0)]) == [(b, c)]
 
 
 async def test_05_08_19_worker_and_preemption(monkeypatch):
