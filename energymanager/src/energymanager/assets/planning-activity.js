@@ -21,9 +21,7 @@ export function planningActivityModel(activity = {}, now = Date.now()) {
   if (activity.state === 'calculating') label = stageLabel(activity.stage);
   const elapsed = Math.max(0, Math.floor(Number(activity.elapsed_seconds) || 0));
   const failed = activity.state === 'error' || activity.state === 'unresolved';
-  const budget = activity.budget_seconds;
   return {busy, visible: busy || failed || recent, label: label || '',
-    limit: Number.isFinite(budget) && budget > 0 ? `Limit ${budget} s` : '',
     elapsed: `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`,
     tone: activity.state === 'ready' ? 'ready' : failed ? 'error' : 'busy'};
 }
@@ -93,8 +91,7 @@ export class PlanningActivity {
     this.root.hidden = !this.error && !this.requesting && !model.visible;
     this.root.dataset.state = this.error ? 'error' : this.requesting ? 'busy' : model.tone;
     this.label.textContent = label;
-    const elapsed = activity.started_at ? model.elapsed : '';
-    this.elapsed.textContent = [elapsed, model.limit].filter(Boolean).join(' Â· ');
+    this.elapsed.textContent = activity.started_at ? model.elapsed : '';
     this.root.title = this.error || (model.busy ? 'Calculation in progress; the bar does not represent a completion percentage.' : label);
     this.track.setAttribute('aria-valuetext', label);
     for (const button of [this.button, ...this.extraButtons()]) {

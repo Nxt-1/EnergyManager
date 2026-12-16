@@ -1,13 +1,4 @@
-import {scheduleDays} from './ev-schedule.js';
 import {essDisplayPower} from './display.js';
-
-export function historyDayRange(date, timezone) {
-  const anchor = Date.parse(`${date}T00:00:00Z`);
-  const day = scheduleDays(anchor - 36 * 3600000, anchor + 60 * 3600000, timezone)
-    .find(value => value.date === date);
-  if (!day) throw new Error('This calendar day does not exist in the installation timezone');
-  return [day.start, day.end];
-}
 
 // Only the current visible range can repaint the charts. Older requests may finish later.
 export class GraphHistory {

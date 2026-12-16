@@ -577,7 +577,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                         "index.html", "app.js", "settings.js", "display.js", "date-time.js",
                         "datetime-picker.js", "ev-schedule.js", "style.css", "ha-card.js",
                         "application-view.js", "peak-display.js", "ha-history.js", "view.html", "native-dashboard.js", "native-dashboard.css",
-                        "native-live.js", "graph-history.js", "graph-cursor.js", "dashboard-client.js", "planning-activity.js",
+                        "native-live.js", "ess-timeline.js", "graph-history.js", "graph-cursor.js", "dashboard-client.js", "planning-activity.js",
                         "text-selection.js", "ev-status.js", "manual-soc.js", "session-details.js", "appliance-profiles.js", "profile-chart.js", "appliance-deadline.js"):
             raise web.HTTPNotFound()
         content_type = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[

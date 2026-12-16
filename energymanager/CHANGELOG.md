@@ -1,3 +1,9 @@
+## 6.0.3 - Power viewer and battery strategy
+
+- The Power viewer labels both axes and keeps the five series in the legend. Use the arrows, Now, pan or zoom to explore history. The date picker and extra captions are gone.
+- Scheduled sessions shows a continuous, colour-coded battery strategy. Select a period to see its time range and a short explanation for each purpose. White marks periods without enough evidence.
+- The planning timer shows elapsed time without the stray character or configured limit. Timeout messages and calculation limits are unchanged.
+
 ## 6.0.2 - ESS delivery after measurement gaps
 
 - After measurements recover, the battery can resume supplying or charging within its existing allowance. Each timed gap consumes the maximum possible AC energy for its duration. Missing history still blocks the affected allowance.

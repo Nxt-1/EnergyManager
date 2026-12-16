@@ -22,7 +22,7 @@ import {
 import {
   EVSchedulePage
 } from './ev-schedule.js';
-import {GraphHistory, historyDayRange, observedPoints, recordedSources, stepPoints} from './graph-history.js';
+import {GraphHistory, observedPoints, recordedSources, stepPoints} from './graph-history.js';
 import {GraphCursor, plotInsets, clipSeries} from './graph-cursor.js';
 import {requestError, StatePoller} from './dashboard-client.js';
 import {hasTextSelection, clearTextSelection} from './text-selection.js';
@@ -30,6 +30,7 @@ import {PlanningActivity} from './planning-activity.js';
 import {evMeasuredPower, progressWarningMarkup} from './ev-status.js';
 import {historySources, historyReading} from './ha-history.js';
 import {peakDisplay, quarterMeasurement, quarterBands} from './peak-display.js';
+import {essSegments, essLane, essList, essDetail} from './ess-timeline.js';
 import {sessionContributionMarkup, plannedPowerProfileMarkup, goalPowerProfileMarkup} from './session-details.js';
 
 
@@ -60,8 +61,9 @@ export async function mountApplication(root, options = {}) {
   const statePoller = new StatePoller(api);
   const planningActivity = new PlanningActivity($('planning-activity'), $('refresh'),
     () => api('replan', 'POST', {}), () => viewLocked(), () => root.querySelectorAll('[data-ev-replan]'));
+  let batterySegments = [];
   const graphHistory = new GraphHistory(api, () => {
-    if (state && !viewLocked() && ['overview', 'planning'].includes(page)) renderCharts();
+    if (state && !viewLocked() && ['overview', 'planning'].includes(page)) renderTimeRange(false);
   });
   const colors = {
     grid: '#dc2626',
@@ -160,7 +162,6 @@ export async function mountApplication(root, options = {}) {
     enabled: () => page === 'overview',
     changed: (nextRange, finished) => {
       selectedRange = nextRange;
-      $('history-date').value = '';
       if (finished) { pointerHeld = false; pointerUntil = 0; }
       renderTimeRange(finished);
     }
@@ -190,16 +191,9 @@ export async function mountApplication(root, options = {}) {
   }
 
   function visibleSessions(plan) {
-    const rows = state.strategic?.plan_id === plan?.id ? state.strategic?.rows || [] : [];
-    const items = rows.map((row,index) => ({
-      id: 'strategy-'+index, resource: 'ess', energy_kwh: row.intervention?.battery_kwh ?? row.battery_kwh,
-      title: row.purposes.join(', ').replaceAll('_',' '),
-      start: row.intervention?.periods[0][0] ?? row.start, end: row.intervention?.periods.at(-1)[1] ?? row.end,
-      reason: row.financial_eur===undefined ? (row.source || 'Measured reserve recovery') : 'Matched forecast difference '+money(row.financial_eur)+' · '+num(row.later_pv_kwh)+' kWh later solar · '+watts(row.later_quarter_kw)+' W peak difference. Comparisons overlap.',
-      comparison: row
-    }));
-    return [...(plan?.sessions || []),...items].sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+    return (plan?.sessions || []).filter(session => session.resource === 'ev');
   }
+
   function points(series, soc = false) {
     const capabilities = state.capabilities;
     const plan = state.accepted;
@@ -275,17 +269,26 @@ export async function mountApplication(root, options = {}) {
       quarter: peakState?.quarter};
     const x = value => left + (value - start) / (end - start) * (width - left - right);
     const y = value => height - bottom - (value - low) / (high - low) * (height - top - bottom);
+    const svgHeight = soc ? height : height + 20;
+    const chartLabel = soc ? 'Battery state of charge chart' : 'Power viewer, power in watts over time';
     let svg =
-      `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${soc?'Battery state of charge':'Power'} chart, ${esc(time(start))} to ${esc(time(end))}">`;
+      `<svg viewBox="0 0 ${width} ${svgHeight}" role="img" aria-label="${chartLabel}, ${esc(time(start))} to ${esc(time(end))}">`;
+    if (!soc) {
+      svg += `<g class="axis-title" text-anchor="middle">
+        <text x="${(left + width - right) / 2}" y="${svgHeight - 8}">Time</text>
+        <text transform="rotate(-90)" x="${-(top + height - bottom) / 2}" y="14">Power · W</text>
+      </g>`;
+    }
     if (peakState) {
       for (const band of quarterBands(start, end, Date.parse(state.now), state.policy.timezone))
         svg += `<rect class="quarter-band${band.alternate ? ' quarter-alternate' : ''}${band.active ? ' quarter-active' : ''}" x="${x(band.start)}" y="${top}" width="${x(band.end)-x(band.start)}" height="${height-top-bottom}"/>`;
     }
+    const tickX = left - (soc ? 9 : 5);
     for (let tick = 0; tick <= 4; tick++) {
       const value = low + (high - low) * tick / 4,
         pos = y(value);
       svg +=
-        `<line class="grid" x1="${left}" x2="${width-right}" y1="${pos}" y2="${pos}"/><text class="axis" x="${left-9}" y="${pos+4}" text-anchor="end">${num(value, 0)}</text>`;
+        `<line class="grid" x1="${left}" x2="${width-right}" y1="${pos}" y2="${pos}"/><text class="axis" x="${tickX}" y="${pos+4}" text-anchor="end">${num(value, 0)}</text>`;
     }
     const timeTicks = width < 550 ? 2 : 4;
     for (let tick = 0; tick <= timeTicks; tick++) {
@@ -316,13 +319,15 @@ export async function mountApplication(root, options = {}) {
     const now = Date.parse(state.now);
     if (now >= start && now <= end) svg +=
       `<line x1="${x(now)}" x2="${x(now)}" y1="${top}" y2="${height-bottom}" stroke="#718697" stroke-dasharray="3 3"/>`;
-    if (!soc && page === 'overview') {
+    if (!soc) {
+      const warning = $('peak-forecast-warning');
+      warning.hidden = !peakState?.reason;
+      warning.title = peakState?.reason || '';
+    }
+    if (peakState) {
       const quarter = peakState.quarter;
       if (quarter.projectedWatts !== null && quarter.end >= start && quarter.end <= end)
         svg += `<circle class="quarter-projection" cx="${x(quarter.end)}" cy="${y(quarter.projectedWatts)}" r="4.5" stroke="${colors.grid}" stroke-width="2" fill="var(--surface)"><title>Projected quarter: ${Math.round(quarter.projectedWatts)} W</title></circle>`;
-      $('monthly-peak-legend').textContent = 'Peak · 15 min' +
-        (peakState.reason ? ' · Forecast unavailable' : '');
-      $('monthly-peak-legend').title = peakState.reason || 'Recorded / accepted-plan forecast; not a permission limit.';
       const label = peak === null ? 'Monthly peak unavailable' : `Current month peak · ${Math.round(peak)} W`;
       const month = new Intl.DateTimeFormat('en-GB', {timeZone: state.policy.timezone, month: 'short', year: 'numeric'}).format(new Date(state.now));
       const description = peak === null ? 'Current recorded monthly capacity peak unavailable.' :
@@ -390,10 +395,26 @@ export async function mountApplication(root, options = {}) {
     if (loadHistory) graphHistory.load(start, end, Date.parse(state.now), `${state.demo}/${state.policy.timezone}`);
     renderCharts();
     const sessions = visibleSessions(plan);
-    $('timeline').innerHTML = ['ev', 'ess'].map(resource =>
-        `<div class="timeline-lane"><small>${resource.toUpperCase()}</small><div class="timeline-track">${sessions.filter(s=>s.resource===resource&&Date.parse(s.end)>start&&Date.parse(s.start)<end).map(s=>{const left=Math.max(start,Date.parse(s.start)),right=Math.min(end,Date.parse(s.end));return `<button class="timeline-run" data-session="${esc(s.id)}" style="background:${colors[resource]};left:${(left-start)/(end-start)*100}%;width:${(right-left)/(end-start)*100}%" title="${esc(s.title)} / ${esc(time(s.start))}" aria-label="${resource.toUpperCase()} session ${esc(time(s.start))}"></button>`}).join('')}</div></div>`
-      ).join('') +
-      `<div class="timeline-labels"><span>${time(start)}</span><span>${sessions.length} grouped sessions</span><span>${time(end)}</span></div>`;
+    const ev = sessions.filter(session => Date.parse(session.end) > start && Date.parse(session.start) < end)
+      .map(session => {
+        const left = Math.max(start, Date.parse(session.start)), right = Math.min(end, Date.parse(session.end));
+        return `<button class="timeline-run" data-session="${esc(session.id)}"
+          style="background:${colors.ev};left:${(left-start)/(end-start)*100}%;width:${(right-left)/(end-start)*100}%"
+          title="${esc(session.title)} / ${esc(time(session.start))}" aria-label="EV session ${esc(time(session.start))}"></button>`;
+      }).join('');
+    const focus = root.activeElement || document.activeElement;
+    const focusedSegment = batterySegments[focus?.dataset?.ess];
+    batterySegments = essSegments(state, graphHistory.data?.ess_history, start, end);
+    $('timeline').innerHTML =
+      `<div class="timeline-lane"><small>EV</small><div class="timeline-track">${ev}</div></div>
+      ${essLane(batterySegments, state.policy.timezone, time)}`;
+    $('ess-periods').innerHTML = essList(batterySegments, state.policy.timezone);
+    if (focusedSegment) {
+      const midpoint = (focusedSegment.start + focusedSegment.end) / 2;
+      const index = batterySegments.findIndex(item => item.start <= midpoint && midpoint < item.end);
+      const container = focus.classList.contains('ess-item') ? $('ess-periods') : $('timeline');
+      container.querySelector(`[data-ess="${index}"]`)?.focus({preventScroll: true});
+    }
   }
 
   function renderHardware() {
@@ -454,10 +475,8 @@ export async function mountApplication(root, options = {}) {
       c = state.capabilities,
       plan = state.accepted;
     $('page-title').textContent = page === 'overview' ? 'Overview' : 'Planning';
-    $('power-title').textContent = page === 'planning' ? '7 days · Power · actual / planned · W' :
-      'Power · actual / planned · W';
+    $('power-title').textContent = page === 'planning' ? '7 days · Power viewer' : 'Power viewer';
     $('navigation').hidden = page === 'planning';
-    $('monthly-peak-legend').hidden = page !== 'overview';
     renderLive();
     $('status').innerHTML =
       `${!plan ? '<p class="status-line">Waiting for a validated plan.</p>' : ''}${state.error ? `<p class="error">${esc(powerText(state.error))}</p>` : ''}`;
@@ -529,7 +548,7 @@ export async function mountApplication(root, options = {}) {
       ? '<p>Strategic ESS review incomplete.</p>' : state.strategic.rows.length ? '' : '<p>No relevant ESS activity identified in the completed review.</p>';
     $('sessions').innerHTML = sessions.map((s, t) =>
       `<div class="session"><button data-session="${esc(s.id)}"><strong>${esc(s.title)} · ${time(s.start)} — ${time(s.end)}</strong><br><small>${num(s.energy_kwh)} kWh battery energy · ${esc(powerText(s.reason))}</small></button>${(() => {const next=sessions.slice(t+1).find(other=>other.resource===s.resource);return next ? `<small>Resumes ${time(next.start)}<br>Pause ${num((Date.parse(next.start)-Date.parse(s.end))/3600000,1)} h</small>` : ''})()}</div>`
-    ).join('') || '<p class="empty">No charging sessions selected.</p>';
+    ).join('') || '<p class="empty">No EV charging sessions selected.</p>';
     $('evidence').innerHTML =
       `<p>${esc(state.provenance)}</p><p>${esc(graphHistory.status)}</p><p>Control response observed locally: ${num(state.control_max_seconds*1000,2)} ms maximum. This is not hardware latency.</p>${plan?`<pre>${esc(JSON.stringify({status:plan.status,stages:plan.stages,input_digest:plan.input_digest},null,2))}</pre>`:''}`;
   }
@@ -632,8 +651,12 @@ export async function mountApplication(root, options = {}) {
   }
 
   function detail(title, body) {
-    $('detail-body').innerHTML = `<h2>${esc(title)}</h2>${body}`;
-    $('detail-dialog').showModal()
+    showDetailMarkup(`<h2>${esc(title)}</h2>${body}`);
+  }
+
+  function showDetailMarkup(markup) {
+    $('detail-body').innerHTML = markup;
+    $('detail-dialog').showModal();
   }
 
   function showGoalDetail(id) {
@@ -663,7 +686,8 @@ export async function mountApplication(root, options = {}) {
     const session = visibleSessions(state.accepted).find(session => session.id === id);
     if (!session) return;
     detail(session.title,
-      `<p>${time(session.start)} — ${time(session.end)}</p><p>${num(session.energy_kwh)} kWh ${session.resource === 'ess' && session.title === 'ESS supplying loads' ? 'from' : 'to'} battery</p>${session.resource === 'ev' ? sessionContributionMarkup(session, time) : `<p>${esc(powerText(session.reason))}</p><pre>${esc(JSON.stringify(session.comparison,null,2))}</pre>`}${plannedPowerProfileMarkup(state, session)}`);
+      `<p>${time(session.start)} – ${time(session.end)}</p><p>${num(session.energy_kwh)} kWh to battery</p>
+      ${sessionContributionMarkup(session, time)}${plannedPowerProfileMarkup(state, session)}`);
   }
   async function refresh(force = false) {
     if (loading) return;
@@ -755,7 +779,6 @@ export async function mountApplication(root, options = {}) {
     pointerUntil = 0;
     if (selectedRange) { const span = selectedRange[1] - selectedRange[0]; selectedRange = selectedRange.map(at => at - span); }
     else offset -= 6;
-    $('history-date').value = '';
     render()
   };
   $('forward').onclick = () => {
@@ -764,7 +787,6 @@ export async function mountApplication(root, options = {}) {
     pointerUntil = 0;
     if (selectedRange) { const span = selectedRange[1] - selectedRange[0]; selectedRange = selectedRange.map(at => at + span); }
     else offset += 6;
-    $('history-date').value = '';
     render()
   };
   $('now').onclick = () => {
@@ -773,21 +795,7 @@ export async function mountApplication(root, options = {}) {
     pointerUntil = 0;
     offset = 0;
     selectedRange = null;
-    $('history-date').value = '';
     render()
-  };
-  $('history-date').onchange = () => {
-    graphCursor.cancelNavigation();
-    pointerHeld = false;
-    pointerUntil = 0;
-    if (!$('history-date').value) return;
-    try {
-      const [start] = historyDayRange($('history-date').value, state.policy.timezone);
-      selectedRange = [start, start + 6 * 3600000];
-      render();
-    } catch (error) {
-      $('graph-history-status').textContent = error.message;
-    }
   };
   $('new-goal').onclick = () => openGoal();
   $('close-dialog').onclick = $('cancel-dialog').onclick = () => $('goal-dialog').close();
@@ -862,6 +870,10 @@ export async function mountApplication(root, options = {}) {
       }
       if (button.dataset.detail) {
         showGoalDetail(button.dataset.detail);
+      }
+      if (button.hasAttribute('data-ess')) {
+        const segment = batterySegments[Number(button.dataset.ess)];
+        showDetailMarkup(essDetail(state, graphHistory.data, segment));
       }
       if (button.dataset.session) {
         showSessionDetail(button.dataset.session);

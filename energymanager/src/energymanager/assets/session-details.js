@@ -63,7 +63,7 @@ export function sessionPowerProfile(plan, task, capabilities = {}) {
   return rows;
 }
 
-function currentPowerPlan(state, resource) {
+export function currentPowerPlan(state, resource) {
   const plan = state.accepted;
   const restored = state.plan_recovery?.state === 'restored' && state.plan_recovery.plan_id === plan?.id &&
     state.plan_recovery.revision === state.revision;

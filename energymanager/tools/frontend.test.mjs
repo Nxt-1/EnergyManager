@@ -64,13 +64,13 @@ test('manual recalculation gives immediate feedback, permits restart and ignores
     resolve({requested: true, planning_activity: activity});
     await request;
     assert.equal(button.disabled, false);
-    assert.equal(root.querySelector('[data-planning-time]').textContent, 'Limit 600 s');
+    assert.equal(root.querySelector('[data-planning-time]').textContent, '');
     assert.equal(button.querySelector('[data-recalculate-label]').textContent, 'Restart calculation');
     assert.equal(evButton.querySelector('[data-recalculate-label]').textContent, 'Restart calculation');
     view.update({planning_activity: {...activity, state: 'calculating', started_at: activity.requested_at,
       elapsed_seconds: 12, stage: 'required_reference'}});
     assert.equal(root.querySelector('[data-planning-label]').textContent, 'Finding a plan');
-    assert.equal(root.querySelector('[data-planning-time]').textContent, '0:12 Â· Limit 600 s');
+    assert.equal(root.querySelector('[data-planning-time]').textContent, '0:12');
     view.update({planning_activity: {state: 'ready', requested_at: '2026-10-27T11:59Z'}});
     view.update({});
     assert.equal(view.activity.request_id, 'newest');
@@ -546,6 +546,7 @@ test('EV calendar keeps local days and elapsed time across both clock changes', 
   assert.equal((spring[1].end - spring[1].start) / 3600000, 23);
   const india = scheduleDays(Date.parse('2026-10-24T20:00Z'), Date.parse('2026-10-25T20:00Z'), 'Asia/Kolkata');
   assert.equal(india[0].date, '2026-10-25');
+  assert.equal(new Date(india[0].start).toISOString(), '2026-10-24T18:30:00.000Z');
   const midnightShift = scheduleDays(Date.parse('2026-09-06T04:00Z'), Date.parse('2026-09-07T04:00Z'), 'America/Santiago');
   assert.ok(midnightShift.every(day => Number.isFinite(day.start) && day.end > day.start));
 });
@@ -1082,16 +1083,111 @@ test('graph panning leaves secondary buttons, touch and disabled views alone', t
   assert.equal(fixture.plots.power.capture, null);
 });
 
-// Synthetic archive transport and measurements; no HA access.
-const {GraphHistory, historyDayRange, observedPoints, recordedSources} = await import('../src/energymanager/assets/graph-history.js');
+const {essSegments, essLane, essDetail} = await import('../src/energymanager/assets/ess-timeline.js');
 
-test('graph history selects installation-local calendar days across clock changes', () => {
-  const autumn = historyDayRange('2026-10-25', 'Europe/Brussels');
-  const spring = historyDayRange('2026-03-29', 'Europe/Brussels');
-  assert.equal((autumn[1] - autumn[0]) / 3600000, 25);
-  assert.equal((spring[1] - spring[0]) / 3600000, 23);
-  assert.equal(new Date(historyDayRange('2026-10-25', 'Asia/Kolkata')[0]).toISOString(), '2026-10-24T18:30:00.000Z');
+function syntheticTimeline() {
+  const origin = Date.parse('2026-10-25T00:00:00Z');
+  const at = minute => origin + minute * 60000;
+  const iso = minute => new Date(at(minute)).toISOString();
+  const interval = (from, until) => ({start: iso(from), end: iso(until)});
+  const state = {now: iso(0), revision: 1, observed: [], policy: {timezone: 'Europe/Brussels'},
+    capabilities: {ess_capacity_kwh: 10}, plan_authority: {ess: true},
+    accepted: {id: 'current', revision: 1, valid: true, intervals: [interval(0, 60), interval(60, 120)],
+      flows: {ess_kw: [-1, 2], dc_store: [0, 0]}},
+    strategic: {status: 'complete', plan_id: 'current', rows: []}};
+  const run = (from, until) => essSegments(state, {}, at(from), at(until));
+  const keys = segments => segments.map(item => [item.key, (item.start-origin)/60000, (item.end-origin)/60000]);
+  return {state, at, iso, interval, run, keys};
+}
+
+test('ESS coverage distinguishes empty reviews, incomplete evidence, holes and stale revisions', () => {
+  const {state, interval, run, keys} = syntheticTimeline();
+  assert.deepEqual(keys(run(-10, 130)), [['unavailable',-10,0],['normal',0,120],['unavailable',120,130]]);
+  state.accepted.intervals[1] = interval(75, 120);
+  assert.deepEqual(keys(run(55, 80)), [['normal',55,60],['unavailable',60,75],['normal',75,80]]);
+  state.strategic.status = 'incomplete';
+  state.strategic.rows = [{...interval(5, 25), purposes: ['measured_deficit_forecast_recovery'], battery_kwh: 1.1}];
+  assert.deepEqual(keys(run(0, 30)), [['unavailable',0,5],['recovery',5,25],['unavailable',25,30]]);
+  state.strategic.plan_id = 'stale';
+  assert.deepEqual(keys(run(5, 25)), [['unavailable',5,25]]);
+  state.strategic.plan_id = 'current';
+  state.plan_authority.ess = false;
+  assert.deepEqual(keys(run(5, 25)), [['unavailable',5,25]]);
+  state.plan_authority.ess = true;
+  state.revision++;
+  assert.equal(run(5, 25)[0].source, undefined);
+  state.accepted = null;
+  assert.deepEqual(keys(run(10, 15)), [['unavailable',10,15]]);
 });
+
+test('ESS lane clips constituent periods, preserves overlapping purposes and reports one quantity per activity', () => {
+  const {state, iso, interval, run, keys} = syntheticTimeline();
+  state.strategic.rows = [
+    {intervention:{periods:[[iso(5),iso(20)],[iso(20),iso(30)],[iso(40),iso(50)]],battery_kwh:3.2},
+      purposes:['tariff_shift','anticipatory_quarter_reduction'],financial_eur:123,comparison:'private'},
+    {...interval(15,25),purposes:['measured_deficit_forecast_recovery'],battery_kwh:1.5},
+    {...interval(50,60),purposes:['quarter_protection']},
+    {...interval(60,70),purposes:['forecast_pv_capture'],battery_kwh:2},
+    {...interval(70,80),purposes:['preserve_for_later_use'],battery_kwh:3.2}
+  ];
+  const segments = run(10, 80);
+  assert.deepEqual(keys(segments), [['preparation',10,15],['recovery',15,25],['preparation',25,30],
+    ['normal',30,40],['preparation',40,50],['preparation',50,60],['headroom',60,70],['preserve',70,80]]);
+  const body = i => essDetail(state, {}, segments[i]);
+  assert.match(body(1), /^<p[^>]*>Planned · [^<]+<\/p><ul/);
+  const items = [...body(1).matchAll(/<li>(.*?)<\/li>/gs)].map(match => match[1]);
+  assert.match(items[0], /Reserve recovery.*Restoring 1\.5 kWh/s);
+  assert.match(items[1], /Peak preparation.*Storing 3\.2 kWh/s);
+  assert.match(items[2], /Economic charging.*Charging at a lower price/s);
+  assert.deepEqual([...body(1).matchAll(/ess-swatch ess-(\w+)/g)].map(match => match[1]),
+    ['recovery', 'preparation', 'economic']);
+  assert.doesNotMatch(body(1), /\balso\b/i);
+  assert.match(body(3), /ess-swatch ess-normal/);
+  assert.match(body(1), /Economic charging/);
+  assert.match(body(1), /Peak preparation/);
+  assert.equal(body(1).match(/3.2 kWh/g).length, 1);
+  assert.match(body(1), /3.2 kWh in total/);
+  assert.doesNotMatch(body(1), /private|financial|123|comparison|counterfactual/);
+  assert.match(body(5), /GMT\+2.*GMT\+1/);
+  assert.match(body(6), /2 kWh from the battery/);
+  assert.match(body(7), /Retaining 3.2 kWh/);
+  assert.match(body(3), /Routine solar charging/);
+  for (const i of segments.keys())
+    assert.doesNotMatch(body(i), /Planned power profile|Power levels|<svg|<details|<table/);
+  const lane = essLane(segments, state.policy.timezone, String);
+  assert.equal(lane.match(/data-ess=/g).length, segments.length);
+  assert.match(lane, /aria-label="Peak preparation/);
+  assert.doesNotMatch(lane, /ess-key|ess-swatch|legend/);
+});
+
+test('ESS recorded interventions override plans, restrict by evidence, and never leak into the future', () => {
+  const {state, at, iso, keys} = syntheticTimeline();
+  const span = (start, end, mode, flow='supply') =>
+    ({start:at(start),end:at(end),evidence:{mode,flow,plan_id:'old'}});
+  const history = {reviews:{old:{status:'complete',rows:[
+    {periods:[[iso(-30),iso(-10)]],purposes:['tariff_shift']}] }},
+    spans:[span(-35,-25,'protection'),span(-25,-20,'tracking','charge'),span(-20,-10,'tracking'),
+      span(-10,-8,'paused'),span(-8,-5,'restricted'),span(-5,-1,'unconfirmed'),span(-1,5,'tracking')]};
+  const segments = essSegments(state, history, at(-40), at(10));
+  assert.deepEqual(keys(segments), [['unavailable',-40,-35],['protection',-35,-30],['protection',-30,-25],
+    ['economic',-25,-20],['unavailable',-20,-10],['protection',-10,-8],['unavailable',-8,-5],
+    ['unavailable',-5,-1],['normal',-1,0],['normal',0,10]]);
+  const body = i => essDetail(state, {series:{ess_soc:[[at(-28), 57]]}}, segments[i]);
+  assert.match(body(2), /^<p[^>]*>History · [^<]+<\/p><ul/);
+  assert.match(body(2), /Peak protection.*Recorded charge · 57%<\/p><\/li>.*Planned strategy/s);
+  assert.match(body(0), /ess-swatch ess-unavailable/);
+  assert.match(body(2), /ess-swatch ess-protection.*Planned strategy.*ess-swatch ess-economic/s);
+  assert.equal(body(3).match(/ess-swatch ess-economic/g).length, 1);
+  assert.match(body(2), /Planned strategy.*Economic charging/);
+  assert.doesNotMatch(body(2), /Planned power profile/);
+  assert.match(body(6), /restricted/);
+  assert.match(body(7), /not confirmed/);
+  delete history.reviews.old;
+  assert.equal(essSegments(state, history, at(-1), at(0))[0].key, 'unavailable');
+});
+
+// Synthetic archive transport and measurements; no HA access.
+const {GraphHistory, observedPoints, recordedSources} = await import('../src/energymanager/assets/graph-history.js');
 
 test('graph history ignores obsolete responses, caches ranges and exposes archive failure', async () => {
   const pending = [];
