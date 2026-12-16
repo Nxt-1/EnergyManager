@@ -1,198 +1,27 @@
-name: CI
-
+name: Verify published EnergyManager 6.0.0
 on:
   push:
-  pull_request:
-  workflow_dispatch:
-    inputs:
-      publish:
-        description: Publish the current main revision after CI passes
-        type: boolean
-        default: false
-
+    branches:
+      - codex/verify-published-6.0.0
 permissions:
   contents: read
-
 jobs:
-  plan:
+  image:
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: read
-    outputs:
-      verified_run: ${{ steps.candidate.outputs.run_url }}
-      publish: ${{ steps.release.outputs.publish }}
     steps:
-      - name: Find passing CI on the exact candidate
-        id: candidate
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !github.event.forced && !github.event.created
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          if runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
-              -f head_sha="$GITHUB_SHA" -f event=push -f status=success); then
-            run_url=$(jq -r --arg sha "$GITHUB_SHA" --arg repo_id "$GITHUB_REPOSITORY_ID" '
-              first(.workflow_runs[] | select(
-                .head_sha == $sha and .event == "push" and .status == "completed" and .conclusion == "success" and
-                .head_branch != "main" and (.head_repository.id | tostring) == $repo_id
-              ) | .html_url) // empty' <<< "$runs")
-            if [[ -n "$run_url" ]]; then
-              echo "run_url=$run_url" >> "$GITHUB_OUTPUT"
-            fi
-          else
-            echo "::warning::Candidate CI could not be checked. Running full CI."
-          fi
-
-      - name: Check out main history for the release path check
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0
-
-      - name: Detect an image release
-        id: release
-        if: github.ref == 'refs/heads/main'
+          ref: 466c5b82fa9c5fd139c78b33d43809b824897a76
+          persist-credentials: false
+      - name: Pull and test published linux/amd64 image offline
         env:
-          BEFORE: ${{ github.event.before }}
-          MANUAL_PUBLISH: ${{ inputs.publish }}
-        shell: bash
+          IMAGE: ghcr.io/nxt-1/energymanager@sha256:53909e556aebdaba06e564ac9e871cf1f0429e4a4b64433941f7371b157e65fd
+          MANIFEST: sha256:2ec61628c754ec9dc719bf8014a5fa460112a6949189253d7da82e6532537fb9
+          CONFIG: sha256:b8fcfc79d9154457c8267a18c975227709f5ee62e107ac0aaef35031337fc641
         run: |
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            publish="$MANUAL_PUBLISH"
-          elif [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
-            if [[ "$BEFORE" =~ ^0+$ ]]; then
-              BEFORE=$(git hash-object -w -t tree /dev/null)
-            elif ! git cat-file -e "${BEFORE}^{commit}"; then
-              git fetch --no-tags origin "$BEFORE"
-            fi
-            changed=$(git diff --name-only "$BEFORE" "$GITHUB_SHA" -- energymanager/config.yaml)
-            publish=false
-            if [[ -n "$changed" ]]; then
-              publish=true
-            fi
-          fi
-          echo "publish=${publish:-false}" >> "$GITHUB_OUTPUT"
-
-  checks:
-    needs: plan
-    if: needs.plan.outputs.verified_run == ''
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - &setup_python
-        name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: |
-            energymanager/requirements.lock
-            energymanager/requirements-dev.lock
-            requirements-dev.txt
-
-      - name: Validate documentation
-        run: python energymanager/tools/validate_docs.py
-
-      - &install_dependencies
-        name: Install development dependencies
-        run: python -m pip install -r requirements-dev.txt
-
-      - name: Run Ruff
-        run: ruff check energymanager/src energymanager/tests energymanager/tools
-
-      - name: Check types and release entry point
-        run: |
-          mypy energymanager/src/energymanager
-          python -m energymanager --version
-
-      - name: Run tests
-        run: pytest
-
-      - name: Check dashboard JavaScript
-        run: |
-          node --check energymanager/src/energymanager/assets/diagnostics.js
-          node --check energymanager/src/energymanager/assets/trip-calendar.js
-          node --check energymanager/src/energymanager/assets/app.js
-          node --check energymanager/src/energymanager/assets/native-dashboard.js
-          node --check energymanager/src/energymanager/assets/application-view.js
-          node --check energymanager/src/energymanager/assets/appliance-profiles.js
-          node --check energymanager/src/energymanager/assets/profile-chart.js
-          node --check energymanager/src/energymanager/assets/appliance-deadline.js
-          node --check energymanager/src/energymanager/assets/native-live.js
-          node --check energymanager/src/energymanager/assets/graph-history.js
-          node --check energymanager/src/energymanager/assets/graph-cursor.js
-          node --check energymanager/src/energymanager/assets/settings.js
-          node --check energymanager/src/energymanager/assets/display.js
-          node --check energymanager/src/energymanager/assets/date-time.js
-          node --check energymanager/src/energymanager/assets/datetime-picker.js
-          node --check energymanager/src/energymanager/assets/ev-schedule.js
-          node --test energymanager/tools/frontend.test.mjs
-          node --check energymanager/src/energymanager/assets/ha-card.js
-          node --check energymanager-dashboard/energymanager-card.js
-
-      - name: Build Python package
-        run: python -m build --no-isolation energymanager
-
-      - name: Build and verify the release Dockerfile without publication
-        run: bash energymanager/tools/verify_image.sh
-
-  fixtures:
-    needs: plan
-    if: needs.plan.outputs.verified_run == ''
-    name: Offline application (${{ matrix.fixture }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - fixture: configured
-            arguments: ''
-          - fixture: routed calendar
-            arguments: --routing-fixture
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-      - *setup_python
-      - *install_dependencies
-      - name: Verify offline application
-        working-directory: energymanager
-        env:
-          FIXTURE_ARGUMENTS: ${{ matrix.arguments }}
-        run: |
-          if [[ -z "$FIXTURE_ARGUMENTS" ]]; then
-            python tools/offline_e2e.py
-          else
-            python tools/offline_e2e.py "$FIXTURE_ARGUMENTS"
-          fi
-
-  test:
-    needs: [plan, checks, fixtures]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require passing CI for this revision
-        env:
-          PLAN_RESULT: ${{ needs.plan.result }}
-          CHECKS_RESULT: ${{ needs.checks.result }}
-          FIXTURES_RESULT: ${{ needs.fixtures.result }}
-          VERIFIED_RUN: ${{ needs.plan.outputs.verified_run }}
-        shell: bash
-        run: |
-          [[ "$PLAN_RESULT" == "success" ]]
-          if [[ -n "$VERIFIED_RUN" ]]; then
-            echo "Reused passing CI on $GITHUB_SHA: $VERIFIED_RUN"
-          else
-            [[ "$CHECKS_RESULT" == "success" && "$FIXTURES_RESULT" == "success" ]]
-          fi
-
-  publish:
-    needs: [plan, test]
-    if: github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true'
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/publish.yml
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "466c5b82fa9c5fd139c78b33d43809b824897a76"
+          docker buildx imagetools inspect --raw "$IMAGE" | jq -e --arg manifest "$MANIFEST" 'any(.manifests[]; .platform.os == "linux" and .platform.architecture == "amd64" and .digest == $manifest)'
+          docker buildx imagetools inspect --raw "ghcr.io/nxt-1/energymanager@$MANIFEST" | jq -e --arg config "$CONFIG" '.config.digest == $config'
+          docker pull --platform linux/amd64 "$IMAGE"
+          bash energymanager/tools/verify_image.sh "$IMAGE"
