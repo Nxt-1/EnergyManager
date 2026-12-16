@@ -168,8 +168,9 @@ def test_progress_watchdog_stops_only_ev_and_keeps_the_task_for_recovery(tmp_pat
     from test_ev_live_protection import example
     s, plan = example(house=1)
     # Keep an unrelated planned ESS delivery active while EV progress goes stale.
-    plan["flows"]["grid_house"] = [0.] * len(s.intervals)
-    plan["flows"]["solar_dis_house"] = [1.] * len(s.intervals)
+    from energymanager.ess_delivery import windows
+    plan["flows"]["ess_kw"]=[1.]*len(s.intervals)
+    plan["windows"]=windows(plan["intervals"],plan["flows"])
     store = Store(tmp_path / "progress.sqlite")
     progress = EVProgress(store)
     o = progress.update(s.observation, Reading.parse("sensor.synthetic_eto",

@@ -4,9 +4,73 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from math import isfinite
 from typing import Any
+from zoneinfo import ZoneInfo
 
+from .appliance_plan import CycleCurve
 from .domain import Capabilities, Observation, Policy, instant
+
+
+def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
+               observation: Observation, policy: Policy, connection_kw: float) -> bool:
+    """Check remaining joint imports through the complete noninterruptible tail."""
+    task = plan["appliance"]
+    start = instant(task["planned_start"])
+    if at < start:
+        return False
+    tail = instant(task["accounting_end"]) + (at - start)
+    # A late send can move demand across source, grant or quarter edges.
+    # Do not credit any hoped-for savings from the displaced earlier load.
+    curve = None
+    if at > start:
+        if not task.get("points") or not task.get("deadline"):
+            return False
+        curve = CycleCurve(task["points"])
+        if not task.get("asap") and at + timedelta(seconds=task["mean_duration_seconds"]) > instant(task["deadline"]):
+            return False
+    zone = ZoneInfo(policy.timezone)
+    q = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+    first = q
+    prefix = observation.quarter_import_kwh
+    if (observation.at < first or observation.at > at or tail <= at
+            or not all(isfinite(x) and x >= 0 for x in (prefix, observation.monthly_peak_kw))):
+        return False
+    rows = iter(zip(plan["intervals"], plan["flows"]["import_kw"], strict=True))
+    row = next(rows, None)
+    # Never replace an unmetered gap with expected plan imports.
+    prefix += connection_kw * (at - observation.at).total_seconds() / 3600
+    cursor = at
+    while q < tail:
+        end = q + timedelta(minutes=15)
+        baseline = policy.billing_floor_kw
+        if q.astimezone(zone).strftime("%Y-%m") == at.astimezone(zone).strftime("%Y-%m"):
+            baseline = max(baseline, observation.monthly_peak_kw)
+        while cursor < end:
+            while row and instant(row[0]["end"]) <= cursor:
+                row = next(rows, None)
+            if not row or instant(row[0]["start"]) > cursor:
+                return False
+            until = min(end, instant(row[0]["end"]))
+            expiries = [instant(g["expiry"]) for g in grants if cursor < instant(g["expiry"]) < until]
+            if expiries:
+                until = min(expiries)
+            cap = max([baseline / 4] + [value for g in grants if cursor < instant(g["expiry"])
+                                       for opening, value in g["caps"] if instant(opening) == q])
+            extra = 0.
+            if curve is not None:
+                until = min([until] + [edge for seconds in curve.times
+                                       if cursor < (edge := at + timedelta(seconds=seconds)) < until])
+                extra = max(0., curve.mean_kw(at, cursor, until, task["idle_w"]) - row[0]["dishwasher_kw"])
+            if row[1] + extra > connection_kw + 1e-9:
+                return False
+            energy = (row[1] + extra) * (until - cursor).total_seconds() / 3600
+            if energy > 0 and prefix + energy > cap + 1e-9:
+                return False
+            prefix += energy
+            cursor = until
+        q, prefix = end, 0.
+    return True
 
 
 @dataclass(frozen=True)
@@ -29,6 +93,7 @@ class DirectPeak:
     response_confirmed: bool
     available_victron_units: int = 1
     measured_ess_kw: float | None = None
+    prefix_at: datetime | None = None
 
 
 class LivePeak:
@@ -55,6 +120,17 @@ class LivePeak:
         self.at, self.import_kw = at, import_kw
         return self.prefix_kwh
 
+    def protected_prefix(self, plan: dict[str, Any] | None, at: datetime, sample: datetime | None) -> float:
+        # Keep uncertainty out of the measured/integrated ledger. Release
+        # only this reserve when a valid total covers the adoption instant.
+        bound = (plan or {}).get("handover_bound")
+        if bound and self.quarter:
+            adoption = instant(bound["at"])
+            if self.quarter <= instant(bound["observed"]) <= adoption <= at and (sample is None or sample < adoption):
+                elapsed = (at - adoption).total_seconds() / 3600
+                return max(self.prefix_kwh, float(bound["prefix_upper_kwh"]) + self.c.grid_connection_kw * elapsed)
+        return self.prefix_kwh
+
     def reserve(
         self, at: datetime, plan: dict[str, Any] | None, position: int | None, limit_kw: float, baseline_kw: float,
         direct: DirectPeak, ordinary_kw: float, measured_ev_kw: float, target_ev_kw: float, physical_kw: float,
@@ -77,14 +153,15 @@ class LivePeak:
                 if left >= end:
                     break
                 if right > left:
-                    power_kw = sum(flows[name][index] for name in ("grid_house", "grid_ev", "grid_store"))
+                    power_kw=flows["import_kw"][index]
                     planned_kwh += power_kw * (right - left).total_seconds() / 3600
             wanted = max(baseline_kw, min(limit_kw, planned_kwh * 4))
         import_without_override = max(0., direct.import_kw + direct.ess_kw - max(ordinary_kw, 0.))
-        projected = self.prefix_kwh + import_without_override * seconds / 3600
+        prefix = self.protected_prefix(plan, at, direct.prefix_at)
+        projected = prefix + import_without_override * seconds / 3600
         if not self.target_kw or wanted <= self.target_kw or projected <= self.target_kw * .25 + 1e-7:
             self.target_kw = wanted
-        budget = max(0., self.target_kw * .25 - self.prefix_kwh)
+        budget = max(0., self.target_kw * .25 - prefix)
         excess = import_without_override * seconds / 3600 - budget
         if excess <= 1e-7:
             self.overload_since = None
@@ -133,8 +210,9 @@ class LivePeak:
             if o.quarter_import_kwh <= maximum + 1e-5:
                 meter_kwh = o.quarter_import_kwh
         self.update_prefix(at, quarter, measured_import, meter_kwh)
+        prefix = self.protected_prefix(plan, at, direct.prefix_at if direct else o.at)
         hours = max(1e-9, (end - at).total_seconds() / 3600)
-        budget = limit * .25 - self.prefix_kwh
+        budget = limit * .25 - prefix
         # This is a conservative allowance from the existing read watchdog, not a
         # claim about installed charger latency. Actual unconfirmed power is retained.
         delay_h = min(hours, (self.p.measurement_max_age_seconds + self.p.control_period_seconds) / 3600)
@@ -159,8 +237,7 @@ class LivePeak:
                 household_energy += (right - left).total_seconds() / 3600 * max(0.0, net)
                 f = plan["flows"]
                 net += max(0.0, f["grid_store"][t])
-                ev = 0 if not ev_controllable else requested_ev if t == position else sum(f[name][t] for name in
-                                                            ("grid_ev", "pv_ev", "solar_dis_ev", "grid_dis_ev") if name in f)
+                ev = 0 if not ev_controllable else requested_ev if t==position else f["ev_kw"][t]
                 shape.append(((right - left).total_seconds() / 3600, net, max(0.0, ev)))
         covered = sum(row[0] for row in shape)
         if covered < hours - 1e-9:
@@ -213,6 +290,6 @@ class LivePeak:
                                (self.c.battery_discharge_kw * self.c.ac_discharge_efficiency + direct_dc) * hours,
                                max(0.0, o.ess_kwh - (self.c.ess_lower_kwh if direct else self.c.ess_automatic_kwh)) * self.c.ac_discharge_efficiency
                                + direct_dc * hours)
-        unavoidable = max(0.0, self.prefix_kwh + household_energy - physical_support - limit * .25)
+        unavoidable = max(0.0, prefix + household_energy - physical_support - limit * .25)
         return PeakProjection(ev_limit, import_limit, ev_limit < requested_ev - 1e-7 or imports(0.0) > budget + 1e-9,
-                              unavoidable, self.prefix_kwh)
+                              unavoidable, prefix)

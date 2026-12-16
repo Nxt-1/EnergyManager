@@ -1,5 +1,7 @@
 # Inputs and installation configuration
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 Read [Live control](LIVE_CONTROL.md) when changing evidence required for dispatch and [Forecasting](FORECASTING.md) when changing derived load or sampling. [RUNBOOK.md](../RUNBOOK.md#configure-the-installation) gives setup steps.
 
 ## Settings and connections
@@ -14,11 +16,13 @@ The app should remain configurable if installation settings are incomplete. Inco
 
 ## Live input source
 
-V5 configured mode uses a filtered authenticated HA WebSocket subscription. The first complete state for the configured entities initializes its epoch. Changes and removals update a shared validated cache. Old-epoch reads cannot reinstate stale authority after disconnect. Reconnect builds a fresh cache. A bounded connection heartbeat detects a silent disconnect even when values remain quiet. Explicit reads are used for discovery, verification and appropriate initialization/resynchronization. Weather and historical queries are independent.
+Configured mode uses a filtered authenticated HA WebSocket subscription. The first complete state for the configured entities initializes its epoch. Changes and removals update a shared validated cache. Old-epoch reads cannot reinstate stale authority after disconnect. Reconnect builds a fresh cache. A bounded connection heartbeat detects a silent disconnect even when values remain quiet. Explicit reads are used for discovery, verification and appropriate initialization/resynchronization. Weather and historical queries are independent.
 
 HA supplies availability. Validate state type, numeric finiteness, units, known bounds and entity identity. A valid available unchanged state, including zero, can remain usable. Missing, removed, unavailable or invalid required input counts as absent for the consuming decision. The measurement watchdog setting, normally 30 s, bounds connection health and the age of observations where needed. It is distinct from per-entity source timestamps. Retain source/update timestamps and local receipt separately. `Observation.at` denotes evaluating the cache. Coupled measurements, advancing charger frames, actuator acknowledgements and vehicle sample progress have separate suitability checks.
 
 Scope degraded quality to the affected decisions. Continue independently valid live summaries and ESS protection when EV or household evidence is missing. Keep last values labelled stale/unavailable where useful. Compute House on each contributing change from the latest usable value of each required source in the healthy subscription epoch. Sources can update at different times. Each required power reading must be available, finite, in W or kW and valid for its meter boundary. Display a residual from −100 W through 0 W as 0 W. Withhold House immediately when a contributing reading is unusable or the residual is below −100 W, and recalculate on the next relevant update. Report an implausible balance with the contributing evidence. Withhold only evidence that depends on the estimate, including household learning from that sample. Continue processing valid independent EV counter evidence. Source errors name the mapped entity, bounded state value, unit and read time. Domain errors name the field. Negative finite EV power is a signed observation, including a possible startup transient. Preserve it in actual graph and net integration. It creates neither EV discharge authority nor a fault solely by its sign. Separate import/export, PV, quarter demand and recorded peak inputs require nonnegative values.
+
+At the [request boundary](PLANNING.md#immutable-inputs-and-time), validate each consumed value against its source, epoch, units, validity interval, applicable freshness rule, physical domain and current configuration or contract revision. Check finite rates, capacities and limits, conversion efficiencies in (0, 1] and compatible capability and execution metadata. Preserve legitimate asynchronous timestamps. Re-evaluating the cache cannot renew stale evidence. Keep unavailable stock and incomplete run evidence explicit. Missing required evidence blocks the dependent decision with an input reason. It cannot prove a physical shortfall or justify a permission change.
 
 ## Meter boundaries
 

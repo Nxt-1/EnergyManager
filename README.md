@@ -11,6 +11,6 @@ The active application is [EnergyManager](energymanager/README.md). For installa
 - [Setup, verification, release and rollback](energymanager/docs/RUNBOOK.md)
 - [Verification evidence](energymanager/docs/VERIFICATION.md) and [release notes](energymanager/CHANGELOG.md)
 
-Use the runbook to prepare the external environment and run the scoped local fixture. The app starts in demo with control disabled. SQLite is the default. Set up the optional shared PostgreSQL backend only through the applicable [V5 cutover procedure](energymanager/docs/RUNBOOK.md#prepare-a-shared-postgresql-database-for-v5).
+Use the runbook to prepare the external environment and run the scoped local fixture. A fresh installation starts in demo with control disabled. SQLite is the default. Preserve the selected backend when [upgrading from V5](energymanager/DOCS.md#upgrading-from-v5).
 
 Historical V3 contracts and experiments are in [Git at 1d42084](https://github.com/Nxt-1/EnergyManager/tree/1d420848cdbb57e50169b552c178947343a5d494/docs). Current rollback requirements are in the [runbook](energymanager/docs/RUNBOOK.md#backup-recovery-and-rollback).

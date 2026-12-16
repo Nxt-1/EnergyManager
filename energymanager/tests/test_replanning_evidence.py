@@ -7,8 +7,7 @@ import asyncio
 import pytest
 
 from energymanager.control import FastControl
-from energymanager.domain import PeakPermission, json_data
-from energymanager.optimization import JointModel
+from energymanager.domain import json_data
 from energymanager.replanning import ReplanningEvidence
 from energymanager.service import Application
 from energymanager.store import Store
@@ -121,20 +120,6 @@ def test_correction_is_local_fades_preserves_inputs_and_expires_when_reads_stop(
     assert evidence.adjusted(stale) is stale
 
 
-def test_corrected_forecast_cannot_reuse_an_ess_peak_grant_for_old_assumptions():
-    s = tiny(hours=3)
-    evidence = ReplanningEvidence()
-    for t in range(0, 901, 5):
-        sample(evidence, s, t, house_kw=1.4)
-    grant = PeakPermission("synthetic-grant", s.forecast_id, s.intervals[-1].end, 6, "granted")
-    at = s.observation.at + timedelta(seconds=900)
-    current = replace(s, intervals=tuple(i for i in s.intervals if i.start >= at), peak_permissions=(grant,))
-    original = JointModel(current, grid_ess=True)
-    corrected = JointModel(evidence.adjusted(current), grid_ess=True)
-    assert any(name.endswith("synthetic-grant") for name in original.linear.variables)
-    assert not any(name.endswith("synthetic-grant") for name in corrected.linear.variables)
-
-
 def test_ordinary_resource_progress_does_not_invalidate_control_or_replan(tmp_path):
     s = tiny(hours=2, ess=5)
     store = Store(tmp_path / "synthetic.sqlite")
@@ -241,7 +226,7 @@ async def test_expired_control_instruction_requests_once_without_a_retry_loop(tm
     s = tiny()
     store = Store(tmp_path / "synthetic.sqlite")
     app = Application(store, snapshot=s, demo=False)
-    app.accepted = flat_plan(s)
+    app.accepted = dict(flat_plan(s), format=6)
     clock = [s.intervals[-1].end + timedelta(seconds=1)]
     app.observation = replace(s.observation, at=clock[0])
     monkeypatch.setattr(app, "now", lambda: clock[0])

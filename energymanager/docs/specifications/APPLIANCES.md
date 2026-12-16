@@ -1,5 +1,7 @@
 # Appliances
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 Read [Forecasting](FORECASTING.md) for background separation, [Planning](PLANNING.md) and [Economics](ECONOMICS.md) for managed scheduling, and [Frontend](FRONTEND.md) for shared controls. The implemented managed workflow is Bosch dishwasher. The manual library remains available for recording and reviewed profiles.
 
 ## Profile collection and completeness
@@ -24,11 +26,21 @@ Observe actual program start from fresh eligible state and power context, includ
 
 Explicit actions include power-on, selected-program change, modifier changes and eligible Start now and record. Write through the appropriate mapped entity only. An idle active-program value of unknown can still have a valid option list. Never use selected program as active execution feedback. Failed/unavailable/malformed options do not authorize a start. Accepted service calls wait for observed confirmation. Show a failed/unknown request or lack of confirmation after 30 s. No automatic retry or replay of an ambiguous start.
 
+## V6 start opportunities
+
+Freeze the start choices independently of LP subdivisions. For queued work include the earliest instant allowed by readiness and the applicable hold, then eligible original snapshot starts at or after it. Preserve the existing clock-aligned five-minute points, the initial 15-second preparation cut where present, and original goal, travel, work and execution cuts. An added solver or profile cut alone creates no opportunity. No merge may remove one.
+
+Use the reviewed mean finish for the deadline and fit the entire recorded tail inside the horizon. Keep confirmed ASAP at the first eligible start. For a running cycle keep its actual start and remaining curve. Align the [physical audit](OPTIMIZATION_MODEL.md#continuous-balances-and-discrete-controls) with every resulting profile change. These opportunities leave the following live start guards intact.
+
 ## Guarded Bosch execution
 
 An eligible Ready handoff persists selected program, latest finish and approved scope. It allows the scheduler to choose a start from handoff onward. Deadline entry has no committed default. The start may move while waiting. Opening the door preserves readiness and blocks starting. Resume eligibility after closing and restored permissions. Panel/app changes use the newly selected program against the existing deadline, without rewriting the appliance choice. Explicit cancel remains available. A running cycle is fixed and uninterrupted.
 
-With no usable reviewed profile, offer Start now and record under the same authority instead of fabricating a duration or using another program's data. To plan a queued run, include one reviewed frozen curve with all required evidence. Integrate full curve energy including partial bins and add measured standby outside the curve exactly once. Compare on-time versus later finish and the causal peak/cost where relevant. Allow the user to change or cancel the request. Leave the run queued until an evidenced choice or feasible original request is available. Deduplicated notification grants no permission. The ordinary V5 route and guarded compatibility route are described in [Planning](PLANNING.md#route-selection).
+With no usable reviewed profile, offer Start now and record under the same authority instead of fabricating a duration or using another program's data. Do not treat this as an automatically schedulable curve.
+
+For each eligible queued run choose one [eligible start](#v6-start-opportunities) for its complete reviewed frozen profile. Consider all pending runs and EV and ESS obligations together. Different appliances may overlap within physical and authorized limits. Add each running remainder and selected profile once, integrating partial bins and including the full recorded tail. Account for measured standby only outside its own curve and exclude the device from background. Check instantaneous peaks and all affected quarters. Keep actual starts fixed. An unstarted placement remains flexible subject to readiness, hold, deadline and confirmed ASAP.
+
+A changed program requires current reviewed evidence and a new check against the unchanged deadline. Preserve door and remote guards. A failed placement cannot establish a conflict. For a [proven impasse](PLANNING.md#conflicts-and-pending-decisions), compare verified on-time, later-finish and applicable [peak alternatives](ECONOMICS.md#collective-certification) with their cost and service effects. Keep affected runs queued until an original solution or an evidenced user choice applies. Allow change or cancellation. Notification, offered start and hypothetical authority cannot start a cycle.
 
 Execution requires the exact admitted queued run, enabled hardware authority, fresh validated forecasts/inputs and eligible selected program, device powered on, idle, closed door, remote permissions, usable meter and confirmed zero native delay. Save starting intent before a single write and recheck generation and mappings at dispatch. EnergyManager holds the timer rather than programming native delayed start. Reconcile actual run/finish state after ambiguous feedback or startup, without replaying a start. Automatic management does not turn on the device, change program or modify options.
 

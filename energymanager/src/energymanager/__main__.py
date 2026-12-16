@@ -21,7 +21,7 @@ from .settings import ConfigurationFile
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="EnergyManager 5: joint EV/ESS planning and control")
+    parser = argparse.ArgumentParser(description="EnergyManager V6: joint EV/ESS planning and control")
     parser.add_argument("--version", action="version", version=f"EnergyManager {__version__}")
     parser.add_argument("--port", type=int, default=8100)
     parser.add_argument("--data", type=Path, default=Path("runtime/energymanager-v4.sqlite3"))

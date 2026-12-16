@@ -23,11 +23,11 @@ def test_snapshot_round_trip_and_goal_revision(tmp_path):
             "target_soc_percent": 70,
         }
     )
-    approved = app.approve(goal.id, "granted", 7, goal.revision)
-    assert approved.approved_peak_kw == 7
+    with pytest.raises(ValueError,match="Obsolete"):
+        app.approve(goal.id,"granted",7,goal.revision)
     app.requested.clear()
     app.changed("forecast")
-    assert app.goals[0].approval_state == "granted"
+    assert app.goals[0].approval_state == "none"
     changed = (
         app.upsert_goal({**json_data(goal), "title": "Changed"})
         if False

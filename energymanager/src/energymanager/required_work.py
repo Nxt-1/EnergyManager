@@ -67,9 +67,16 @@ def reconcile_work_windows(
     snapshot: Snapshot, reference: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Retain origins of overlapping work and release only added work now."""
-    at = snapshot.intervals[0].start.isoformat()
-    previous = list(reference.get("origins", reference.get("tranches", [])))
     envelope = required_envelope(snapshot, reference["initial_ev_kwh"])
+    return reconcile_envelope(snapshot.intervals[0].start, reference, envelope)
+
+
+def reconcile_envelope(
+    start: datetime, reference: dict[str, Any], envelope: list[tuple[datetime, float]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Preserve measured origins independently of the planning grid."""
+    at = start.isoformat()
+    previous = list(reference.get("origins", reference.get("tranches", [])))
     for deadline, through in envelope:
         already_released = previous[-1]["through_kwh"] if previous else 0.
         if through > already_released + 1e-8:
@@ -101,7 +108,14 @@ def reconcile_work_windows(
 
 def capture_required_work(snapshot: Snapshot, previous: dict[str, Any] | None) -> dict[str, Any] | None:
     """Reconcile the anchor with cumulative measured charging, independent of goal IDs."""
-    o = snapshot.observation
+    reference = work_origin(snapshot.observation, snapshot.intervals[0].start, previous)
+    if not snapshot.observation.connected or not snapshot.observation.ev_state_known or reference is None:
+        return reference
+    envelope = required_envelope(snapshot, reference["initial_ev_kwh"])
+    return update_windows(snapshot.intervals[0].start, reference, envelope)
+
+
+def work_origin(o: Observation, start: datetime, previous: dict[str, Any] | None) -> dict[str, Any] | None:
     if not o.connected:
         return close_required_work(previous, o.at)
     if not o.ev_state_known:
@@ -112,7 +126,7 @@ def capture_required_work(snapshot: Snapshot, previous: dict[str, Any] | None) -
         # measured stock enters as stock, without claiming old delivery again.
         counter, source = measured_credit(o)
         reference = {
-            "released_at": snapshot.intervals[0].start.isoformat(),
+            "released_at": start.isoformat(),
             "initial_ev_kwh": o.ev_kwh,
             "earned_kwh": 0.,
             "meter_credit_kwh": counter,
@@ -123,7 +137,13 @@ def capture_required_work(snapshot: Snapshot, previous: dict[str, Any] | None) -
             reference["prior_segment"] = {key: value for key, value in previous.items() if key != "prior_segment"}
     else:
         reference = dict(credit_required_work(o, previous) or previous)
-    windows, origins = reconcile_work_windows(snapshot, reference)
+    return reference
+
+
+def update_windows(
+    start: datetime, reference: dict[str, Any], envelope: list[tuple[datetime, float]],
+) -> dict[str, Any]:
+    windows, origins = reconcile_envelope(start, reference, envelope)
     reference["origins"] = origins
     if reference.get("tranches") != windows:
         reference["scope_revision"] = reference.get("scope_revision", 0) + int("tranches" in reference)

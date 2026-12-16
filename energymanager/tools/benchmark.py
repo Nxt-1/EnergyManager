@@ -16,7 +16,7 @@ from dev_workspace import create_run
 from energymanager.domain import Goal, Policy, encode
 from energymanager.forecasts import demo_snapshot
 from energymanager.planner import Planner
-from energymanager.validation import validate
+from energymanager.publication import check_execution_context
 
 
 def main() -> None:
@@ -42,13 +42,12 @@ def main() -> None:
     before = monotonic()
     result = Planner().plan(s)
     elapsed = monotonic() - before
-    errors = (
-        validate(s, result["flows"], result.get("service"))
-        if result.get("valid")
-        else [result.get("reason", "invalid")]
-    )
+    errors = []
+    if result.get("valid"):
+        check_execution_context(s, s, result)
+    else:
+        errors.append(result.get("reason", "unresolved"))
     assert (s.intervals[-1].end - s.intervals[0].start).total_seconds() == 168 * 3600
-    assert max(i.hours for i in s.intervals) <= 5 / 60 + 1e-9
     artifact = run_directory / f"release-{args.case}.json"
     artifact.write_text(encode({"snapshot": s, "result": result}), encoding="utf-8")
     report = {
@@ -68,8 +67,7 @@ def main() -> None:
         "status": result["status"],
         "summary": result.get("summary"),
         "stages": result["stages"],
-        "permissions": result.get("permission_proposals", []),
-        "minimum_grid_certified": result.get("minimum_grid_certified", False),
+        "proposal": result.get("proposal"),
     }
     output = run_directory / f"benchmark-{args.case}.json"
     output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")

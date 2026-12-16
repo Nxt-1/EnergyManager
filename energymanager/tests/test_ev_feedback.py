@@ -205,58 +205,6 @@ def test_manual_cloud_loss_keeps_counter_guard_and_one_shared_incident_without_r
     store.close()
 
 
-def test_real_planner_and_controller_enforce_one_manual_goal_and_keep_ess_independent(tmp_path):
-    from energymanager.control import FastControl
-    from energymanager.domain import Snapshot
-    from energymanager.planner import Planner
-    from energymanager.validation import validate
-    base = tiny(hours=2, ev=7.956, ess=7)
-    shift = AT - base.observation.at
-    g = goal(3600)
-    later = replace(goal(7200, 80), id="synthetic-later")
-    s = replace(base, observation=sample(soc=7.956), capabilities=C,
-        policy=replace(P, planning_budget_seconds=2), forecast_at=AT, goals=(g, later),
-        intervals=tuple(replace(i, start=i.start + shift, end=i.end + shift) for i in base.intervals))
-    store = Store(tmp_path / "synthetic.sqlite")
-    ha = SimpleNamespace(entities={"ev_total_kwh":"sensor.synthetic_eto"},
-                         inputs=SimpleNamespace(readings={"ev_total_kwh":meter(0, 100)}))
-    app = Application(store, snapshot=s, policy=s.policy, ha=ha, demo=False)
-    app.now = lambda: AT
-    app.observe(sample(soc=7.956))
-    item = app.manual_view(AT)["next_goal"]
-    app.manual_soc({"enabled":True, "confirmed":True, "soc_percent":49, "reference_context":app.manual_view(app.now())["context"],
-        "goal_id":g.id, "goal_revision":g.revision, "deadline":g.deadline.isoformat(), "target_kwh":item["target_kwh"]})
-    prepared = app.build_snapshot()
-    result = Planner().plan(prepared)
-    assert result["valid"], result
-    effective = Snapshot.from_dict(result["effective_snapshot"])
-    assert validate(effective, result["flows"], result["service"]) == []
-    assert result["input_digest"] == prepared.digest
-    assert len(effective.intervals) >= len(prepared.intervals)
-    assert max(result["flows"]["ev_energy"]) <= 23.4 + 1e-6
-    assert next(row for row in result["goals"] if row["id"] == later.id)["status"] == "manual_reference_required"
-    control = FastControl(C, P)
-    total = 100.0
-    energy = 0.0
-    for seconds in range(3600):
-        o = app.ev_progress.update(sample(seconds, soc=7.956), meter(seconds, total),
-                                  "sensor.synthetic_eto", C, P, (g, later))
-        command = control.tick(o, o.at, result, 1)
-        total += command.ev_kw / 3600
-        energy += command.ev_kw * C.ev_efficiency / 3600
-    quantum = C.minimum_current_a * C.voltage / 1000 * C.ev_efficiency * P.control_period_seconds / 3600
-    assert .468 - quantum - 1e-6 <= energy <= .468 + 1e-6
-    assert o.ev_progress["manual"]["status"] == "completed"
-    assert command.ev_kw == 0
-    # A hostile/outdated extra instruction cannot expand the manual quantity.
-    complete = app.ev_progress.update(sample(3601, soc=7.956), meter(3601, total),
-                                     "sensor.synthetic_eto", C, P, (later,))
-    extra = control.tick(complete, complete.at, result, 1)
-    assert extra.ev_kw == 0
-    assert complete.ev_progress["manual"]["enabled"]
-    store.close()
-
-
 async def test_feedback_alert_refresh_recovery_notifications_are_durable_and_deduplicated(tmp_path):
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)

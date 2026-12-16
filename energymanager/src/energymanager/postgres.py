@@ -117,6 +117,10 @@ class PostgresSession:
 
 class PostgresStore(Store):
     postgres = True
+    activation_query = (
+        "SELECT d.digest,d.snapshot,d.result,d.result FROM decisions d "
+        "JOIN accepted_decision s ON s.decision_id=d.id WHERE d.id=? AND d.disposition='accepted'"
+    )
     recording_order = "recording_order"
     connection: PostgresSession
 
@@ -235,11 +239,13 @@ class PostgresStore(Store):
     ) -> None:
         decision = (
             result["id"], datetime.now(UTC), disposition, snapshot.digest, encode(snapshot), encode(result),
-            EVIDENCE_VERSION, __version__,
+            6 if result.get("format")==6 else EVIDENCE_VERSION, __version__,
         )
         if require_authority:
             require_authority()
         with connection:
+            if disposition=="accepted" and result.get("format")==6 and not result.get("activation"):
+                raise ValueError("V6 requires an archived activation")
             if disposition == "accepted" and "activation" in result:
                 self.require_archived_candidate(connection, snapshot, result)
             if not connection.execute("SELECT 1 FROM forecasts WHERE id=?", (snapshot.forecast_id,)).fetchone():

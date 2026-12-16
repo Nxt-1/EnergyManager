@@ -1,6 +1,6 @@
 include README.md DOCS.md CHANGELOG.md Dockerfile config.yaml configuration.example.json requirements*.lock
 recursive-include docs *.md *.json
-recursive-include tools *.py
+recursive-include tools *.py *.sh
 recursive-include tools *.html *.mjs
 recursive-include tests *.py
 recursive-include src/energymanager/assets *

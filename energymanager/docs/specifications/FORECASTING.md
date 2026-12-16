@@ -1,20 +1,22 @@
 # Forecasting
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 Read [Inputs](INPUTS.md) for source quality and [Appliances](APPLIANCES.md) when changing demand separation.
 [Planning](PLANNING.md) owns capture, admission and recalculation.
 
 ## Default measured background
 
 The issued default household baseline is a measured constant over a rolling seven days,
-refreshed every30minutes. With Bosch enabled, pair successful dedicated-meter and
-household reads within15seconds and subtract the full dishwasher power, including
+refreshed every 30 minutes. With Bosch enabled, pair successful dedicated-meter and
+household reads within 15 seconds and subtract the full dishwasher power, including
 standby. Actual total-house observations stay unchanged. Persist matching/source/quality
 evidence; missing or mismatched readings are not zero. Reuse old raw load samples only
 where retained dedicated measurements establish the same entity's contribution. Never
 infer idle solely from a missing meter or stretch samples across unsupported gaps.
 
-Initial eligibility:13 distinct five-minute bins and3600 supported seconds; adjacent
-retained points may be joined for at most315seconds. Report samples, covered duration,
+Initial eligibility requires 13 distinct five-minute bins and 3,600 supported seconds. Adjacent
+retained points may be joined for at most 315 seconds. Report samples, covered duration,
 gaps, seven-day window fraction and source identity. This is an engineering bootstrap,
 not a validated representative week. Without a mapped Bosch meter the estimate is
 explicitly unseparated. A meter change invalidates a previously mixed forecast. Current
@@ -51,7 +53,7 @@ Original empirical calibration version: **2026-10-03-seed**. The archived source
 front/rear history from 20 August to 3 October 2026; that is preserved historical evidence,
 not a newly validated installation measurement. The shed has no empirical adjustment.
 
-| Local ending hour | Front factor | Rear day239 | Rear day254 | Rear day269 |
+| Local ending hour | Front factor | Rear day 239 | Rear day 254 | Rear day 269 |
 |---|---:|---:|---:|---:|
 | 08–10 | 0.68 | 0.93 | 0.91 | 0.82 |
 | 11–12 | 0.81 | 0.93 | 0.88 | 0.91 |
@@ -59,9 +61,9 @@ not a newly validated installation measurement. The shed has no empirical adjust
 | 15–18 | 1.00 | 0.57 | 0.61 | 0.50 |
 | 19–20 | 0.57 | 0.54 | 0.45 | 0.52 |
 
-Other hours use factor1. Rear factors interpolate linearly by day of year and clamp
+Other hours use factor 1. Rear factors interpolate linearly by day of year and clamp
 outside the anchor range, matching the original seasonal behavior. Rear irradiance is
-weighted by its1,640/820Wp planes. Both corrections blend toward1 under weak irradiance:
+weighted by its 1,640/820 Wp planes. Both corrections blend toward 1 under weak irradiance:
 `strength = clamp((irradiance − 75)/275, 0, 1)`;
 `applied_factor = 1 − strength × (1 − base_factor)`.
 
@@ -70,19 +72,22 @@ weighted by its1,640/820Wp planes. Both corrections blend toward1 under weak irr
 Hourly solar values describe the preceding hour. New requests use Unix timestamps so
 both occurrences of the autumn clock-change hour remain distinct. Calibration still
 uses Brussels local time. Nine calendar weather days provide a buffer for the complete
-rolling168-hour plan, including late-evening starts. This changes coverage handling,
+rolling 168-hour plan, including late-evening starts. This changes coverage handling,
 not the selected source, installation parameters or model formulas.
 
 [Open-Meteo's KNMI documentation](https://open-meteo.com/en/docs/knmi-api) describes
-KNMI Seamless with ECMWF continuation up to15 days and preceding-hour solar averages.
+KNMI Seamless with ECMWF continuation up to 15 days and preceding-hour solar averages.
 The client rejects null/nonfinite required values, duplicate/gapped/misaligned hours,
 missing home coordinates and incomplete coverage. Missing production is never filled
-with zero or extrapolated. Hourly solar and quarter-hour household forecasts are
-resampled onto the unchanged planning grid of at most5min, preserving energy.
+with zero or extrapolated.
 
-Weather refresh runs in its own task every30min, with a60s retry after failure. HTTP runs independently of [pushed HA inputs](INPUTS.md#live-input-source) and control. Failed refreshes may use
+Retain native time support, including preceding-hour solar averages, constant background or quarter-hour household values as applicable. Preserve original timestamps, units, method and issuance. Check the entire [elapsed horizon](PLANNING.md#horizon-and-events) for contiguous positive-length coverage of each required component and applicable purchase and export rates. A fixed contract rate can cover many periods. Reject stale or future issues, conflicting or missing coverage, nonfinite values and negative demand or production forecasts. Allow valid negative tariffs.
+
+Use elapsed overlap to integrate the represented values. Subdividing an average supplies no finer observation. Preserve actual changes, including changes within five minutes, and keep the original and corrected forecast identities linked. Use the normal forecast throughout. Keep source refresh, household training bins and correction windows independent of LP interval widths.
+
+Weather refresh runs in its own task every 30 minutes, with a 60 s retry after failure. HTTP runs independently of [pushed HA inputs](INPUTS.md#live-input-source) and control. Failed refreshes may use
 cached weather only within the configured freshness/coverage limits; the old issuance
-timestamp is preserved. Default forecast freshness remains2h. Fresh measured ESS
+timestamp is preserved. Default forecast freshness remains 2 h. Fresh measured ESS
 balancing stays available independently of forecast-dependent purchases.
 
 ## Comparison model and stored provenance
@@ -102,15 +107,15 @@ live installation forecast accuracy.
 
 ## Near-term planning correction
 
-Fresh observations are integrated over a covered15-minute window against the issued
-forecast, separately for house, AC PV and DC PV. A changed net-AC/DC bias of500W and
-0.1kWh is material evidence. Queue that measured mean bias for the next periodic
-snapshot: apply it over the first30minutes and fade it to zero by one hour. Forecast
+Fresh observations are integrated over a covered 15-minute window against the issued
+forecast, separately for house, AC PV and DC PV. A changed net-AC/DC bias of 500 W and
+0.1 kWh is material evidence. Queue that measured mean bias for the next periodic
+snapshot. Apply it over the first 30 minutes and fade it to zero by one hour. Forecast
 estimates are bounded below by zero; raw sensor values, historical learner samples and
 weather generation remain unchanged. Decision snapshots/provenance record corrected
 assumptions; forecast_bias events record component biases, coverage and queued status.
 
-A constant bias is deduplicated, with at least15minutes between corrections. A new
+A constant bias is deduplicated, with at least 15 minutes between corrections. A new
 issued forecast resets coverage and rebases the existing correction against the changed
 baseline; any bias already represented by that forecast is removed. An unchanged
 baseline must not rediscover the same load every weather refresh. Completed power

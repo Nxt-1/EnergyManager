@@ -1257,7 +1257,7 @@ test('past trips show underway or awaiting return rather than waiting for a new 
   assert.equal(goalStatus({...goal, return_at: null}, now), 'Awaiting return');
   assert.equal(goalStatus({...goal, return_at: '2026-10-28T11:00Z'}, now), 'Awaiting return');
   assert.equal(goalStatus({...goal, deadline: '2026-10-28T13:00Z'}, now), 'Waiting');
-  assert.equal(goalStatus({...goal, deadline: '2026-10-28T13:00Z', status: 'scheduled'}, now), 'Scheduled');
+  assert.equal(goalStatus({...goal, deadline: '2026-10-28T13:00Z', status: 'met'}, now), 'Scheduled');
 });
 
 
@@ -1391,9 +1391,7 @@ function syntheticPowerPlan() {
     capabilities: {ac_discharge_efficiency: .9}, policy: {timezone: 'Europe/Brussels'},
     accepted: {id: 'SYNTHETIC plan', revision: 5, valid: true, intervals,
       goals: [{id: 'test-goal', revision: 1}],
-      flows: {pv_ev: [1, 0, 2], grid_ev: [2, 0, 0], solar_dis_ev: [.5, 0, 0],
-        pv_store: [1, 0, 0], grid_store: [2, 0, 0], solar_dis_house: [0, 2, 0],
-        grid_dis_house: [0, 1, 0], dc_invert: [0, .5, 0], dc_store: [1, 0, 2]}}};
+      flows: {ev_kw:[3.5,0,2],ess_kw:[-2.5,3.45,0],dc_store:[1,0,2]}}};
 }
 
 const syntheticPowerTask = {resource: 'ev', start: '2026-10-25T00:45:00Z', end: '2026-10-25T01:45:00Z'};
@@ -1429,7 +1427,7 @@ test('ESS profile separates signed AC flow from direct DC solar charging', () =>
 
 test('missing task powers leave gaps and do not become fabricated zero or session-average values', () => {
   const state = syntheticPowerPlan();
-  delete state.accepted.flows.grid_ev[1];
+  delete state.accepted.flows.ev_kw[1];
   const rows = sessionPowerProfile(state.accepted, syntheticPowerTask);
   assert.equal(rows[1].ac_w, null);
   const markup = plannedPowerProfileMarkup(state, syntheticPowerTask);
@@ -1466,9 +1464,7 @@ test('goal profile shows shared EV power only through its matching saved deadlin
 
 test('profile detail text is escaped, equal levels merge, and missing intervals are never joined', () => {
   const state = syntheticPowerPlan();
-  state.accepted.flows.pv_ev = [1, 1, 1];
-  state.accepted.flows.grid_ev = [0, 0, 0];
-  state.accepted.flows.solar_dis_ev = [0, 0, 0];
+  state.accepted.flows.ev_kw = [1, 1, 1];
   const task = {...syntheticPowerTask, start: state.accepted.intervals[0].start, end: state.accepted.intervals.at(-1).end};
   assert.equal(sessionPowerProfile(state.accepted, task).length, 1);
   state.accepted.intervals.splice(1, 1);
@@ -1746,7 +1742,7 @@ function peakFixture(now='2026-11-08T12:07:00Z') {
     observation:{at:now,house_kw:12,monthly_peak_kw:2.5},observed:[],ev_plan_valid:true,
     plan_authority:{ev:true,ess:true,conditional:true},
     live_inputs:{readings:{monthly_peak_kw:{value:2.5,issue:null}},quarter:{at:new Date(Date.parse(now)-10000).toISOString(),energy_kwh:.25,issue:null}},
-    accepted:{valid:true,forecast_at:now,intervals,flows:{...Object.fromEntries(['pv_ev','solar_dis_ev','one','three','amps_one','amps_three','pv_store','dc_store','solar_dis_house','grid_dis_house','dc_invert'].map(name=>[name,Array(9).fill(0)])),grid_ev:[3,3,1,6,6,6,1,1,1],grid_house:Array(9).fill(0),grid_store:Array(9).fill(0),export:Array(9).fill(99)}}};
+    accepted:{valid:true,forecast_at:now,intervals,flows:{...Object.fromEntries(['one','three','amps_one','amps_three','ac_in','ac_out','dc_store','dc_invert'].map(name=>[name,Array(9).fill(0)])),ev_kw:[3,3,1,6,6,6,1,1,1],import_kw:[3,3,1,6,6,6,1,1,1],export_kw:Array(9).fill(99)}}};
 }
 
 test('peak forecast uses measured prefix plus clipped remaining gross import and never follows falling power',()=>{
@@ -1779,7 +1775,7 @@ test('zero quarter readings remain zero and missing, stale or previous-quarter i
 test('absent, expired, revoked or incomplete plans cannot invent a peak forecast or quarter projection',()=>{
   for(const change of [state=>state.accepted=null,state=>state.ev_plan_valid=false,
     state=>state.accepted.forecast_at='2026-11-08T10:00Z',state=>state.accepted.intervals=state.accepted.intervals.slice(2),
-    state=>state.accepted.flows.grid_ev[1]=null]){
+    state=>state.accepted.flows.import_kw[1]=null]){
     const state=peakFixture();change(state);const display=peakDisplay(state);
     assert.equal(display.quarter.measuredWatts,1000);assert.equal(display.quarter.projectedWatts,null);
     assert.equal(display.predicted.length,0);assert.ok(display.reason);
@@ -1791,7 +1787,7 @@ test('absent, expired, revoked or incomplete plans cannot invent a peak forecast
 
 test('monthly prediction resets at installation-local midnight without inventing recorded history',()=>{
   const state=peakFixture('2026-11-30T22:55:00Z');state.live_inputs.readings.monthly_peak_kw.value=7;
-  state.accepted.flows.grid_ev=Array(9).fill(1);
+  state.accepted.flows.import_kw=Array(9).fill(1);
   const display=peakDisplay(state),reset=Date.parse('2026-11-30T23:00:00Z');
   assert.equal(valueAt(display.predicted,reset-1,true).value,7000);
   assert.equal(valueAt(display.predicted,reset,true).value,0);
@@ -1812,25 +1808,25 @@ test('quarter backgrounds stay clock-aligned and alternate across DST, pan and c
 
 test('EV-disabled joint household/ESS instructions retain an independent grid projection',()=>{
   const state=peakFixture();state.ev_plan_valid=false;state.plan_authority.ev=false;
-  for(const name of ['grid_ev','pv_ev','solar_dis_ev','one','three','amps_one','amps_three']) state.accepted.flows[name].fill(0);
-  state.accepted.flows.grid_house.fill(2);state.accepted.flows.grid_store.fill(.5);
+  for(const name of ['ev_kw','one','three','amps_one','amps_three']) state.accepted.flows[name].fill(0);
+  state.accepted.flows.import_kw.fill(2);state.accepted.flows.ac_in.fill(.5);
   const frozen=JSON.stringify(state), display=peakDisplay(state);
   assert.ok(display.quarter.projectedWatts>1000);assert.ok(display.predicted.length);
   assert.equal(JSON.stringify(state),frozen);
   state.plan_authority.ess=false;
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
   assert.match(peakDisplay(state).reason,/ESS instructions/);
-  state.accepted.flows.grid_store.fill(0);
+  state.accepted.flows.ac_in.fill(0);
   assert.ok(peakDisplay(state).quarter.projectedWatts>1000); // No ESS instructions need authority.
-  state.accepted.flows.pv_ev[1]=.2;
+  state.accepted.flows.ev_kw[1]=.2;
   assert.equal(peakDisplay(state).quarter.projectedWatts,null); // Never subtract the revoked EV flow.
   assert.match(peakDisplay(state).reason,/EV instructions/);
 });
 
 test('a revoked later resource stops prediction at its coverage boundary without hiding the current marker',()=>{
   const state=peakFixture();state.plan_authority.ev=false;
-  state.accepted.flows.grid_ev.fill(0);state.accepted.flows.grid_house.fill(2);
-  state.accepted.flows.grid_ev[4]=3;
+  state.accepted.flows.ev_kw.fill(0);state.accepted.flows.import_kw.fill(2);
+  state.accepted.flows.ev_kw[4]=3;
   const display=peakDisplay(state);
   assert.ok(display.quarter.projectedWatts>0);
   assert.ok(display.predicted.at(-1)[0]<=Date.parse('2026-11-08T12:15Z'));
@@ -1839,12 +1835,12 @@ test('a revoked later resource stops prediction at its coverage boundary without
 
 test('conditional authority is explicit and missing resource evidence never implies zero flow',()=>{
   const state=peakFixture();state.plan_authority.conditional=false;
-  state.accepted.conditional_tasks=[{scheduled_start:'2026-11-08T12:05Z',deadline:'2026-11-08T12:15Z'}];
+  state.accepted.grants=[{expiry:'2026-11-08T12:15Z',caps:[['2026-11-08T12:00Z',5]]}];
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
   assert.match(peakDisplay(state).reason,/Conditional instructions/);
-  state.accepted.conditional_tasks=[];
+  state.accepted.grants=[];
   assert.ok(peakDisplay(state).quarter.projectedWatts>0);
-  delete state.accepted.flows.pv_store;
+  delete state.accepted.flows.ac_in;
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
   assert.match(peakDisplay(state).reason,/resource coverage/);
   const noAuthority=peakFixture();delete noAuthority.plan_authority;
@@ -1853,29 +1849,13 @@ test('conditional authority is explicit and missing resource evidence never impl
   assert.equal(peakDisplay(noAuthority).quarter.projectedWatts,null);
 });
 
-test('grid projection follows full handover instructions and their intersected authority',()=>{
-  const state=peakFixture(), prior=structuredClone(state.accepted);
-  for(const plan of [prior,state.accepted]) {plan.flows.grid_ev.fill(0);plan.flows.grid_house.fill(plan===prior?3:1);}
-  state.ev_plan_valid=false;state.plan_authority.ev=false;
-  state.accepted.execution_handover={until:'2026-11-08T12:10Z',plan:prior,ev_valid:false,ess_valid:true,conditional_valid:true};
-  const frozen=JSON.stringify(state),display=peakDisplay(state);
-  assert.ok(Math.abs(display.quarter.projectedWatts-(.25+(3*190+300)/3600)*4000)<.001);
-  assert.equal(JSON.stringify(state),frozen);
-  prior.flows.grid_store[1]=1;state.accepted.execution_handover.ess_valid=false;
-  assert.equal(peakDisplay(state).quarter.projectedWatts,null);
-  assert.match(peakDisplay(state).reason,/ESS instructions/);
-});
-
-test('active cautious execution uses its own audited coverage and stops at its deadline',()=>{
-  const state=peakFixture(),flows=structuredClone(state.accepted.flows);
-  flows.grid_ev.fill(0);flows.grid_house.fill(4);
-  state.accepted.id='accepted';state.deadline_execution={active:true,plan_id:'accepted'};
-  state.accepted.deadline_guard={status:'certified',scope:{deadline:'2026-11-08T12:15Z'},
-    context:{intervals:state.accepted.intervals},flows};
-  const display=peakDisplay(state);
-  assert.ok(Math.abs(display.quarter.projectedWatts-(.25+4*490/3600)*4000)<.001);
-  assert.match(display.reason,/coverage ends/);
-  delete state.accepted.deadline_guard.context;
+test('projection uses the admitted chronology and ignores obsolete execution overlays',()=>{
+  const state=peakFixture();
+  const result=peakDisplay(state);
+  state.accepted.execution_handover={until:'2026-11-08T12:10Z',plan:{}};
+  state.deadline_execution={active:true};
+  assert.deepEqual(peakDisplay(state),result);
+  state.accepted.intervals[1].start='2026-11-08T12:07Z';
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
 });
 
@@ -1898,10 +1878,10 @@ test('shared progress details distinguish repeated daily titles and expose only 
 test('joint appliance demand needs matching executable evidence; measured idle needs no start authority',()=>{
   const state=peakFixture();state.revision=2;
   state.accepted.intervals[1].dishwasher_kw=.8;
+  state.accepted.appliance={id:'run',revision:3,planned_start:'2026-11-08T12:05Z',accounting_end:'2026-11-08T12:15Z'};
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
   assert.match(peakDisplay(state).reason,/Appliance execution/);
   state.accepted.id='p';state.accepted.revision=2;
-  state.accepted.appliance={id:'run',revision:3,planned_start:'2026-11-08T12:05Z'};
   state.appliance_run={run:{id:'run',revision:3,phase:'queued',plan_id:'p',planned_start:'2026-11-08T12:05Z'}};
   assert.ok(peakDisplay(state).quarter.projectedWatts>0);
   state.appliance_run.run.blocked='SYNTHETIC revoked permission';

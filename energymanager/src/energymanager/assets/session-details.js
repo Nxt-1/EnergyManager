@@ -48,14 +48,10 @@ export function sessionPowerProfile(plan, task, capabilities = {}) {
     const right = Math.min(end, Date.parse(interval.end));
     if (!Number.isFinite(left) || !Number.isFinite(right) || right <= left) continue;
     let ac = null, dc = null;
-    if (task.resource === 'ev') ac = flowSum(plan.flows, ['pv_ev', 'grid_ev', 'solar_dis_ev'], index);
+    if (task.resource === 'ev') ac = flowSum(plan.flows, ['ev_kw'], index);
     else {
-      const charge = flowSum(plan.flows, ['pv_store', 'grid_store'], index);
-      const supply = flowSum(plan.flows, ['solar_dis_ev', 'solar_dis_house', 'grid_dis_house'], index);
-      const invert = flowSum(plan.flows, ['dc_invert'], index);
-      const efficiency = capabilities.ac_discharge_efficiency;
-      const inverterOutput = invert === 0 ? 0 : invert !== null && Number.isFinite(efficiency) ? invert * efficiency : null;
-      if (charge !== null && supply !== null && inverterOutput !== null) ac = charge - supply - inverterOutput;
+      const power = plan.flows.ess_kw?.[index];
+      ac = Number.isFinite(power) ? -power || 0 : null;
       dc = flowSum(plan.flows, ['dc_store'], index);
     }
     const row = {start: left, end: right, ac_w: ac === null ? null : ac * 1000, dc_w: dc === null ? null : dc * 1000};

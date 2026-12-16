@@ -4,6 +4,8 @@ Select the procedure you need. Use [AGENTS.md](../../AGENTS.md) for authorizatio
 [Architecture](ARCHITECTURE.md#documentation-routing) for behavior, and
 [WORK_STATE.md](WORK_STATE.md) for ownership and release status.
 
+For the operating V5.0.12 release use the [published specifications](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications). Local specification links describe the [approved V6 target](research/V6_PACKAGE_4.md). F6 approval changes no operating procedure or release authority.
+
 ## Development coordination and current work state
 
 Before isolated implementation, identify the approved task, current owner and shared
@@ -279,7 +281,7 @@ isolated location that cannot silently load the checkout. Linux container verifi
 remains required when the local Windows host has no Docker. Capture source revision,
 package identity and substantive failures in the task checkpoint; later remote outcomes
 belong there and in the final report, without a verification-only follow-up commit.
-Public image publication does not authorize installation deployment.
+Linux CI runs `bash energymanager/tools/verify_image.sh` on the release Dockerfile using the manifest version. After an authorized publication, supply the already pulled digest reference as its only argument to exercise the exact registry image without rebuilding. Check registry provenance separately. Public image publication does not authorize installation deployment.
 
 ## Backup, recovery and rollback
 
@@ -311,6 +313,24 @@ and phone-destination configuration differ in older releases. Preserve both curr
 and earlier backups rather than constructing an assumed compatible configuration.
 Current [configuration/authority contracts](specifications/INPUTS.md#settings-and-connections)
 and archived release metadata govern the actual versions involved.
+
+## V6 transition and recovery
+
+Use the [approved F8 gates](research/V6_F8_WORK_PLAN.md) and [current authority](WORK_STATE.md) before acting. The following site evidence is required later. Keep secrets, exact identifiers, historical inputs and copies local to the authorized operator. An unknown item is a blocker for its gate.
+
+| Gate | Inventory and required confirmation |
+|---|---|
+| Before publication | Identify the installed repository, slug, version, architecture, digest and all managed instances. Confirm Supervisor automatic updates are off for this app. Check HA automations, scheduled updates, external management and restart policies. Confirm a repository refresh cannot trigger installation or restart. Record the operator and timestamp, then reconfirm immediately before publication. Manual boot alone gives no such assurance. |
+| Compatibility | Record HA OS, Supervisor and Core versions, Proxmox guest limits and free disk. Record actual mode, selected JSON path and checksum, options, environment overrides, paths, permissions, ingress, dashboard resource versions and callback configuration. Confirm credential availability through the operator without exporting secrets. |
+| Storage | Identify the effective backend using [selection precedence](specifications/PERSISTENCE.md#backend-selection-and-ownership). Record SQLite path, WAL mode and database size, or PostgreSQL major version, database, schema version, owner, grants, Recorder separation, connectivity and backup tooling. No backend switch. |
+| Installation | Compare policy, timezone, tariff, measured monthly peak, P1 quarter sensors, forecast mappings, EV and ESS capacity, limits and stock, charger protocol and hands-off, inverter sign and fallback, appliances, calendars, notification actions and phone destinations. Identify all controllers and independent inhibition methods. |
+| Handover | Name the operator, window, acceptable downtime and recovery point. Check master state, in-flight commands, running appliances, deadlines, measured progress, reserve state, manual references, outstanding approvals, alerts and fresh meter evidence. Check again after restart. |
+
+Before any installation change keep an **accessible offline rollback set**. Export the exact running V5 image by verified local image ID with matching architecture and registry provenance. Keep the corresponding app metadata and a supported reinstall route. Store the image archive, cryptographic checksum, configuration, options, secret recovery references, dashboard files and consistent backup together outside the installation. Verify the archive can be loaded on an isolated compatible host without a registry, then test startup with outputs blocked and a restored copy. A tag, a digest alone or an untested cache is insufficient. If the platform cannot export or restore that image, block the transition until an equivalent verified recovery route exists.
+
+Use the [backup procedure](#backup-recovery-and-rollback). Include PostgreSQL ownership, grants and dependent schema definitions. Restore into an isolated destination and protect unrelated Recorder data. For SQLite, open a working copy for integrity checks so WAL sidecars cannot change the preserved set. Repeat the consistent backup after quiescing V5 before the first V6 store open. Reconfirm master off, physical state and independent output and notification inhibition. Never allow two writers.
+
+On a failed check, stop progression, inhibit outputs independently, preserve the failed state and account for post-backup changes. With recovery authority restore the matching V5 image, settings and pre-transition store together. Check the actual controller, master state, stocks, elapsed work, measured peak, outstanding commands and permissions before authorizing control. Never roll back by pointing V5 at a changed V6 database.
 
 ## Configure the installation
 
@@ -397,6 +417,8 @@ database. Compare source rows and the accepted decision against the archive befo
 considering any installation procedure.
 
 ## Prepare a shared PostgreSQL database for V5
+
+Historical procedure for V5. A V6 upgrade preserves the selected backend. Any separate database move needs its own review.
 
 Use one database with separate logins for HA Recorder and EnergyManager.
 On Proxmox, a separate Debian guest is one way to host it. Give it a stable

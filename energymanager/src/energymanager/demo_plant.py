@@ -24,7 +24,7 @@ class DemoPlant:
         hours = max(0, (at - old.at).total_seconds() / 3600)
         interval = next((i for i in s.intervals if i.start <= at < i.end), s.intervals[-1])
         connected = old.connected
-        ev, solar, grid = old.ev_kwh, old.ess_kwh - old.ess_grid_kwh, old.ess_grid_kwh
+        ev, stock = old.ev_kwh,old.ess_kwh
         for trip in s.goals:
             if trip.kind != "trip":
                 continue
@@ -60,7 +60,7 @@ class DemoPlant:
             ev_kw = min(ev_kw, max(0, c.ev_capacity_kwh - ev) / hours / c.ev_efficiency)
             direct_dc = min(interval.pv_dc_kw, max(0, ess_kw) / c.ac_discharge_efficiency)
             discharge_dc = max(0, ess_kw / c.ac_discharge_efficiency - direct_dc)
-            discharge_dc = min(discharge_dc, c.battery_discharge_kw, max(0., solar + grid - c.ess_lower_kwh) / hours)
+            discharge_dc=min(discharge_dc,c.battery_discharge_kw,max(0.,stock-c.ess_lower_kwh)/hours)
             if ess_kw > 0:
                 ess_kw = min(
                     c.ac_discharge_kw,
@@ -69,10 +69,8 @@ class DemoPlant:
                 )
                 direct_dc = min(interval.pv_dc_kw, ess_kw / c.ac_discharge_efficiency)
                 discharge_dc = max(0, ess_kw / c.ac_discharge_efficiency - direct_dc)
-            grid_draw = min(grid, discharge_dc * hours)
-            solar -= max(0, discharge_dc * hours - grid_draw)
-            grid -= grid_draw
-            remaining = max(0, c.ess_capacity_kwh - solar - grid)
+            stock -= discharge_dc*hours
+            remaining=max(0.,c.ess_capacity_kwh-stock)
             dc_store = (
                 min(
                     max(0, interval.pv_dc_kw - direct_dc),
@@ -92,9 +90,7 @@ class DemoPlant:
             )
             if ess_kw < 0:
                 ess_kw = -ac_store
-            ac_solar = min(ac_store, max(0, interval.pv_ac_kw - interval.house_kw - ev_kw))
-            solar += (dc_store * c.dc_efficiency + ac_solar * c.ac_charge_efficiency) * hours
-            grid += (ac_store - ac_solar) * c.ac_charge_efficiency * hours
+            stock+=(dc_store*c.dc_efficiency+ac_store*c.ac_charge_efficiency)*hours
             ev += ev_kw * c.ev_efficiency * hours
         prefix = old.quarter_import_kwh
         peak = old.monthly_peak_kw
@@ -114,8 +110,7 @@ class DemoPlant:
             old,
             at=at,
             ev_kwh=max(0, min(c.ev_capacity_kwh, ev)),
-            ess_kwh=min(c.ess_capacity_kwh, solar + grid),
-            ess_grid_kwh=max(0., min(grid, solar + grid - c.ess_automatic_kwh)),
+            ess_kwh=min(c.ess_capacity_kwh,stock),
             connected=connected,
             house_kw=interval.house_kw,
             pv_ac_kw=interval.pv_ac_kw,

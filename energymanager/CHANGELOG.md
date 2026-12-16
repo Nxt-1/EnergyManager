@@ -1,3 +1,12 @@
+## 6.0.0 - Joint household planning
+
+- Plan EV charging, home battery dispatch and appliance work together. Exact switching times and native measurement boundaries can produce intervals of different lengths.
+- Retain verified work during recalculation. Admission checks measured progress, pending charger changes and remaining battery delivery before replacing the active plan.
+- Reserve recovery, readiness, battery care, continuity and peak pressure influence schedule selection. Charging above the normal limit may serve known later trips. Purely optional charging stays within the limit.
+- Extra peak capacity needs evidence of required service. Approval applies to the supporting work and certified quarters. Capacity can be shared without stacking permissions. A measured monthly peak remains independent.
+- Review competing service options and time-sensitive decisions on the phone. Inspect strategic battery activity and the evidence behind the selected plan. Incomplete analysis is identified separately.
+- The V6 joint linear planner replaces the former integer planner. There is no planner switch. Existing configuration and storage paths remain unchanged. Preserve a matching image, configuration and consistent database backup before upgrading. See [upgrade safeguards](DOCS.md#upgrading-from-v5).
+
 ## 5.0.12 - EV calendar workspace
 
 - Create drives and timed SoC goals from the shared EV calendar toolbar. Use the Calendars sidebar to manage visibility, colors and the Google connection.

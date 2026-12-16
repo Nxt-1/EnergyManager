@@ -14,18 +14,33 @@ from energymanager.domain import Goal, json_data
 from energymanager.ev_faults import EVFaults
 from energymanager.hardware import HardwareControl
 from energymanager.execution import freeze_execution
-from energymanager.planner import Planner
+
 from energymanager.plan_recovery import PlanRecovery
 from energymanager.publication import admit
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
 from energymanager.store import Store
 from test_first_slice import tiny
 from test_goe import ChargerFixture
-from test_publication_closed_loop import result_for, scheduled_flows
+from energymanager.publication import publish
+from energymanager.v6.capture import capture
+from energymanager.v6.planning import Search,Outcome
+from energymanager.v6.chronology import Order
+from energymanager.v6.replay import Command
+from energymanager.domain import encode
+
+def fixture_plan(s,identity):
+    r=capture(s,identity,monotonic())
+    search=Search(r,r.deadline,lambda _:None,lambda _:None)
+    search.trial(Order((Command("on",r.start,1,6),Command("off",r.start+timedelta(hours=1),0,0))),"fixture")
+    v=search.best
+    assert v,search.misses
+    e=dict(key=r.digest,deadline=r.deadline,candidate=encode(v.candidate).encode(),status="verified",score=v.audit.bill.score,
+        audit=v.audit,selection=search.rating(v),diagnostic_inputs=dict(grants=()))
+    return publish(s,r,Outcome("verified",v.candidate,e))
 
 
 class RecoveryFixture:
-    def __init__(self, directory, *, travel=False, v5=False):
+    def __init__(self, directory, *, travel=False):
         self.directory = directory
         self.charger = ChargerFixture()
         self.charger.set("force", 2)
@@ -49,35 +64,23 @@ class RecoveryFixture:
         source_app = configured_application(self.path, store)
         source_app.hardware = HardwareControl(source_app, ConfigurationFile(self.path, mode="configured"))
         policy = replace(source_app.policy, control_enabled=True)
-        base = tiny(hours=.25 if v5 else 4, ev=24, ess=7)
-        shift = self.charger.at - timedelta(seconds=20) - base.observation.at
-        intervals = tuple(replace(i, start=i.start + shift, end=i.end + shift,
-                                  withdrawal_kwh=.1 if travel and t == 0 else 0)
-                          for t, i in enumerate(base.intervals))
-        self.snapshot = replace(base, policy=policy, capabilities=source_app.snapshot.capabilities,
-                                observation=replace(base.observation, at=base.observation.at + shift, ev_power_kw=1.38),
-                                forecast_at=base.forecast_at + shift, intervals=intervals,
-                                goals=(Goal("goal", "SYNTHETIC charge", intervals[-1].end, 40.15 if v5 else 41.8 if travel else 42),))
+        base=tiny(hours=1,ev=24,ess=7)
+        start=self.charger.at-timedelta(seconds=20)
+        end=start+timedelta(days=7)
+        intervals=(replace(base.intervals[0],start=start,end=end,withdrawal_kwh=.1 if travel else 0.),)
+        self.snapshot=replace(base,policy=policy,capabilities=source_app.snapshot.capabilities,
+            observation=replace(base.observation,at=start,ev_power_kw=1.38),forecast_at=start,intervals=intervals,
+            goals=(Goal("goal","SYNTHETIC charge",start+timedelta(hours=1),41.),))
         source_app.policy = policy
         source_app.goals = self.snapshot.goals
         store.put("goals", source_app.goals)
-        rates = [1.38 if i.start < self.snapshot.observation.at + timedelta(hours=1) else 0
-                 for i in intervals]
-        self.snapshot = freeze_execution(self.snapshot, None, {"phase": 1}, carry_ev_acknowledgements=v5)
-        if v5:
-            plan = Planner(budget_seconds=4.).plan_joint(self.snapshot)
-            assert plan["valid"], plan.get("reason")
-        else:
-            plan = result_for(self.snapshot, scheduled_flows(self.snapshot, rates))
-            plan["input_digest"] = self.snapshot.digest
+        self.snapshot=freeze_execution(self.snapshot,None,{"phase":1,"current_a":6,"force":2},carry_ev_acknowledgements=True)
+        plan=fixture_plan(self.snapshot,"synthetic-request")
         live = replace(self.snapshot.observation, at=self.charger.at)
         self.plan, errors = admit(self.snapshot, plan, live, self.charger.at)
         assert not errors, errors
-        if v5:
-            store.record(self.snapshot, {**self.plan, "id": "synthetic-candidate", "candidate_for": self.plan["id"]},
-                         "adoption_candidate")
-            self.plan["activation"] = {"candidate_id": "synthetic-candidate", "request_id": "synthetic-request",
-                                       "authorized_at": self.plan["admission"]["at"]}
+        store.record(self.snapshot,{**self.plan,"id":"synthetic-candidate","candidate_for":self.plan["id"]},"adoption_candidate")
+        self.plan["activation"]={"candidate_id":"synthetic-candidate","request_id":"synthetic-request","authorized_at":self.plan["admission"]["at"]}
         source_app.plan_recovery.stamp(self.plan)
         store.record(self.snapshot, self.plan, "accepted")
         store.close()
@@ -109,13 +112,13 @@ class RecoveryFixture:
             self.app.store.close()
 
 
-async def test_restart_restores_admitted_v5_protocol_and_source_certificate(tmp_path):
-    fixture = RecoveryFixture(tmp_path, v5=True)
+async def test_restart_restores_admitted_v6_protocol_and_source_certificate(tmp_path):
+    fixture = RecoveryFixture(tmp_path)
     app = fixture.restart()
     try:
         source = app.plan_recovery.load()
         assert source.digest == fixture.snapshot.digest
-        assert app.accepted["planning_model"] == "v5_joint"
+        assert app.accepted["planning_model"] == "v6"
         await app.hardware.set_requested(True)
         await asyncio.gather(*app.protective_tasks)
         app.plan_recovery.attempt()
@@ -134,18 +137,28 @@ async def test_retired_original_archive_is_ineligible_even_with_a_current_effect
     saved["execution_context"] = {**f.plan["execution_context"], "result_digest": PlanRecovery.digest(
         {key: value for key, value in saved.items() if key != "execution_context"})}
     store = Store(f.database)
-    store.record(obsolete, saved, "accepted")
+    saved.pop("activation")
+    with pytest.raises(ValueError,match="activation"):
+        store.record(obsolete,saved,"accepted")
+    # Simulate damaged historical storage, bypassing normal activation only in this fixture.
+    from energymanager.store import archive_json
+    with store.connection:
+        store.connection.execute("INSERT INTO decisions(id,at,disposition,digest,snapshot,result) VALUES (?,?,?,?,?,?)",
+           (saved["id"],f.charger.at.isoformat(),"accepted",obsolete.digest,archive_json(obsolete),archive_json(saved)))
+    store.put("accepted",saved)
     store.close()
     app = f.restart()
     try:
         app.actuator.enabled = True
         assert not app.plan_recovery.attempt() and app.plan_recovery.state == "incompatible"
-        assert "fresh plan is required" in app.plan_recovery.reason
+        assert app.plan_recovery.reason
         assert not app.ev_valid and not app.ess_valid and not f.charger.calls
         assert app.store.decision(saved["id"])["digest"] == obsolete.digest
 
         fresh = replace(f.snapshot, revision=app.revision, id="synthetic-fresh")
-        candidate = {**result_for(fresh, f.plan["flows"]), "id": "synthetic-replacement"}
+        candidate=fixture_plan(fresh,app.planning_request_id)
+        candidate, errors=admit(fresh,candidate,app.observation,app.now())
+        assert not errors
         assert await app.record_admission(fresh, candidate, monotonic() + 5, None)
         assert app.store.get("accepted")["id"] == candidate["id"]
         assert app.store.decision(saved["id"])["digest"] == obsolete.digest
@@ -184,7 +197,7 @@ async def test_restart_resumes_before_a_blocked_optimizer_and_shutdown_still_sto
         assert app.snapshot.forecast_id == f.snapshot.forecast_id
         assert captured[0].hold_ev_kw == 0  # No invented constant-current calculation hold.
         assert captured[0].hold_plan_id is None
-        assert captured[0].execution["running_task"]["plan_id"] == f.plan["id"]
+        assert captured[0].execution["capture"]["previous"] == f.plan["id"]
         assert captured[0].ev_commitment(0) is None
         assert not any(c[2].get("option") == "1" for c in f.charger.calls)
         async with asyncio.timeout(3):
@@ -213,7 +226,7 @@ async def test_incompatible_or_revoked_work_never_regains_authority(tmp_path, pr
     elif problem == "changed_goal":
         app.goals = (replace(app.goals[0], target_soc_percent=60, revision=2),)
     elif problem == "changed_permission":
-        app.store.put("daily_approvals", {"synthetic": {"state": "rejected"}})
+        app.store.put("v6.answer", {"synthetic": {"state": "rejected"}})
     elif problem == "changed_settings":
         config = json.loads(f.path.read_bytes())
         config["actuators"]["current"] = "number.other_synthetic_car"
@@ -224,7 +237,7 @@ async def test_incompatible_or_revoked_work_never_regains_authority(tmp_path, pr
     elif problem == "changed_policy":
         app.policy = replace(app.policy, automatic_peak_kw=3)
     elif problem == "tampered_flow":
-        app.accepted["flows"]["grid_ev"][0] += 1
+        app.accepted["flows"]["ev_kw"][0] += 1
     elif problem == "corrupt_archive":
         with app.store.connection:
             app.store.connection.execute("UPDATE decisions SET snapshot='{}'")
@@ -293,7 +306,6 @@ async def test_structural_invalidation_cannot_be_overridden_by_later_startup_rea
         assert not app.plan_recovery.attempt() and not app.ev_valid
     finally:
         await f.close()
-
 
 
 async def test_shared_recovery_waits_for_bosch_then_rejects_a_different_appliance_context(tmp_path):

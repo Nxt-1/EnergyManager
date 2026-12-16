@@ -16,12 +16,10 @@ from energymanager.adapters import HomeAssistantAdapter
 from energymanager.control import Command, FastControl, GuardedActuator
 from energymanager.domain import Interval, Policy, Snapshot, instant
 from energymanager.measurements import MeasurementOptions
-from energymanager.planner import plan_snapshot
 from energymanager.service import Application
 from energymanager.store import Store
-from energymanager.worker import PlanningWorker
 from test_first_slice import tiny
-from test_publication_closed_loop import result_for, scheduled_flows
+from energymanager.domain import json_data
 
 
 async def eventual(predicate, seconds=4):
@@ -143,8 +141,7 @@ async def installation(tmp_path, unused_tcp_port):
             store.close()
 
 
-@pytest.mark.parametrize("v5", [False, True])
-async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation, v5):
+async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation):
     app, ha, _, _, events, calls, _, push = installation
     await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
     events["release"].set()
@@ -159,11 +156,9 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
     app.policy = replace(app.policy, planning_budget_seconds=8, import_eur_kwh=.8)
     origin = app.now()
     intervals = tuple(Interval(origin + timedelta(minutes=5 * t), origin + timedelta(minutes=5 * (t + 1)),
-                               .6, 0., 0.) for t in range(2))
+                               .6, 0., 0.) for t in range(2016))
     app.snapshot = Snapshot("synthetic-push-to-ess", app.revision, app.observation, origin, "synthetic-flat",
                             intervals, (), app.snapshot.capabilities, app.policy)
-    if not v5:
-        app.worker = PlanningWorker(plan_snapshot)
     calculation_started, resume = asyncio.Event(), asyncio.Event()
     run_calculation = app.run_calculation
 
@@ -183,7 +178,7 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
     resume.set()
     accepted = await eventual(lambda: app.accepted, 12)
     assert accepted["valid"] and accepted["admission"]["passed"]
-    assert (accepted.get("planning_model") == "v5_joint") is v5
+    assert accepted["planning_model"]=="v6"
     assert instant(accepted["adopted_at"]) >= origin and "execution_handover" not in accepted
     decision = app.store.decision(accepted["id"])
     assert decision["snapshot"]["observation"]["house_kw"] == pytest.approx(.6)
@@ -196,6 +191,10 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
     await push("grid_import_kw", max(0., .6 - delivered))
     await eventual(lambda: app.controller.ess_delivery.power_kw == pytest.approx(delivered)
                    and app.observation.quality == "measured")
+    # Supply a fresh complete native horizon after the second measurement.
+    origin=app.now()
+    app.snapshot=replace(app.snapshot,forecast_id="replacement",forecast_at=origin,
+        intervals=(Interval(origin,origin+timedelta(days=7),.6,0.,0.),))
     app.request_plan("synthetic_replan")
     replacement = await eventual(lambda: app.accepted if app.accepted["id"] != accepted["id"] else None, 12)
     assert replacement["admission"]["passed"] and replacement["execution_admission"]["previous_plan_id"] == accepted["id"]
@@ -267,13 +266,20 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation):
     intervals = tuple(replace(i, start=i.start + (at - s.observation.at), end=i.end + (at - s.observation.at))
                       for i in s.intervals)
     s = replace(s, capabilities=c, observation=before, intervals=intervals, forecast_at=at)
-    plan = result_for(s, scheduled_flows(s, [2.3] * len(intervals)))
+    # Synthetic verified command and sampled monthly baseline isolate the
+    # post-acknowledgement P1 gate from peak certification.
+    n=len(intervals)
+    plan=dict(id="direct",format=6,revision=app.revision,grants=[],goals=[],sessions=[],execution={"protocol":6},
+        intervals=json_data(intervals),forecast_at=at.isoformat(),flows=dict(ess_kw=[0.]*n,ev_kw=[2.3]*n,
+        ev_import_kw=[2.3]*n,import_kw=[2.3+before.house_kw]*n,export_kw=[0.]*n,grid_store=[0.]*n,
+        dc_store=[0.]*n,one=[1]*n,three=[0]*n,amps_one=[10]*n,amps_three=[0]*n,
+        ev_energy=[before.ev_kwh+i*2.3*c.ev_efficiency/12 for i in range(n+1)]))
 
     def current():
         now = app.now()
         o = ha.cached_observation(c, now)
         direct, required = app.live_peak_inputs(now)
-        command = FastControl(c, s.policy).tick(o, now, plan, app.revision, direct=direct, require_direct=required)
+        command = FastControl(c,s.policy).tick(replace(o,monthly_peak_kw=4.),now,plan,app.revision,direct=replace(direct,monthly_peak_kw=4.),require_direct=required)
         return direct, command.ev_kw
 
     wanted = Command(app.revision, plan["id"], at, 0, 1., 1, 0, 4., "Synthetic ESS discharge")

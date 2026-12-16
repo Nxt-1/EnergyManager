@@ -189,11 +189,21 @@ export async function mountApplication(root, options = {}) {
     return [now - 2 * 3600000 + offset * 3600000, now + 4 * 3600000 + offset * 3600000];
   }
 
+  function visibleSessions(plan) {
+    const rows = state.strategic?.plan_id === plan?.id ? state.strategic?.rows || [] : [];
+    const items = rows.map((row,index) => ({
+      id: 'strategy-'+index, resource: 'ess', energy_kwh: row.intervention?.battery_kwh ?? row.battery_kwh,
+      title: row.purposes.join(', ').replaceAll('_',' '),
+      start: row.intervention?.periods[0][0] ?? row.start, end: row.intervention?.periods.at(-1)[1] ?? row.end,
+      reason: row.financial_eur===undefined ? (row.source || 'Measured reserve recovery') : 'Matched forecast difference '+money(row.financial_eur)+' · '+num(row.later_pv_kwh)+' kWh later solar · '+watts(row.later_quarter_kw)+' W peak difference. Comparisons overlap.',
+      comparison: row
+    }));
+    return [...(plan?.sessions || []),...items].sort((a,b)=>Date.parse(a.start)-Date.parse(b.start));
+  }
   function points(series, soc = false) {
     const capabilities = state.capabilities;
     const plan = state.accepted;
     const planned = [];
-    const essOrigin = plan?.ess_stock_origin_kwh ?? capabilities.ess_min_kwh;
     if (plan) {
       const flows = plan.flows;
       for (const [index, interval] of plan.intervals.entries()) {
@@ -202,18 +212,15 @@ export async function mountApplication(root, options = {}) {
           const evKnown = interval.ev_state_known !== false;
           value = series === 'ev' ?
             (evKnown ? flows.ev_energy[index] / capabilities.ev_capacity_kwh * 100 : null) :
-            (flows.ess_solar[index] + flows.ess_grid[index] + essOrigin) / capabilities
+            flows.ess_energy[index] / capabilities
             .ess_capacity_kwh * 100;
         } else {
           const powers = {
-            grid: flows.grid_ev[index] + flows.grid_house[index] + flows.grid_store[index] - flows.export[
-              index],
-            ess: flows.solar_dis_ev[index] + flows.solar_dis_house[index] + flows.grid_dis_house[index] -
-              flows.pv_store[index] - flows.grid_store[index] +
-              (flows.dc_invert?.[index] || 0) * capabilities.ac_discharge_efficiency,
+            grid: flows.import_kw[index] - flows.export_kw[index],
+            ess: flows.ess_kw[index],
             solar: interval.pv_ac_kw + interval.pv_dc_kw,
             house: interval.house_kw,
-            ev: flows.pv_ev[index] + flows.grid_ev[index] + flows.solar_dis_ev[index]
+            ev: flows.ev_kw[index]
           };
           const power = series === 'ess' ? essDisplayPower(powers.ess) : powers[series];
           value = Number.isFinite(power) ? power * 1000 : null;
@@ -225,7 +232,7 @@ export async function mountApplication(root, options = {}) {
         const last = plan.intervals.at(-1);
         const value = series === 'ev' ?
           (last.ev_state_known !== false ? flows.ev_energy.at(-1) / capabilities.ev_capacity_kwh * 100 : null) :
-          (flows.ess_solar.at(-1) + flows.ess_grid.at(-1) + essOrigin) / capabilities
+          flows.ess_energy.at(-1) / capabilities
           .ess_capacity_kwh * 100;
         planned.push([Date.parse(last.end), value]);
       }
@@ -382,7 +389,7 @@ export async function mountApplication(root, options = {}) {
     $('period').title = `${state.policy.timezone}${plan ? ` · ${plan.summary.intervals} intervals · ${num(plan.seconds,1)} s calculation` : ''}`;
     if (loadHistory) graphHistory.load(start, end, Date.parse(state.now), `${state.demo}/${state.policy.timezone}`);
     renderCharts();
-    const sessions = plan?.sessions || [];
+    const sessions = visibleSessions(plan);
     $('timeline').innerHTML = ['ev', 'ess'].map(resource =>
         `<div class="timeline-lane"><small>${resource.toUpperCase()}</small><div class="timeline-track">${sessions.filter(s=>s.resource===resource&&Date.parse(s.end)>start&&Date.parse(s.start)<end).map(s=>{const left=Math.max(start,Date.parse(s.start)),right=Math.min(end,Date.parse(s.end));return `<button class="timeline-run" data-session="${esc(s.id)}" style="background:${colors[resource]};left:${(left-start)/(end-start)*100}%;width:${(right-left)/(end-start)*100}%" title="${esc(s.title)} / ${esc(time(s.start))}" aria-label="${resource.toUpperCase()} session ${esc(time(s.start))}"></button>`}).join('')}</div></div>`
       ).join('') +
@@ -455,7 +462,7 @@ export async function mountApplication(root, options = {}) {
     $('status').innerHTML =
       `${!plan ? '<p class="status-line">Waiting for a validated plan.</p>' : ''}${state.error ? `<p class="error">${esc(powerText(state.error))}</p>` : ''}`;
     renderTimeRange();
-    const sessions = plan?.sessions || [];
+    const sessions = visibleSessions(plan);
     const goals = [...state.goals.map(g => ({
       ...((plan?.goals || []).find(p => p.id === g.id && p.revision === g.revision) || {}),
       ...g
@@ -480,7 +487,7 @@ export async function mountApplication(root, options = {}) {
         <div class="meter" role="progressbar" aria-label="Current charge towards next goal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${num(progress, 0)}"><i style="width:${progress}%;background:#16a34a"></i></div>` : '';
       return `<section class="goal"><div class="goal-title"><strong>${esc(goal.title)}</strong><span class="badge ${goal.shortfall_kwh === null || goal.shortfall_kwh > 0.001 ? 'warning' : ''}">${goal.status === 'progress_unavailable' && state.ev_progress_usable ? 'Awaiting recalculation' : goalStatus(goal, state.now)}</span></div>
         <p>${time(goal.deadline)} · ${requirement}</p>
-        <p>${goal.planned_kwh !== undefined && goal.planned_kwh !== null ? num(goal.planned_kwh / c.ev_capacity_kwh * 100, 1) + '% planned · ' : ''}${goal.shortfall_kwh === null ? 'Goal result unavailable' : goal.shortfall_kwh > .001 ? num(goal.shortfall_kwh) + ' kWh shortfall' : 'One shared battery trajectory'}</p>
+        <p>${goal.stock_kwh !== undefined && goal.stock_kwh !== null ? num(goal.stock_kwh / c.ev_capacity_kwh * 100, 1) + '% planned · ' : ''}${goal.shortfall_kwh === null ? 'Goal result unavailable' : goal.shortfall_kwh > .001 ? num(goal.shortfall_kwh) + ' kWh shortfall' : 'One shared battery trajectory'}</p>
         ${goal.completion_margin_minutes !== undefined && goal.completion_margin_minutes !== null ? `<p>${goal.desired_margin_met ? `Ready at least ${state.policy.completion_margin_minutes} min early` : `Limited completion margin / ${num(goal.completion_margin_minutes, 0)} min`}</p>` : ''}
         ${goal.external_charging_required ? '<p class="error">Charging away must be arranged. Return SoC is unknown.</p>' : ''}
         ${meter}<div class="actions"><button data-detail="${esc(goal.id)}">Details</button>${goal.kind !== 'daily' && !goal.calendar ? `<button data-edit="${esc(goal.id)}">Edit</button><button data-delete="${esc(goal.id)}">Remove</button>` : ''}</div></section>`;
@@ -496,9 +503,9 @@ export async function mountApplication(root, options = {}) {
     $('cost-card').hidden = page !== 'planning';
     const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
     const displayIssues = state.display_issues || state.issues;
-    $('approvals').innerHTML = displayIssues.length ? displayIssues.map(i => i.kind === 'ev_progress' ?
-      progressWarningMarkup(i, state, options) : i.kind === 'deadline_margin' ?
-      `<section class="issue"><strong>${esc(i.title)} · PV safety margin</strong><p>${esc(i.text)}</p><p>${time(i.deadline)} · Permitted peak retained</p><p>${esc(notificationStatus(i.notification))}</p></section>` : i.kind === 'planning' ?
+    $('approvals').innerHTML = displayIssues.length ? displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
+      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(i.text)}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Approve scoped peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
+      progressWarningMarkup(i, state, options) : i.kind === 'planning' ?
       `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(powerText(i.text))}</p><p>${time(i.first_at)} · ${i.state === 'retrying' ? 'Recalculating' : 'Attention needed'}${i.notification ? ' · ' + esc(notificationStatus(i.notification)) : ''}</p><button data-decision="${esc(i.decision_id)}">Decision evidence</button></section>` :
       `<section class="issue"><strong>${esc(i.title||goals.find(g=>g.id===i.goal_id)?.title||'EV goal')}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Vehicle energy reconciliation required':num(i.shortfall_kwh)+' kWh short'} · ${esc(i.state)}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
     ).join('') : '<p class="empty">No pending decisions or planning problems.</p>';
@@ -517,7 +524,9 @@ export async function mountApplication(root, options = {}) {
         `<p class="subtle">Seven-day forecast. Stored value is an assumption, not realized savings. Peak ${watts(v.peak_kw)} W.</p>`;
     } else $('costs').innerHTML = '<p class="empty">Costs appear after independent plan validation.</p>';
     $('reasons').innerHTML = (plan?.reasons || []).map(r => `<p>${esc(powerText(r.text))}</p>`).join('') ||
-      '<p>Required goals establish the charging need. Source and peak permissions remain binding.</p>';
+      '<p>Service and quarter limits apply.</p>';
+    if (plan) $('reasons').innerHTML += state.strategic?.plan_id!==plan.id || state.strategic.status!=='complete'
+      ? '<p>Strategic ESS review incomplete.</p>' : state.strategic.rows.length ? '' : '<p>No relevant ESS activity identified in the completed review.</p>';
     $('sessions').innerHTML = sessions.map((s, t) =>
       `<div class="session"><button data-session="${esc(s.id)}"><strong>${esc(s.title)} · ${time(s.start)} — ${time(s.end)}</strong><br><small>${num(s.energy_kwh)} kWh battery energy · ${esc(powerText(s.reason))}</small></button>${(() => {const next=sessions.slice(t+1).find(other=>other.resource===s.resource);return next ? `<small>Resumes ${time(next.start)}<br>Pause ${num((Date.parse(next.start)-Date.parse(s.end))/3600000,1)} h</small>` : ''})()}</div>`
     ).join('') || '<p class="empty">No charging sessions selected.</p>';
@@ -636,7 +645,7 @@ export async function mountApplication(root, options = {}) {
     const goal = state.goals.find(goal => goal.id === id) || state.schedule_goals.find(goal => goal.id === id);
     if (!goal) return;
     detail(goal.title,
-      `<p>Deadline ${time(goal.deadline)}</p><p>${goal.kind === 'trip' ? `Total journey ${num(goal.distance_km, 0)} km · ${num(journeyEnergyKwh(goal, state.policy))} kWh driving, arrival reserve ${state.policy.arrival_reserve_km} km. ${goal.return_at ? 'Expected return ' + time(goal.return_at) : 'Return unknown; unavailable until reconnection.'}` : 'Timed state-of-charge requirement. No journey or withdrawal is assumed.'}</p><p>Priority ${goal.priority}. ${goal.approval_state === 'granted' ? 'Approved task ceiling ' + watts(goal.approved_peak_kw) + ' W' : 'Normal automatic peak policy applies.'}</p>${goalPowerProfileMarkup(state, goal)}`);
+      `<p>Deadline ${time(goal.deadline)}</p><p>${goal.kind === 'trip' ? `Total journey ${num(goal.distance_km, 0)} km · ${num(journeyEnergyKwh(goal, state.policy))} kWh driving, arrival reserve ${state.policy.arrival_reserve_km} km. ${goal.return_at ? 'Expected return ' + time(goal.return_at) : 'Return unknown; unavailable until reconnection.'}` : 'Timed state-of-charge requirement. No journey or withdrawal is assumed.'}</p><p>Peak use requires current collective authority.</p>${goalPowerProfileMarkup(state, goal)}`);
   }
 
   async function showFaultHistory() {
@@ -651,10 +660,10 @@ export async function mountApplication(root, options = {}) {
   }
 
   function showSessionDetail(id) {
-    const session = state.accepted?.sessions.find(session => session.id === id);
+    const session = visibleSessions(state.accepted).find(session => session.id === id);
     if (!session) return;
     detail(session.title,
-      `<p>${time(session.start)} — ${time(session.end)}</p><p>${num(session.energy_kwh)} kWh ${session.resource === 'ess' && session.title === 'ESS supplying loads' ? 'from' : 'to'} battery</p>${session.resource === 'ev' ? sessionContributionMarkup(session, time) : `<p>${esc(powerText(session.reason))}</p><p>Source-specific reservations preserve required EV and household peak support.</p>`}${plannedPowerProfileMarkup(state, session)}`);
+      `<p>${time(session.start)} — ${time(session.end)}</p><p>${num(session.energy_kwh)} kWh ${session.resource === 'ess' && session.title === 'ESS supplying loads' ? 'from' : 'to'} battery</p>${session.resource === 'ev' ? sessionContributionMarkup(session, time) : `<p>${esc(powerText(session.reason))}</p><pre>${esc(JSON.stringify(session.comparison,null,2))}</pre>`}${plannedPowerProfileMarkup(state, session)}`);
   }
   async function refresh(force = false) {
     if (loading) return;
@@ -891,7 +900,7 @@ export async function mountApplication(root, options = {}) {
         const id = encodeURIComponent(b.dataset.decision);
         const d = await api(`decisions/${id}`);
         detail(d.disposition.startsWith('rejected') ? 'Rejected planning attempt' : 'Persisted decision',
-          `<p>${esc(d.disposition)} · ${esc(d.snapshot.provenance)}</p><pre>${esc(JSON.stringify({status:d.result.status,valid:d.result.valid,reason:d.result.reason,publication_errors:d.result.publication_errors,seconds:d.result.seconds,stages:d.result.stages,summary:d.result.summary,reasons:d.result.reasons,digest:d.digest},null,2))}</pre>`);
+          `<p>${esc(d.disposition)} · ${esc(d.snapshot.provenance)}</p><pre>${esc(JSON.stringify({status:d.result.status,valid:d.result.valid,reason:d.result.reason,publication_errors:d.result.publication_errors,seconds:d.result.seconds,stages:d.result.stages,summary:d.result.summary,reasons:d.result.reasons,authority:d.result.grants,proposal:d.result.proposal,alternatives:d.result.options,strategic:d.strategic,digest:d.digest},null,2))}</pre>`);
         const download = document.createElement('a');
         // Download server JSON directly so floating-point formatting and checksums survive.
         download.href = options.decisionDownloadUrl ? options.decisionDownloadUrl(id) : `./api/decisions/${id}?download=1`;

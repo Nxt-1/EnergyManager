@@ -1,8 +1,12 @@
 # ESS
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 This specification owns battery constraints, inverter-facing intent and measured delivery. Read [Live control](LIVE_CONTROL.md#quarter-hour-protection) and [Inputs](INPUTS.md#meter-boundaries) when changing peak intervention. Read [Optimization model](OPTIMIZATION_MODEL.md) and [Economics](ECONOMICS.md) when changing planned allocations.
 
 ## Stock and operating limits
+
+Use one physical ESS inventory for all planning routes. Keep evidence of actual metering, conversion and destination without dividing stock by historical source.
 
 Carry measured stock in battery-side energy and use configured capacity to convert percentages. Configure automatic operating minimum and physical lower discharge limit separately. At or below the lower limit, allow recovery charge and block discharge. At or below the automatic minimum cancel ordinary discharging. Between the limits, discharge only for a qualifying direct-P1 peak protection decision. When that justification ends, clear the dispatch unless another permitted action applies. A valid SoC below either bound remains a measurement and initial stock. Do not clamp it to the dispatch limit. Enforce conversion losses, inverter and battery bounds, configured shared power and actual measured response.
 
@@ -10,11 +14,19 @@ The 5.0 example configuration sets both values to 20%. ARCH-008 compared 20% aut
 
 ## Planned dispatch and delivery
 
-Ordinary V5 follows accepted charge, discharge or idle intent and its source/destination allocation. Planned idle stays idle during ordinary household import. Without a usable plan the default is idle, with a qualified peak override still available. The configured actuator must accept an ESS AC power target whose zero is idle. A Victron grid exchange target of zero can instead request load support. Use an appropriate mapping and independently verify mode, command and fallback before relying on it.
+Ordinary dispatch follows accepted charge, discharge or idle intent and its source/destination allocation. Planned idle stays idle during ordinary household import. Without a usable plan the default is idle, with a qualified peak override still available. The configured actuator must accept an ESS AC power target whose zero is idle. A Victron grid exchange target of zero can instead request load support. Use an appropriate mapping and independently verify mode, command and fallback before relying on it.
 
-Convert interval average power into energy over the actual interval. Instantaneous power can vary to meet the intent under device bounds, approved source/destination, remaining interval energy and the current quarter budget. Household support is an upper allowance. It may deliver less if demand is absent. Explicit reserve charge and scheduled export for PV headroom have an energy target and time window. Do not make up a deficit by creating unplanned export or grid charge. Material shortfalls can inform later planning.
+For each authorized dispatch window integrate the planned AC power in its direction over actual elapsed hours. Retain its identity, limits, purpose and expiry independently of LP and publication subdivisions. Instantaneous power can vary to meet the intent under device bounds, approved source/destination, remaining window energy and the current quarter budget. Household support is an upper allowance. It may deliver less if demand is absent. Explicit reserve charge and scheduled export for PV headroom have an energy target and time window. Do not make up a deficit by creating unplanned export or grid charge. Material shortfalls can inform later planning.
 
-Use measured ESS AC delivery and elapsed time, not requested commands, to account for consumption of allowance. Keep invalid periods explicit and plan/actual attribution distinct. Preserve consumed energy and prior-boundary measurements at handover. At handover use the smaller of the full interval's unspent budget and the new plan's future-slice budget after measured delivery since adoption. An unsupported prefix or a gap zeros the usable allowance for that direction. A new plan can only allocate its remaining time. Account for pending response near exhaustion and boundaries and wake at the relevant expiry even if HA inputs do not change.
+For charge and discharge separately integrate measured AC power magnitude in that direction over elapsed time. Opposite delivery never refunds spent energy. Preserve boundary readings, uncertainty, source and attribution. An acknowledgement, requested setpoint or forecast supplies no measured credit. At actual adoption `a` within a window `[s,e)` and current instant `t` in `[a,e)`, let `B` be the authorized full-window energy, `F` the integral of the authorized directional schedule over `[a,e)`, limited by any tighter still-binding remainder at adoption and `M(x,y)` measured directional kWh over `[x,y)`.
+
+```text
+remaining(t) = max(0, min(B − M(s,t), F − M(a,t)))
+```
+
+Include the actual prefix before adoption. For a future window use its start when reached. If either measurement span is unsupported, including a gap, give that direction zero usable allowance for the affected window unless reliable coverage is restored. Never assume zero use. Deduct measured delivery once from each applicable budget. At expiry no remainder carries forward. Account for pending response near exhaustion and wake at actual changes and expiry even without a new measurement. Physical power, stock, control and peak constraints continue to bind.
+
+On compatible replacement preserve the original window, its measured use and any still-binding unspent allowance. Recompute the new plan's future slice at adoption and intersect applicable limits. Merely subdividing a window or changing plan identity must neither replenish nor independently shrink the allowance. A genuinely changed instruction must establish its own valid scope and reconcile overlapping use before dispatch. Never turn unused energy into permission for another direction or a later window. Keep [live protection](#quarter-protection-dispatch) distinct and include actual physical delivery in the applicable measurement history.
 
 ## Quarter protection dispatch
 
@@ -24,6 +36,32 @@ The timing estimate starts at a provisional 2 kW sustained AC output per availab
 
 ## Reserve recovery and refill
 
-Open a refill window on measured discharging below the automatic minimum following an eligible protection request. A request alone does not start the clock, and actual recovery to the automatic limit clears it. Refill the measured deficit to that limit. Preserve the original use time across replans. Allow up to three hours for forecast surplus PV. For the part PV cannot cover by then, use grid power at the earliest feasible opportunity. Prioritize that recovery before ordinary weighted scheduling. Flexible work, including required EV charging, can move even at a higher modeled score if required deadlines, device/source permissions and authorized import remain satisfied. Recovery may finish after three hours when those constraints require it.
+A measured discharge below the automatic minimum following eligible protection opens recovery to that minimum. Keep the two [operating limits](#stock-and-operating-limits) and live protection binding. There is no third threshold. Neither recovery nor forecast precharging creates additional peak authority.
 
-Preserve source attribution and measured recovery across revisions. Refill authorization is not a general new peak grant. Compare reserve benefit with a baseline using the same protection and available stock at the time of the threat. [ARCH-027](../BACKLOG.md#arch-027--ess-session-classification) retains the deferred scheduled-session presentation question.
+**V6 opening evidence.** Freeze measured stock, applicable limits and any active recovery with its qualifying measured event, original instant, remaining measured deficit and original PV cutoff. Preserve that clock across restart and replanning. An elapsed cutoff stays elapsed. Low stock alone, a requested command or forecast discharge cannot open this record. Measured restoration to the automatic limit clears that obligation. Forecast recovery cannot clear it. Keep protection decisions separate from ordinary dispatch.
+
+Give required EV service precedence over recovery whenever they genuinely compete, including the achievable part of a shortfall. Never sacrifice an appliance obligation by applying this rule. Use [concurrent service selection](PLANNING.md#concurrent-obligations) for competing requirements. Preserve feasible service while reconsidering EV timing and appliance starts to advance recovery, even at higher ordinary cost.
+
+Maximize usable surplus PV restoration within three elapsed hours of the original qualifying use. For the residual that PV cannot cover by then, recover at the earliest feasible authorized opportunity, including before the cutoff where available. Do not wait out the window for a known residual. Recovery may finish later than three hours if constrained. Preserve the outstanding deficit when blocked. Neither optional demand nor an ordinary economic benefit may knowingly delay restoration.
+
+Require [priority evidence](OPTIMIZATION_MODEL.md#recovery-priority-proof) within the selected schedule and compare recovery across EV and appliance choices. A globally earliest schedule is unnecessary. Preserve measured recovery and source attribution across revisions. Compare reserve benefit with the same protection and stock at the time of the threat.
+
+## Strategic activity evidence
+
+Discover noteworthy activities automatically on ordinary plans. Use the actual plan revision and its [retained evidence](OPTIMIZATION_MODEL.md#candidate-evidence). Examine measured recovery events, forecast PV and available space, tariff changes, demand, threatened quarter limits and stock held for later use. A power direction, a flat stock trace or a profitable interval alone cannot establish purpose. Consider operational effects before filtering on money.
+
+| Possible activity | Supporting evidence |
+|---|---|
+| Recovery | Measured deficit, original cutoff, protected restoration and source evidence. Distinguish forecast recovery from delivery already measured. |
+| Discharge to make room | Link released capacity to forecast PV capture and quantify additional utilization compared with retaining stock. |
+| Anticipatory charging | Link earlier storage to a later reduction in quarter import demand or demonstrated protection of an applicable limit. |
+| Tariff shift | Link purchase or foregone export to later use or export. Account for conversion losses, capacity cost and terminal stock. |
+| Deliberate hold | Establish a feasible earlier use forgone and a later benefit from preserving energy. Idle time alone gives no explanation. |
+
+Reuse direct policy proofs or existing matched candidates first. A provisional additional check varies only the nominated intervention, for example withholding precharge, and reopens electrical dispatch. Match frozen inputs, commitments, EV waveform, appliance starts, service, reserve priority, tariffs, horizon and caps. Independently check the counterpart. Report differences relative to that specific alternative. If none verifies, mark the comparison unresolved. A separate valid proof of a threatened breach can support protection. A failed trial alone cannot. Do not claim a unique cause, global savings or additional authority.
+
+Group related periods around the same evidenced purpose or linked sequence before testing relevance. Preserve constituent times and overlapping purposes. Measure a shared effect once using a common comparison or keep non-additive estimates separate. Record plan and evidence references, activity type, start and end, energy and measurement side, purpose, forecast or policy basis, comparison scope, confidence or limitation and quantifiable effects with units. Distinguish a measured event, a verified comparison and an unconfirmed hypothesis. Keep underlying evidence for calibration.
+
+For the [activity timeline](FRONTEND.md#strategic-ess-timeline), apply these provisional inclusive display tests to supported groups. Financial-only benefit must round to at least €0.01. Additional PV utilization of at least 0.1 kWh or quarter demand reduction of at least 0.1 kW qualifies independently. Use actual quarter energy differences divided by 0.25 h. Meaningful recovery from a measured deficit or demonstrated protection against an authority violation qualifies independently even at zero cash benefit. Preserve smaller effects in detail. Display rules never influence dispatch or authority.
+
+Keep optional explanations separate from planning and admission unless sharing work brings a demonstrated advantage. Reuse already available results without delaying admission. Bound extra comparisons by time and count, record effort and omissions, and yield to new requests. Never overlap solver processes, extend the request, or restart the planner idle clock for diagnostics. A missing, interrupted, late or inconclusive explanation cannot change a plan or invalidate admission. Attach results only to their matching revision. Distinguish pending or incomplete coverage from a completed review finding no relevant activity.

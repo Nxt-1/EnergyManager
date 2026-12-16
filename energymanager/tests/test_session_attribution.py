@@ -10,7 +10,7 @@ from energymanager.domain import Goal
 from energymanager.forecasts import apply_requirements
 from energymanager.planner import Planner
 from energymanager.session_attribution import attribute_ev_sessions
-from test_first_slice import tiny
+from test_first_slice import tiny,week
 
 
 def goal(identity, index, energy, kind="trip"):
@@ -60,6 +60,7 @@ def fixture(charges, goals, initial=0):
             flows["pv_ev"].append(0)
             flows["solar_dis_ev"].append(0)
             flows["ev_energy"].append(flows["ev_energy"][-1] + charge - intervals[t].withdrawal_kwh)
+    flows["ev_kw"]=flows.pop("grid_ev")
     return s, flows, sessions
 
 
@@ -81,8 +82,7 @@ def test_eight_kwh_is_assigned_to_two_actual_trips_not_every_later_goal(from_gri
     goals = [goal("first", 1, 6), goal("second", 3, 2), goal("later", 5, 8, "daily")]
     s, flows, sessions = fixture([8, 0, 0, 0, 0, 0], goals)
     if from_grid_stock:
-        flows["grid_dis_ev"] = flows["grid_ev"]
-        flows["grid_ev"] = [0] * len(flows["grid_dis_ev"])
+        flows["ev_import_kw"] = [0] * len(flows["ev_kw"])
     original = deepcopy(flows)
     attribute_ev_sessions(s, flows, sessions)
     assert rows(sessions[0], "driving") == pytest.approx({"first": 6, "second": 2})
@@ -189,7 +189,7 @@ def test_real_planner_attaches_conserved_explanations_without_repeated_later_goa
         Goal("first", "SYNTHETIC first target", s.observation.at + timedelta(hours=1), 45),
         Goal("later", "SYNTHETIC repeated target", s.intervals[-1].end, 45, "daily"),
     )
-    result = Planner().plan(replace(s, goals=goals))
+    result = Planner().plan(week(replace(s, goals=goals)))
     assert result["valid"], result
     sessions = [item for item in result["sessions"] if item["resource"] == "ev"]
     assert sessions

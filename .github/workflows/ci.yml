@@ -137,13 +137,8 @@ jobs:
       - name: Build Python package
         run: python -m build --no-isolation energymanager
 
-      - name: Build container
-        run: |
-          docker build \
-            --build-arg BUILD_VERSION=ci \
-            --build-arg BUILD_ARCH=amd64 \
-            --tag energymanager:ci \
-            energymanager
+      - name: Build and verify the release Dockerfile without publication
+        run: bash energymanager/tools/verify_image.sh
 
   fixtures:
     needs: plan

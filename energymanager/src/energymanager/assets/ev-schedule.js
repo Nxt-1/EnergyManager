@@ -129,11 +129,11 @@ export function evSchedule(state) {
 }
 
 function goalStatus(goal, progressUsable) {
-  if (goal.status === 'manual_reference_required') return 'Manual reference covers another goal';
-  if (goal.status === 'unknown_return_state') return 'Return SoC unknown';
+  if (goal.status === 'reference_required') return 'Manual reference covers another goal';
+  if (goal.status === 'unknown') return 'Return SoC unknown';
   if (goal.status === 'progress_unavailable') return progressUsable ? 'Awaiting recalculation' : 'Progress unavailable';
   if (goal.shortfall_kwh > 0.001) return `${number(goal.shortfall_kwh)} kWh shortfall`;
-  if (goal.status === 'scheduled') return 'Scheduled';
+  if (goal.status === 'met') return 'Scheduled';
   return 'Awaiting plan';
 }
 

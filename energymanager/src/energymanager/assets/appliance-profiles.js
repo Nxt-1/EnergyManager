@@ -351,12 +351,10 @@ export class ApplianceProfilesPage {
     const warning=this.root.querySelector('[data-managed-warning]');
     warning.textContent=(!known?'No usable reviewed profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+(managed.error || '');
     const panel=this.root.querySelector('[data-managed-state]');
-    const conflict=run?.conflict;
-    const choice=(key,label)=>conflict?.[key]?`<button type="button" data-profile-command="run-choose" data-choice="${key}" data-proposal="${escapeHTML(conflict.proposal_id)}">${escapeHTML(label)} · ${this.managedTime(conflict[key].estimated_finish)} · ${decimal(conflict[key].peak_kw*1000,0)} W · estimated bill €${decimal(conflict[key].predicted_bill_eur)}</button>`:'';
     const markup=run?`<p><strong>${escapeHTML(programLabel(run.phase))}</strong> · ${escapeHTML(programLabel(run.program))} · latest finish ${this.managedTime(run.deadline)}</p>
       <p>${run.planned_start?'Planned start: '+this.managedTime(run.planned_start):''}${run.estimated_finish?' · estimated finish: '+this.managedTime(run.estimated_finish):''}</p>
       ${run.blocked?`<p class="notice">${escapeHTML(run.blocked)}</p>`:''}
-      ${conflict?`<p class="notice">This request needs a timing/peak choice. It remains queued. ${escapeHTML(managed.notification || '')}</p><div class="actions">${choice('later','Finish later within current allowance')}${choice('on_time','Approve the shown peak for an on-time finish')}</div><p>Edit the deadline above or cancel this queued run.</p>`:''}`:'';
+      `:'';
     if(this.managedMarkup!==markup){panel.innerHTML=markup;this.managedMarkup=markup;}
   }
 
@@ -557,7 +555,6 @@ export class ApplianceProfilesPage {
         action=managed.run?.phase==='queued'?'edit':'ready';
         Object.assign(body,{program,deadline:this.deadlinePicker.value,accept_asap:this.readyPreview?.asap===true});
       }
-      if(action==='choose')Object.assign(body,{choice:button.dataset.choice,proposal_id:button.dataset.proposal,approved:button.dataset.choice==='on_time'});
       await this.api(`profiles/run-${action}`,'POST',body);await this.refresh();
       if(action==='ready' || action==='edit')await this.previewReady();
       return;

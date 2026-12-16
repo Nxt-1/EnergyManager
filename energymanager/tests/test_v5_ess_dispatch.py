@@ -9,27 +9,11 @@ import pytest
 from energymanager.adapters import HomeAssistantAdapter
 from energymanager.control import FastControl
 from energymanager.ess_reserve import EssReserve
-from energymanager.domain import Capabilities, Snapshot, json_data
+from energymanager.domain import Capabilities, json_data
 from energymanager.live_peak import DirectPeak
 from energymanager.measurements import MeasurementOptions
-from energymanager.optimization import JointModel
-from energymanager.validation import validate
 from test_first_slice import tiny
 from test_publication_closed_loop import result_for, scheduled_flows
-
-
-def test_measured_stock_below_automatic_and_true_limits_is_a_valid_initial_state():
-    snapshot = tiny(hours=.25)
-    c = replace(snapshot.capabilities, ess_automatic_soc_percent=20, ess_lower_soc_percent=5)
-    for percent in (0., 3., 10., 20.):
-        low = replace(snapshot, capabilities=c, observation=replace(
-            snapshot.observation, ess_kwh=percent / 100 * c.ess_capacity_kwh, ess_grid_kwh=0.))
-        restored = Snapshot.from_dict(json_data(low))
-        assert restored.digest == low.digest and restored.observation.ess_kwh == low.observation.ess_kwh
-        result = JointModel(low).run(3.)
-        assert result["feasible"]
-        assert validate(low, result["flows"]) == []
-        assert sum(result["flows"]["solar_dis_house"]) == 0.
 
 
 def test_idle_and_measured_allowance_across_replan_with_unchanged_power():
@@ -42,7 +26,9 @@ def test_idle_and_measured_allowance_across_replan_with_unchanged_power():
     assert control.tick(o, at, plan, 1).ess_kw == 0.
     slot = plan["intervals"][0]
     interval_seconds = (snapshot.intervals[0].end - at).total_seconds()
-    plan["flows"]["solar_dis_house"][0] = .5
+    from energymanager.ess_delivery import windows
+    plan["flows"]["ess_kw"][0] = .5
+    plan["windows"]=windows(plan["intervals"],plan["flows"])
     assert control.tick(o, at, plan, 2).ess_kw == pytest.approx(1.5)
     measured = replace(o, ess_power_kw=1.5)
     control.tick(measured, at, plan, 2)
@@ -180,6 +166,7 @@ def test_a_planned_high_quarter_keeps_its_authorized_target_during_a_p1_spike():
     control = FastControl(c, s.policy)
     at = s.observation.at + timedelta(minutes=14)
     o = replace(s.observation, at=at, ess_kwh=c.ess_automatic_kwh, ev_power_kw=2.3)
+    plan["grants"]=[dict(members=["ev"],expiry=s.intervals[-1].end.isoformat(),caps=[(s.observation.at.isoformat(),.95)])]
     direct = DirectPeak(3.8, 3.8 * 14 / 60, 2.5, 0., o.ess_kwh, 0., True)
     command = control.tick(o, at, plan, 1, direct=direct, require_direct=True)
     assert command.ess_kw == 0.

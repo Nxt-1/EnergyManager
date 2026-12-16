@@ -34,7 +34,7 @@ def test_schedule_requirements_exist_before_a_plan_and_follow_current_journeys(t
     application.store.close()
 
 
-def test_calendar_retains_morning_approval_and_does_not_persist_generated_goals(tmp_path):
+def test_calendar_ignores_legacy_morning_approval_and_does_not_persist_generated_goals(tmp_path):
     snapshot = tiny()
     application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=snapshot, policy=snapshot.policy)
     application.now = lambda: datetime(2026, 10, 24, 10, tzinfo=UTC)
@@ -42,7 +42,7 @@ def test_calendar_retains_morning_approval_and_does_not_persist_generated_goals(
     morning = application.state()["schedule_goals"][0]
     approved = {**morning, "approval_state": "granted", "approved_peak_kw": 5, "approval_revision": 1}
     application.store.put("daily_approvals", {morning["id"]: approved})
-    assert application.state()["schedule_goals"][0] == approved
+    assert application.state()["schedule_goals"][0] == morning
     assert application.goals == ()
     assert application.store.get("goals") is None
     application.store.close()

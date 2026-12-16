@@ -1072,7 +1072,8 @@ async def test_fresh_goal_completion_or_disconnect_during_await_blocks_old_start
     command, observation = await f.tick(amps=0)
     f.refresh(30)
     observation = replace(observation, at=f.at)
-    owner = SimpleNamespace(observation=observation, now=lambda: f.at, policy=Policy())
+    owner = SimpleNamespace(observation=observation, now=lambda: f.at, policy=Policy(),
+                            accepted=None, control_permissions=lambda at:(True,True,True))
     f.actuator.ev_guard = lambda target: Application.ev_command_usable(owner, target)
     command = replace(command, at=f.at, current_a=8, ev_kw=1.84, target_kwh=31.)
     original = f.service

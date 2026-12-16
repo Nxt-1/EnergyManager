@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from .control import GuardedActuator
 from .domain import Snapshot, encode, json_data
 from .publication import check_execution_context
-from .validation import validate
+
 from .store import StorageUnavailable
 
 if TYPE_CHECKING:
@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 class PlanRecovery:
     """One startup candidate; a live invalidation can never reactivate it later."""
 
-    FORMAT = 1
+    FORMAT = 6
 
     def __init__(self, application: Application) -> None:
         self.app = application
@@ -64,8 +64,7 @@ class PlanRecovery:
 
     def requirements_identity(self) -> str:
         requirements = {"goals": sorted(json_data(self.app.goals), key=lambda g: g["id"]),
-                        "daily_approvals": self.app.store.get("daily_approvals", {}),
-                        "peak_permissions": self.app.store.get("peak_permissions", {})}
+                        "v6_answer":self.app.store.get("v6.answer")}
         profiles = self.app.appliance_profiles
         if profiles.bosch.enabled:
             run = self.app.appliance_runs.run
@@ -120,14 +119,10 @@ class PlanRecovery:
         check_execution_context(original, source, self.plan)
         if source.execution is None:
             raise ValueError("Saved plan lacks the current EV execution protocol. A fresh plan is required.")
-        joint = self.plan.get("planning_model") == "v5_joint"
-        if joint or self.plan.get("planning_route"):
-            activation = self.plan.get("activation") or {}
-            if not (activation.get("candidate_id") and activation.get("request_id")
-                    and activation.get("authorized_at") == self.plan["admission"].get("at")):
-                raise ValueError("Saved plan lacks explicit application activation authority")
-        if validate(source, self.plan["flows"], self.plan.get("service"), joint_routes=joint, exact_ev=joint):
-            raise ValueError("Saved plan failed source validation. A fresh plan is required.")
+        activation=self.plan.get("activation") or {}
+        if not (activation.get("candidate_id") and activation.get("request_id")==self.plan["request_id"]
+                and activation.get("authorized_at")==self.plan["admission"]["at"]):
+            raise ValueError("Missing V6 activation authority")
         return source
 
     def attempt(self) -> bool:
@@ -184,6 +179,10 @@ class PlanRecovery:
             for key in ("id", "revision", "program", "started_at", "recording_ids"):
                 if (current_appliance or {}).get(key) != (previous_appliance or {}).get(key):
                     raise ValueError("Dishwasher execution or profile changed; a new shared plan is required")
+            if self.plan.get("grants"):
+                raise ValueError("Conditional service requires fresh residual certification")
+            if ((o.ev_progress or {}).get("manual") or {}).get("id") != ((source.observation.ev_progress or {}).get("manual") or {}).get("id"):
+                raise ValueError("Manual reference changed")
             # Restore runtime context, never the archived calculation or its original flows.
             runtime = replace(source, observation=o, revision=app.revision, policy=app.policy)
         except StorageUnavailable as exc:
@@ -195,7 +194,7 @@ class PlanRecovery:
         app.snapshot = runtime
         app.ev_valid = o.connected and o.ev_state_known
         app.ess_valid = app.conditional_valid = True
-        command = app.controller.tick(o, at, self.plan, app.revision, app.ev_valid, app.ess_valid, app.conditional_valid)
+        command = app.controller.tick(o, at, self.plan, app.revision, *app.control_permissions(at))
         app.current_command = command
         # Forecast command continuity from the recovered request, never the startup dry-run zero.
         held = command if command.phases == o.ev_phases else replace(command, ev_kw=0, current_a=0, phases=o.ev_phases)

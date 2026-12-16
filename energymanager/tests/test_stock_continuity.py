@@ -102,7 +102,7 @@ async def test_correction_to_endpoint_stops_and_a_later_lower_reference_cannot_r
         assert command.current_a==0 and not command.prepare_phase
     assert app.controller.ev_task['completed']
     snapshot=app.build_snapshot()
-    assert snapshot.execution['running_task'] is None
+    assert 'running_task' not in snapshot.execution
     assert not any(item['power_kw'] for item in snapshot.execution['commitments'])
     assert any(c[2].get('option')=='1' and c[2]['entity_id']==fixture.actuators['force'] for c in fixture.calls)
     app.store.close()

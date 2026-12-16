@@ -28,6 +28,7 @@ async def managed(bosch):
     app.policy=Policy(control_enabled=True)
     app.revision=1
     app.accepted=None
+    app.start_permitted=lambda run,at:True  # manager tests isolate device eligibility
     app.house_mismatch_since=None
     app.observation=replace(tiny().observation,at=app.now(),quality="measured")
     app.requests=[]
@@ -103,10 +104,11 @@ async def test_scheduled_start_is_one_attempt_and_restart_waits_for_feedback(man
     app.ha.set("operation","finished")
     app.now=lambda:before+timedelta(seconds=40)
     await app.appliance_profiles.bosch.poll()
-    assert restored.run["phase"]=="finished" and restored.peak_limit() is None
+    assert restored.run["phase"]=="finished"
 
 
-async def test_default_v5_bosch_start_reaches_the_fake_home_connect_service(managed):
+@pytest.mark.parametrize("churn",[False,True])
+async def test_default_v6_bosch_start_reaches_the_fake_home_connect_service(managed,churn):
     manager = managed
     app = manager.app
     await ready(manager)
@@ -118,8 +120,14 @@ async def test_default_v5_bosch_start_reaches_the_fake_home_connect_service(mana
                        appliance=manager.context())
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()},
                                 carry_ev_acknowledgements=True)
-    plan = Planner().plan_default(snapshot)
-    assert plan["valid"] and plan["planning_route"] == "v5_ordinary"
+    import asyncio
+    from test_first_slice import week
+    snapshot=week(snapshot)
+    if churn:
+        from energymanager.domain import Goal
+        snapshot=replace(snapshot,goals=(Goal("shared","SYNTHETIC",at+timedelta(hours=1),42.),))
+    plan=await asyncio.to_thread(Planner().plan,snapshot)
+    assert plan["valid"] and plan["format"]==6
     accepted, errors = admit(snapshot, plan, snapshot.observation, at)
     assert not errors
     app.accepted = accepted
@@ -127,10 +135,67 @@ async def test_default_v5_bosch_start_reaches_the_fake_home_connect_service(mana
     planned_start = instant(manager.run["planned_start"])
     app.now = lambda: planned_start
     app.observation = replace(app.observation, at=planned_start)
+    if churn:
+        # Exercise the application guard with real mapped schedules and
+        # synthetic loss of a prior permission at the device send boundary.
+        from energymanager.service import Application
+        from energymanager.control import FastControl
+        app.controller=FastControl(snapshot.capabilities,snapshot.policy)
+        app.policy=replace(snapshot.policy,control_enabled=True)
+        app.ev_valid=app.ess_valid=app.conditional_valid=True
+        app.revoked_members=set()
+        app.grant_revision=app.live_residual=None
+        app.pending_decision={}
+        app.observation_times=lambda:None
+        app.start_permitted=Application.start_permitted.__get__(app)
+        app.applicable_grants=Application.applicable_grants.__get__(app)
+        app.control_permissions=Application.control_permissions.__get__(app)
+        assert not app.start_permitted(manager.run,planned_start)
+        q=planned_start.replace(minute=planned_start.minute//15*15,second=0,microsecond=0)
+        accepted.update(activation=dict(request_id="synthetic"),grants=[
+            dict(revision=app.revision,expiry=planned_start,members=["ev"],caps=[(q,1.3)])])
+        assert max(accepted["flows"]["ev_kw"])>0
+        app.observation=replace(app.observation,quarter_import_kwh=1.)
+        assert not app.start_permitted(manager.run,planned_start)
+        app.observation=replace(app.observation,quarter_import_kwh=0.,monthly_peak_kw=6.)
+        assert not app.applicable_grants(planned_start)
+        assert app.start_permitted(manager.run,planned_start)
     await app.appliance_profiles.bosch.poll()
     assert manager.run["phase"] == "starting"
     assert len(app.ha.calls) == 1
     assert manager.run.get("started_at") is None
+    app.ha.set("operation", "run")
+    started = planned_start + timedelta(seconds=1)
+    app.now = lambda: started
+    await app.appliance_profiles.bosch.poll()
+    assert manager.run["phase"] == "running"
+    actual = instant(manager.run["started_at"])
+    app.now = lambda: started + timedelta(seconds=5)
+    app.observation = replace(app.observation, at=app.now())
+    restored = ApplianceRuns(app)
+    app.appliance_runs = restored
+    await app.appliance_profiles.bosch.poll()
+    context = restored.context()
+    assert instant(context["started_at"]) == actual
+    from energymanager.domain import Interval
+    s2 = replace(base, observation=app.observation, forecast_at=app.now(), revision=app.revision,
+                 intervals=(Interval(app.now(), app.now()+timedelta(days=7), .4, 0., 0.),), appliance=context)
+    if churn:
+        s2=replace(s2,goals=snapshot.goals)
+    s2 = freeze_execution(s2, None, {"phase": 1})
+    replacement = await asyncio.to_thread(Planner().plan,s2)
+    assert replacement["valid"]
+    accepted2, errors = admit(s2, replacement, app.observation, app.now(), previous_plan=accepted)
+    assert not errors
+    assert instant(accepted2["appliance"]["planned_start"]) == actual
+    app.accepted = accepted2
+    restored.accepted(accepted2)
+    end = actual + timedelta(seconds=context["curve_seconds"])
+    assert instant(accepted2["appliance"]["accounting_end"]) == end
+    app.now = lambda: end
+    app.ha.set("operation", "finished")
+    await app.appliance_profiles.bosch.poll()
+    assert restored.run["phase"] == "finished" and len(app.ha.calls)==1
 
 
 async def test_door_reopening_retains_request_and_closing_replans_without_new_ready(managed):
@@ -193,13 +258,10 @@ async def test_peak_choice_is_explicit_and_scoped_to_the_displayed_run_proposal(
               "on_time":{"peak_kw":6,"estimated_finish":run["deadline"]},
               "later":{"peak_kw":4,"estimated_finish":(managed.app.now()+timedelta(hours=2)).isoformat()}}
     managed.accepted({"appliance_conflict":proposal})
-    with pytest.raises(ValueError,match="available"):
-        await managed.action("choose",{"revision":managed.saved["revision"],"choice":"on_time","approved":True,"proposal_id":"old"})
-    with pytest.raises(ValueError,match="approval"):
-        await managed.action("choose",{"revision":managed.saved["revision"],"choice":"on_time","proposal_id":proposal["proposal_id"]})
-    await managed.action("choose",{"revision":managed.saved["revision"],"choice":"on_time","proposal_id":proposal["proposal_id"],"approved":True})
-    assert managed.run["approved_peak_kw"]==6 and managed.run["conflict"] is None
-    assert managed.peak_limit() is None  # A queued approval never raises live EV/ESS permission.
+    for identity in ("old",proposal["proposal_id"]):
+        with pytest.raises(ValueError,match="shared decision"):
+            await managed.action("choose",{"revision":managed.saved["revision"],"choice":"on_time","approved":True,"proposal_id":identity})
+    assert not managed.run.get("approved_peak_kw")
 
 
 async def test_standby_is_counted_once_and_missing_measurements_do_not_establish_idle(managed):
@@ -239,21 +301,20 @@ async def test_ready_rechecks_revision_after_fresh_ha_reads(managed):
     assert managed.run is None and app.ha.calls == []
 
 
-async def test_conflict_notifies_and_original_feasibility_resumes_without_another_ready(managed):
+async def test_legacy_proposal_confers_no_start_and_original_feasibility_resumes_without_another_ready(managed):
     app = managed.app
     await ready(managed)
     run = managed.run
     managed.accepted({"appliance_conflict": {"id": run["id"], "revision": run["revision"],
                                             "proposal_id": "SYNTHETIC-no-choice", "later": None, "on_time": None}})
     await app.appliance_profiles.bosch.poll()
-    assert len(app.notices) == 1 and app.ha.calls == []
+    assert not app.notices and app.ha.calls==[]
     await app.appliance_profiles.bosch.poll()
-    assert len(app.notices) == 1
+    assert not app.notices  # only the shared decision service may offer options
     accept(managed)
     assert run["conflict"] is None
     await app.appliance_profiles.bosch.poll()
     assert run["phase"] == "starting" and len(app.ha.calls) == 1
-
 
 
 async def test_editing_a_queued_deadline_clears_the_previous_plan_estimate(managed):
@@ -265,13 +326,11 @@ async def test_editing_a_queued_deadline_clears_the_previous_plan_estimate(manag
     assert managed.run["estimated_finish"] is None and managed.run["plan_id"] is None
 
 
-
 @pytest.mark.parametrize("deadline", [None, 0, {}, "2026-11-02T18:00"])
 async def test_preview_requires_a_real_deadline_with_explicit_offset(managed, deadline):
     with pytest.raises(ValueError, match="timezone"):
         await managed.preview({"program": ECO, "deadline": deadline})
     assert managed.run is None and managed.app.ha.calls == []
-
 
 
 async def test_same_identity_trim_replans_the_queued_run_without_mutating_frozen_evidence(managed):

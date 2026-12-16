@@ -1,5 +1,7 @@
 # Diagnostics
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 Requirement: ARCH-030
 
 The shared browser Diagnostics view provides planning dataset coverage and export. Read [Persistence](PERSISTENCE.md) when changing the source or capture consistency, [Planning](PLANNING.md) for decisions, and [Frontend](FRONTEND.md) for shared presentation.
@@ -21,6 +23,14 @@ Use a disk-streamed ZIP with UTF-8 JSON/JSONL. Selection is a half-open UTC inte
 - Include labelled boundary context: latest applicable pre-start accepted decision, latest observation/measurement, context-changing goals/permissions/execution events and referenced predecessors. Report absence of valid context. Preserve stable ordering and identity, including same-timestamp ties.
 
 Export represents evidence with explicit gaps and unavailable initial context. Counterfactual replay requires separate checks. Do not fabricate missing historical measurements/forecasts or force stocks and peaks from actual history into alternative scheduling.
+
+### Planning evidence
+
+For selected decisions retain the [candidate evidence](OPTIMIZATION_MODEL.md#candidate-evidence) and [activation links](PERSISTENCE.md#decision-evidence-and-activation) within the export allowlist. Include effective differences and identities, variable-duration commands, physical events and publication mapping, applicable service and priority proofs, consent and certificate lifecycle, manual limits, quarter prefixes, measured handover and remaining allowances, validation, reasons and comparison components. Distinguish forecast, command, acknowledgement and measurement. Preserve missing context explicitly, including absent links and unavailable or incompatible protocols.
+
+Distinguish internal trial summaries from rejected decisions, expired or superseded results, staged candidates, actual activation and recovery. Link incident, retry, escalation and resolution outcomes without unrelated notification content. Report any evidence excluded for privacy, format or size within the existing limits. Never alter digest-bearing bytes to imply complete replay.
+
+Export available [strategic ESS evidence](ESS.md#strategic-activity-evidence) under its own revision, including grouping, unrounded effects, confidence, omissions and effort. Mark missing or interrupted coverage. Do not trigger comparisons on export or wait for optional results at staging, admission or activation. Preserve the accepted result unchanged when explanations arrive later.
 
 ## Capture, access and limits
 

@@ -1,14 +1,12 @@
 """Synthetic rejection recovery and phone notices; no installation endpoint is used."""
 
 import asyncio
-from copy import deepcopy
 
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.service import Application
-from energymanager.planner import Planner
 from energymanager.publication import admit
 from energymanager.store import Store
-from test_first_slice import tiny
+from test_first_slice import tiny,week
 
 
 class FakePhone:
@@ -86,26 +84,16 @@ async def test_real_permission_proposals_get_materially_deduplicated_phone_notic
     app = Application(store, snapshot=tiny())
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
-    issue = {"goal_id": "synthetic-morning", "revision": 1, "state": "pending",
-             "proposed_peak_kw": 6.1, "shortfall_kwh": 1, "text": "SYNTHETIC proven diagnostic"}
-    store.put("issues", {"synthetic-morning:1": issue})
-    await app.notify_permission_issues()
-    await app.notify_permission_issues()
-    assert len(phone.calls) == 1 and "6100 W" in phone.calls[0][2]["message"]
-    assert store.get("issues")["synthetic-morning:1"]["notification"] == "delivered"
-    store.put("issues", {"synthetic-morning:1": {**issue, "proposed_peak_kw": 6.104}})
-    await app.notify_permission_issues()
-    assert len(phone.calls) == 1
-    store.put("issues", {"synthetic-morning:1": {**issue, "proposed_peak_kw": 6.4}})
-    await app.notify_permission_issues()
-    assert len(phone.calls) == 2
+    app.now=lambda: app.observation.at
+    for limit in (6.1,6.1,6.4):
+        offer=dict(id=str(limit),members=["ev"],state="review",limit_kw=limit,expiry=app.snapshot.intervals[-1].end.isoformat())
+        await app.publish_choices(app.snapshot,dict(proposal=offer,id=str(limit)))
+    assert len(phone.calls)==2 and "6100 W" in phone.calls[0][2]["message"]
     store.close()
 
 
 async def test_publication_loop_recovers_once_and_clears_attention_without_phone_alert(tmp_path, monkeypatch):
-    s = tiny(planning_budget_seconds=3)
-    valid = Planner().plan(s)
-    assert valid["valid"]
+    s=week(tiny(planning_budget_seconds=6))
     store = Store(tmp_path / "synthetic.sqlite")
     app = Application(store, snapshot=s, policy=s.policy)
     phone = FakePhone()
@@ -116,7 +104,7 @@ async def test_publication_loop_recovers_once_and_clears_attention_without_phone
 
     async def calculate(snapshot, request_id, deadline):
         attempts.append(len(attempts))
-        return {**deepcopy(valid), "id": f"synthetic-{len(attempts)}"}
+        return await app.engine.calculate(snapshot,request_id,deadline,lambda _:None)
 
     def reconcile(snapshot, result, observation, at, **kwargs):
         if len(attempts) == 1:
@@ -130,10 +118,10 @@ async def test_publication_loop_recovers_once_and_clears_attention_without_phone
     monkeypatch.setattr("energymanager.service.admit", reconcile)
     monkeypatch.setattr(app, "notify_permission_issues", accepted)
     app.requested.set()
-    await asyncio.wait_for(app.planning_loop(), 5)
+    await asyncio.wait_for(app.planning_loop(), 15)
     assert len(attempts) == 2 and app.status == "ready"
-    assert app.accepted["id"] == "synthetic-2"
+    assert app.accepted["request_id"] == app.planning_request_id
     assert store.get("planning_issue") is None
     assert not phone.calls
-    assert {row["disposition"] for row in store.decisions()} == {"accepted", "rejected"}
+    assert {row["disposition"] for row in store.decisions()} >= {"accepted", "rejected"}
     store.close()

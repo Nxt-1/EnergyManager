@@ -6,7 +6,16 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from .domain import Snapshot, instant
+from .domain import Capabilities, Interval, Observation, Snapshot, instant
+
+
+@dataclass(frozen=True, slots=True)
+class ExecutionTimeline:
+    """Only the physical inputs needed for replay at actual command instants."""
+    capabilities: Capabilities
+    observation: Observation
+    execution: dict[str, Any]
+    intervals: tuple[Interval, ...]
 
 
 # Mandatory limits applied by the live sequencer.
@@ -25,7 +34,7 @@ PHASE_SWITCH_SECONDS = STOP_CONFIRM_SECONDS + PHASE_STOP_SECONDS + SELECTOR_READ
 CURRENT_EXECUTION_PROTOCOL = 3
 
 
-def execution_protocol(snapshot: Snapshot) -> int:
+def execution_protocol(snapshot: Snapshot | ExecutionTimeline) -> int:
     if snapshot.execution is None:
         return 0
     require_current_execution(snapshot.execution)
@@ -70,15 +79,19 @@ class EVPhaseClock:
     held_phase: int = 0
     held_after: float = 0.
 
-    def advance(self, mode: int, seconds: float) -> tuple[EVPhaseClock, float]:
+    def advance(self, mode: int, seconds: float, *,
+                contacts: list[tuple[str, float]] | None = None) -> tuple[EVPhaseClock, float]:
         """Return the next clock and time before the requested mode can deliver."""
         if self.held_after:
             prefix = min(seconds, self.held_after)
-            clock, _ = replace(self, held_after=0.).advance(self.held_phase, prefix)
+            clock, _ = replace(self, held_after=0.).advance(self.held_phase, prefix, contacts=contacts)
             if prefix == seconds:
                 return replace(clock, held_after=self.held_after - prefix,
                                held_phase=self.held_phase if prefix < self.held_after else 0), prefix
-            clock, wait = replace(clock, held_phase=0).advance(mode, seconds - prefix)
+            tail: list[tuple[str, float]] | None = [] if contacts is not None else None
+            clock, wait = replace(clock, held_phase=0).advance(mode, seconds - prefix, contacts=tail)
+            if contacts is not None and tail:
+                contacts.extend((key, prefix + value) for key, value in tail)
             return clock, prefix + wait
 
         phase, selector, selector_after = self.phase, self.selector, self.selector_after
@@ -108,6 +121,23 @@ class EVPhaseClock:
                 delivery = start + (PHASE_START_DELIVERY_SECONDS if selector else SAME_PHASE_START_DELIVERY_SECONDS)
         elif queued and not six_ready and not six_write and max(stop, self.current_after) < seconds:
             six_write = max(stop, self.current_after) + CURRENT_READBACK_SECONDS
+
+        if contacts is not None:
+            # Forecast contacts use this same transition's state. An unsent write at
+            # the right endpoint belongs to the next target, a due response does not.
+            for name, delay in (("stop_confirmed", stop), ("current_readback", self.current_after),
+                                ("selector_ready", selector_after), ("six_amp_ready", six_write),
+                                ("restart_settled", settle)):
+                if 0 < delay <= seconds:
+                    contacts.append((name, delay))
+            if queued and select_after < seconds:
+                contacts.append(("select", select_after))
+                if select_after + SELECTOR_READY_SECONDS <= seconds:
+                    contacts.append(("selector_ready", select_after + SELECTOR_READY_SECONDS))
+            if mode and not started and start < seconds:
+                contacts.append(("start", start))
+            if mode and 0 < delivery <= seconds:
+                contacts.append(("delivery_ready", delivery))
 
         if selector and selector_after <= seconds:
             phase, selector, selector_after = selector, 0, 0.
@@ -139,7 +169,7 @@ class EVPhaseClock:
         ), delivery
 
 
-def observed_ev_phase_clock(snapshot: Snapshot, charger: dict[str, Any]) -> EVPhaseClock:
+def observed_ev_phase_clock(snapshot: Snapshot | ExecutionTimeline, charger: dict[str, Any]) -> EVPhaseClock:
     """Interpret one frozen observation without converting elapsed estimates into live evidence."""
     at, observation = snapshot.intervals[0].start, snapshot.observation
     phase = int(charger.get("acknowledged_phase", charger.get("phase", observation.ev_phases)))
@@ -179,7 +209,7 @@ def observed_ev_phase_clock(snapshot: Snapshot, charger: dict[str, Any]) -> EVPh
     return clock
 
 
-def initial_ev_phase_clock(snapshot: Snapshot) -> EVPhaseClock:
+def initial_ev_phase_clock(snapshot: Snapshot | ExecutionTimeline) -> EVPhaseClock:
     execution_protocol(snapshot)
     execution = snapshot.execution or {}
     clock = observed_ev_phase_clock(snapshot, execution.get("charger") or {})

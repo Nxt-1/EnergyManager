@@ -10,7 +10,7 @@ from typing import Any
 from .domain import Goal, Snapshot, instant
 
 EPSILON = 1e-8
-EV_CHARGING_ROUTES = ("pv_ev", "grid_ev", "solar_dis_ev", "grid_dis_ev")
+EV_CHARGING_ROUTES = ("ev_kw",)
 
 
 @dataclass

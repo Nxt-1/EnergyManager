@@ -112,12 +112,12 @@ function scaleDecimal(value, scale) {
 
 
 export function goalStatus(goal, now) {
-  if (goal.status === 'manual_reference_required') return 'Manual reference required';
+  if (goal.status === 'reference_required') return 'Manual reference required';
   if (goal.kind === 'trip' && Date.parse(goal.deadline) <= Date.parse(now)) {
     return goal.return_at && Date.parse(goal.return_at) > Date.parse(now) ? 'Underway' : 'Awaiting return';
   }
-  return goal.shortfall_kwh > .001 ? 'Shortfall' : goal.status === 'scheduled' ? 'Scheduled' :
-    goal.status === 'unknown_return_state' ? 'Unknown state' :
+  return goal.shortfall_kwh > .001 ? 'Shortfall' : goal.status === 'met' ? 'Scheduled' :
+    goal.status === 'unknown' ? 'Unknown state' :
     goal.status === 'progress_unavailable' ? 'Progress unavailable' : 'Waiting';
 }
 

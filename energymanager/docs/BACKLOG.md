@@ -56,7 +56,7 @@ Review placement and meaning of an ESS minimum reference line in the graphs, inc
 
 ### ARCH-027 — ESS session classification
 
-Define how scheduled sessions exclude routine fast-loop activity. Keep ordinary balancing in power history. No display classification has been selected.
+Keep routine fast-loop activity in power history. The [approved V6 target](specifications/ESS.md#strategic-activity-evidence) defines planned activity classification. Production presentation and validation remain open.
 
 ### EV-A014 — Independent planning progress
 

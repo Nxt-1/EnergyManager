@@ -289,8 +289,8 @@ class Snapshot:
         if not self.intervals:
             raise ValueError("Empty forecast")
         for index, interval in enumerate(self.intervals):
-            if not 0 < interval.hours <= 5 / 60 + 1e-9:
-                raise ValueError("Planning intervals must be at most five minutes")
+            if interval.hours <= 0:
+                raise ValueError("Planning intervals must have positive duration")
             if index and interval.start != self.intervals[index - 1].end:
                 raise ValueError("Forecast must be continuous")
             for value in (interval.house_kw, interval.pv_ac_kw, interval.pv_dc_kw, interval.withdrawal_kwh):
@@ -299,8 +299,6 @@ class Snapshot:
         c, o = self.capabilities, self.observation
         if not 0 <= o.ev_kwh <= c.ev_capacity_kwh or not 0 <= o.ess_kwh <= c.ess_capacity_kwh:
             raise ValueError("Measured battery state outside physical bounds")
-        if not 0 <= o.ess_grid_kwh <= max(0., o.ess_kwh - c.ess_automatic_kwh) + 1e-8:
-            raise ValueError("Invalid ESS provenance ledger")
 
     @property
     def digest(self) -> str:

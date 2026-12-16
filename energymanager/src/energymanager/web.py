@@ -476,6 +476,9 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         headers = {"Cache-Control": "no-store"}
         if request.query.get("download") == "1":
             headers["Content-Disposition"] = 'attachment; filename="energymanager-decision.json"'
+        details=application.store.get("v6.details."+request.match_info["id"])
+        if details:
+            value=dict(value,strategic=details)
         return web.json_response(value, headers=headers)
 
     async def events(request: web.Request) -> web.Response:

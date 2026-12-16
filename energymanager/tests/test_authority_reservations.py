@@ -1,51 +1,11 @@
 from dataclasses import replace
 from datetime import timedelta
 
-import pytest
 
-from energymanager.control import Command, FastControl, GuardedActuator
-from energymanager.domain import Goal, PeakPermission, json_data
-from energymanager.optimization import JointModel
-from energymanager.planner import Planner
+from energymanager.control import Command, GuardedActuator
 from energymanager.service import Application
 from energymanager.store import Store
-from energymanager.validation import validate
 from test_first_slice import tiny
-
-
-def test_fulfilled_goal_cannot_lend_its_approved_peak_to_a_later_goal():
-    s = tiny(hours=0.5, ev=24, house=0.4)
-    fulfilled = Goal(
-        "done",
-        "Already ready",
-        s.intervals[-1].end,
-        40,
-        approved_peak_kw=8,
-        approval_state="granted",
-        approval_revision=1,
-    )
-    later = Goal("later", "Other goal", s.intervals[-1].end, 47)
-    s = replace(s, goals=(fulfilled, later))
-    result = JointModel(s).run(5)
-    assert result["status"] == "Infeasible"
-
-
-def test_ess_can_restore_a_late_required_ev_goal_without_borrowing_a_peak_grant():
-    s = tiny(hours=1, ev=24, house=1, planning_budget_seconds=14)
-    s = replace(
-        s,
-        intervals=tuple(
-            replace(i, available=i.start >= s.observation.at + timedelta(minutes=45)) for i in s.intervals
-        ),
-        goals=(Goal("late", "Late arrival readiness", s.intervals[-1].end, 41.4),),
-    )
-    result = Planner().plan(s)
-    assert result["valid"], result
-    assert result["goals"][0]["shortfall_kwh"] < 1e-5, result["stages"]
-    assert sum(result["flows"]["grid_store"]) > 0
-    assert result["summary"]["peak_kw"] <= 4.0001
-    assert any("restores" in r["text"] for r in result["reasons"])
-    assert not validate(s, result["flows"])
 
 
 def ess_permission_case():
@@ -62,58 +22,6 @@ def ess_permission_case():
         observation=replace(s.observation, at=at, house_kw=3.8, quarter_import_kwh=3.8 / 6),
         intervals=intervals,
     )
-
-
-def test_ess_higher_ceiling_is_a_scoped_request_and_automatic_work_continues(tmp_path):
-    s = ess_permission_case()
-    result = Planner().plan(s)
-    assert result["valid"], result
-    proposals = [p for p in result.get("permission_proposals", []) if p.get("kind") == "ess_peak"]
-    assert proposals, result["stages"]
-    proposal = proposals[0]
-    assert 4 < proposal["proposed_peak_kw"] < 5
-    assert sum(result["flows"]["grid_store"]) > 0
-    store = Store(tmp_path / "permissions.sqlite")
-    app = Application(store, snapshot=s, policy=s.policy)
-    app.update_issues(result)
-    grant = app.approve(proposal["goal_id"], "granted", proposal["proposed_peak_kw"], 1)
-    assert isinstance(grant, PeakPermission)
-    permitted = replace(s, peak_permissions=(grant,))
-    approved = Planner().plan(permitted)
-    assert approved["valid"]
-    assert approved["summary"]["comparison_eur"] < result["summary"]["comparison_eur"] - 0.01
-    assert approved["summary"]["peak_kw"] < result["summary"]["peak_kw"] - 0.01
-    assert not validate(permitted, approved["flows"])
-    assert validate(s, approved["flows"])
-    assert app.build_snapshot().peak_permissions == (grant,)
-    store.close()
-
-
-def test_unallocated_ess_inventory_balances_and_ev_invalidation_releases_only_ev_reserve():
-    s = tiny(hours=1, ess=7, house=1)
-    solved = JointModel(s).run(5)
-    plan = {
-        "id": "reservation",
-        "flows": solved["flows"],
-        "intervals": json_data(s.intervals),
-        "reasons": [],
-        "goals": [],
-        "reservations": [
-            {"solar_ev_kwh": 4, "solar_house_kwh": 0.1, "grid_house_kwh": 0}
-            for _ in range(len(s.intervals) + 1)
-        ],
-    }
-    control = FastControl(s.capabilities, s.policy)
-    held = control.tick(s.observation, s.observation.at, plan, 1)
-    released = control.tick(s.observation, s.observation.at, plan, 2, ev_valid=False)
-    assert held.ess_kw == pytest.approx(1)
-    assert released.ess_kw == pytest.approx(1)
-    # At only four usable kWh the EV reservation blocks household preferences.
-    low = replace(s.observation, ess_kwh=6.8)
-    assert FastControl(s.capabilities, s.policy).tick(low, low.at, plan, 1).ess_kw == 0
-    assert FastControl(s.capabilities, s.policy).tick(
-        low, low.at, plan, 2, ev_valid=False
-    ).ess_kw == pytest.approx(1)
 
 
 async def test_revocation_between_service_writes_blocks_force_start_and_phase_cancel_recovers():
@@ -150,15 +58,16 @@ async def test_revocation_between_service_writes_blocks_force_start_and_phase_ca
     assert actuator.phase == 1
 
 
-def test_rejecting_a_proposed_extension_preserves_an_existing_grant(tmp_path):
-    s = tiny(hours=2)
-    store = Store(tmp_path / "reject.sqlite")
-    app = Application(store, snapshot=s)
-    goal = app.upsert_goal(
-        {"title": "Goal", "deadline": s.intervals[-1].end.isoformat(), "target_soc_percent": 70}
-    )
-    app.approve(goal.id, "granted", 5, 1)
-    rejected = app.approve(goal.id, "rejected", 6, 1)
-    assert rejected.approved_peak_kw == 5 and rejected.approval_state == "granted"
-    assert rejected.rejected_peak_kw == 6
-    store.close()
+async def test_rejecting_a_proposed_extension_preserves_an_existing_grant(tmp_path):
+    from contextlib import closing
+    s=tiny(hours=2)
+    with closing(Store(tmp_path/"reject.sqlite")) as store:
+        app=Application(store,snapshot=s)
+        for limit,state in [(5,"granted"),(6,"rejected")]:
+            offer=dict(id=str(limit),members=["ev"],state="review",limit_kw=limit,expiry=s.intervals[-1].end.isoformat())
+            await app.publish_choices(s,dict(proposal=offer,id=str(limit)))
+            app.approve(str(limit),state,limit,app.revision)
+        answer=store.get("v6.answer")
+        assert answer["state"]=="rejected" and answer["limit_kw"]==6
+        assert answer["grant"]["limit_kw"]==5
+        assert not app.accepted

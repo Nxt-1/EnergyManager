@@ -13,9 +13,10 @@ from typing import Any
 from uuid import uuid4
 
 from . import __version__
-from .control import Actuator, Command, FakeActuator, FastControl, GuardedActuator
+from .control import Actuator, Command, FakeActuator, FastControl, GuardedActuator, required_ev_open
 from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
-from .domain import Goal, Observation, PeakPermission, Policy, Snapshot, daily_goals, instant, json_data
+from .domain import Goal, Observation, Policy, Snapshot, daily_goals, instant, json_data
+from .v6.handover import acknowledged, remaining_waveform, possible_ev
 from .publication import admit, check_execution_context
 from .ev_progress import EVProgress, progress_warning
 from .required_work import capture_required_work, close_required_work, credit_required_work
@@ -25,15 +26,17 @@ from .forecasts import demo_snapshot
 from .store import StorageUnavailable, Store, encode
 from .notifications import Notifications
 from .measured_peaks import MeasuredPeaks
-from .deadline_warnings import DeadlineWarnings, retain_checked_fallback
-from .worker import PlanningWorker, PlanningOverrun, WorkerExited
+from .v6.capture import measurements
+from .v6.decisions import compatible
+from .v6.archive import pack
+from .worker import PlanningOverrun, WorkerExited
 from .hardware import HardwareControl
 from .trip_calendar import TripCalendar
 from .ev_faults import EVFaults
 from .daily_estimates import DailyEstimates
 from .plan_recovery import PlanRecovery
-from .planner import plan_default_snapshot, plan_joint_snapshot
-from .live_peak import DirectPeak
+from .planner import Planner
+from .live_peak import DirectPeak, start_fits
 from .measurements import HousePowerMismatch
 from .graph_history import graph_sources, graph_values
 from .replanning import ReplanningEvidence
@@ -82,20 +85,33 @@ class Application:
         self.demo_plant = DemoPlant(self.snapshot)
         self.current_command: Command | None = None
         self.ev_phase_request: tuple[int, int, int] | None = None
+        self.pending_decision:dict[str,Any]=store.get("v6.pending") or {}
+        if self.pending_decision:
+            self.pending_decision=dict(self.pending_decision,withdrawn=True,prior=None)  # await fresh restart evidence
         self.accepted: dict[str, Any] | None = store.get("accepted")
+        if self.accepted and self.accepted.get("format")!=6:
+            self.accepted=None
         self.ev_valid = False  # Restart must reconcile measured state before using recorded commands.
         self.ess_valid = False
         self.conditional_valid = False
+        self.live_residual: tuple[str,dict[str,Any]] | None = None
+        self.grant_revision: int | None = None
+        self.revoked_members: set[str] = set()
         self.protective_tasks: set[asyncio.Task[None]] = set()
         self.status = "starting"
         self.error: str | None = None
         self.controller = FastControl(self.snapshot.capabilities, self.snapshot.policy, store.get("ev_task"))
+        delivery=store.get("v6.delivery",{})
+        self.controller.ess_delivery.restore(delivery.get("ess",{}))
+        self.controller.ess_export_delivery.restore(delivery.get("export",{}))
         self.saved_ev_task = json_data(self.controller.ev_task)
         reserve_use = store.get("ess_reserve_used_at")
         self.saved_reserve_used_at = reserve_use
         self.controller.ess_reserve.used_at = instant(reserve_use) if reserve_use else None
         self.actuator: Actuator = FakeActuator()
-        self.worker: PlanningWorker | None = None
+        self.engine = Planner()
+        self.worker = self.engine.runtime.worker
+        self.explanation: asyncio.Task[None]|None = None
         self.active_calculation: asyncio.Task[dict[str, Any]] | None = None
         self.calculating_revision: int | None = None
         self.planning_request_id = uuid4().hex
@@ -113,8 +129,6 @@ class Application:
         self.replanning = ReplanningEvidence()
         self.notifications = Notifications(store)
         self.measured_peaks = MeasuredPeaks(self)
-        self.deadline_warnings = DeadlineWarnings(self)
-        self.deadline_activation_key: str | None = None
         self.hardware: HardwareControl | None = None
         self.configuration_error: str | None = None
         self.trips = TripCalendar(self)
@@ -147,7 +161,6 @@ class Application:
         self.daily_estimates.start()
         if self.hardware:
             self.hardware.start()
-        self.worker = PlanningWorker(plan_default_snapshot)
         self.control_task = asyncio.create_task(self.control_loop())
         self.feedback_notifications = asyncio.create_task(self.feedback_notification_loop())
         self.planning = asyncio.create_task(self.planning_loop())
@@ -168,13 +181,14 @@ class Application:
             self.ev_faults.start()
         self.appliance_profiles.start()
         self.measured_peaks.start()
-        self.deadline_warnings.start()
 
     async def close(self) -> None:
         self.shutdown = True
         await self.trips.close()
         await self.measured_peaks.close()
-        await self.deadline_warnings.close()
+        self.engine.runtime.supersede()
+        if self.explanation:
+            await asyncio.gather(self.explanation,return_exceptions=True)
         await self.appliance_profiles.close()
         await self.daily_estimates.close()
         if self.ev_faults:
@@ -229,6 +243,16 @@ class Application:
     def changed(self, kind: str, *, ev: bool = False, ess: bool = False) -> None:
         if kind not in ("hardware_control_enabled", "inputs_ready", "goe_current_limits") and (ev or ess):
             self.plan_recovery.cancel("Startup instructions revoked: " + kind)
+        # Only removal of work can leave an unrelated proof unchanged.
+        # A broader change still requires a fresh certificate.
+        plan = self.accepted or {}
+        if plan.get("grants") and self.revision in (plan["revision"], self.grant_revision):
+            if kind in ("goal_cancelled", "manual_goal_scope_changed", "goals_archived"):
+                self.revoked_members.add("ev")
+                self.grant_revision = self.revision + 1
+            elif kind in ("dishwasher_cancelled", "dishwasher_execution_ended", "dishwasher_completion_observed"):
+                self.revoked_members.add("appliance/" + (plan.get("appliance") or {}).get("id", ""))
+                self.grant_revision = self.revision + 1
         self.revision += 1
         self.invalidate(kind, ev=ev, ess=ess)
         self.request_plan(kind)
@@ -252,11 +276,9 @@ class Application:
         command = self.controller.tick(
             self.observation,
             at,
-            self.accepted,
+            self.control_plan(at),
             self.revision,
-            self.ev_valid,
-            self.ess_valid,
-            self.conditional_valid,
+            *self.control_permissions(at),
         )
         command = replace(command, reason=f"Affected instruction revoked: {reason}")
         self.save_ev_task()
@@ -301,22 +323,11 @@ class Application:
             prepared = replace(
                 self.snapshot, id=uuid4().hex, revision=self.revision, observation=self.observation
             )
-        daily_approvals = self.store.get("daily_approvals", {})
-        goals = tuple(
-            Goal.from_dict(daily_approvals[g.id])
-            if g.id in daily_approvals and daily_approvals[g.id]["revision"] == g.revision
-            else g
-            for g in prepared.goals
-        )
+        native_digest=prepared.digest
         prepared = self.replanning.adjusted(prepared)
         if not self.observation.ev_state_known:
             prepared = replace(prepared, intervals=tuple(replace(i, available=False,
                 withdrawal_kwh=0.0, ev_state_known=False) for i in prepared.intervals))
-        manual = (self.observation.ev_progress or {}).get("manual") or {}
-        if manual.get("enabled"):
-            deadline = instant(manual["goal"]["deadline"])
-            prepared = replace(prepared, intervals=tuple(replace(i, available=False,
-                withdrawal_kwh=0.0, ev_state_known=False) if i.start >= deadline else i for i in prepared.intervals))
         appliance = self.appliance_runs.context()
         if (appliance and isinstance(self.forecast,InstallationForecast)
                 and (self.forecast_data is None or self.forecast_data.get("background_meter") != self.forecast.background.meter)):
@@ -324,43 +335,55 @@ class Application:
         prepared = replace(
             prepared,
             observation=self.observation,
-            goals=goals,
-            peak_permissions=tuple(
-                PeakPermission.from_dict(g) for g in self.store.get("peak_permissions", {}).values()
-            ),
+            peak_permissions=(),
             appliance=appliance,
         )
         at = prepared.intervals[0].start
         charger = (self.actuator.goe_control.planning_state(at, self.observation)
                    if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control
                    else {"phase": self.observation.ev_phases})
-        old = self.accepted if self.ev_valid and self.accepted and "flows" in self.accepted else None
-        if self.controller.ev_task and self.controller.ev_task.get("completed"):
-            old = None  # A completed task cannot reappear as frozen positive delivery after a stock correction.
-        if old and self.controller.deadline_execution.active:
-            old = self.controller.deadline_execution.select(old, self.observation, at, self.ev_valid)
-        reserve = self.controller.ess_reserve.snapshot(at, prepared.observation.ess_kwh,
-                                                       prepared.capabilities.ess_automatic_kwh)
-        v5 = (self.worker is None or self.worker.calculate in (plan_default_snapshot, plan_joint_snapshot))
-        v5 = v5 and not manual.get("enabled")
-        previous_work = self.required_work_reference or {}
-        boundaries = tuple(instant(item["reference_deadline"])
-                           for item in previous_work.get("origins", ())) if v5 else ()
-        if reserve:
-            boundaries += (instant(reserve["solar_wait_until"]),)
-        frozen = freeze_execution(prepared, old, charger, decision_boundaries=boundaries,
-                                  carry_ev_acknowledgements=v5)
-        reference = capture_required_work(frozen, self.required_work_reference)
+        reserve=self.controller.ess_reserve.snapshot(at,self.observation.ess_kwh,prepared.capabilities.ess_automatic_kwh)
+        frozen=freeze_execution(prepared,None,charger,carry_ev_acknowledgements=True)
+        reference=capture_required_work(frozen,self.required_work_reference)
         self.save_required_work(reference)
-        open_reference = reference if reference and "closed_at" not in reference else None
-        if frozen.execution is not None and (open_reference or reserve):
-            execution = dict(frozen.execution)
-            if open_reference:
-                execution["required_work_reference"] = open_reference
-            if reserve:
-                execution["ess_reserve_recovery"] = reserve
-            return replace(frozen, execution=execution)
-        return frozen
+        epoch=str(ha.subscription.epoch) if ha else "offline"
+        prior=self.accepted or {}
+        until=at+timedelta(seconds=self.policy.planning_budget_seconds)
+        expected=[]
+        if prior.get("format")==6:
+            for i,row in enumerate(prior["intervals"]):
+                left,right=max(at,instant(row["start"])),min(until,instant(row["end"]))
+                if right>left:
+                    expected.append(dict(start=left,end=right,ev=prior["flows"]["ev_kw"][i] if self.ev_valid else 0.,
+                        ess=prior["flows"]["ess_kw"][i] if self.ess_valid else 0.))
+        meta=dict(epoch=epoch,version=6,application=True,native_digest=native_digest,readings=measurements(frozen,epoch,ha.inputs.readings if ha else None),
+            measured_ac=json_data([x for x in self.controller.ess_delivery.samples if x.end<=at]),
+            previous_execution=prior.get("execution_id"),
+            prior_end=prior["intervals"][-1]["end"] if prior.get("intervals") else None,
+            prior_commands=prior.get("commands",[]) if self.ev_valid and prior.get("revision")==self.revision else [],
+            prior_run=prior.get("appliance") if prior.get("revision")==self.revision else None,
+            previous=prior.get("id"),expected=json_data(expected),answer=self.store.get("v6.answer"))
+        execution=dict(frozen.execution or {},capture=meta)
+        if reference and "closed_at" not in reference:
+            execution["required_work_reference"]=reference
+        if reserve:
+            execution["ess_reserve_recovery"]=reserve
+        return replace(frozen,execution=execution)
+
+    async def explain_plan(self,identity:str)->None:
+        engine=self.engine
+        req=engine.request
+        out=engine.runtime.latest
+        if req is None or out is None or not out.candidate:
+            return
+        try:
+            response=await engine.runtime.explain(req,out,seconds=req.policy.planning_budget_seconds/6,maximum=8)
+            if identity==(self.accepted or {}).get("id"):
+                self.store.put("v6.details."+identity,pack(response))
+                rows=[{k:v for k,v in row.items() if k!="comparison"} for row in response.get("rows",[]) if row["visible"]]
+                self.store.put("v6.strategic",dict(plan_id=identity,status=response["status"],rows=json_data(rows)))
+        except (ValueError,RuntimeError,StorageUnavailable,TypeError) as err:
+            self.error=str(err)
 
     def save_required_work(self, reference: dict[str, Any] | None) -> None:
         if reference != self.required_work_reference and self.store.save_required_work(reference):
@@ -570,14 +593,10 @@ class Application:
         self.planning_activity.update(state=state, finished_at=self.now())
 
     async def calculate_plan(self, snapshot: Snapshot, request_id: str, deadline: float) -> dict[str, Any]:
-        if self.worker is None:
-            self.worker = PlanningWorker(plan_default_snapshot)
-
         def progress(stage: str) -> None:
             if request_id == self.planning_request_id:
                 self.planning_activity.update(stage=stage)
-
-        return await self.worker.run(json_data(snapshot), progress, deadline=deadline)
+        return await self.engine.calculate(snapshot,request_id,deadline,progress)
 
     async def run_calculation(self, snapshot: Snapshot, deadline: float | None = None) -> dict[str, Any] | None:
         if deadline is None:
@@ -660,10 +679,10 @@ class Application:
                 self.store.event("worker_restarted", {"reason": str(exc)})
                 await self.planning_retry_failed(self.error)
                 await asyncio.sleep(1)
-                if not self.requested.is_set():
+                if not self.requested.is_set() and not self.store.get("planning_issue"):
                     self.request_plan("worker_restarted")
                 continue
-            except (RuntimeError, ValueError, OSError) as exc:
+            except (RuntimeError, ValueError, OSError, TypeError, KeyError) as exc:
                 self.status, self.error = "solver_error", str(exc)
                 self.finish_planning("error")
                 await self.archive_checked_candidate(snapshot, "interrupted_candidate")
@@ -681,16 +700,26 @@ class Application:
                     self.status = "superseded"
                     self.request_plan("superseded")
                 continue
+            if result.get("request_id")!=request_id:
+                await self.record_decision(snapshot,result,"rejected_stale")
+                await self.reject_plan(result,["Different planning request"])
+                continue
+            if not result.get("valid"):
+                self.status=result["status"]
+                self.finish_planning(self.status)
+                if await self.record_decision(snapshot,result,self.status):
+                    if request_id==self.planning_request_id:
+                        await self.publish_choices(snapshot,result)
+                        await self.planning_retry_failed(self.status)
+                continue
             self.planning_activity.update(state="checking", stage="validation")
             effective = snapshot
             try:
                 if result.get("valid"):
-                    if result.get("effective_snapshot"):
-                        effective = Snapshot.from_dict(result["effective_snapshot"])
-                    check_execution_context(snapshot, effective, result)
-                    retain_checked_fallback(result, self.accepted, effective)
-                    result, errors = admit(effective, result, self.observation, self.now(),
-                                           previous_plan=self.accepted, original_snapshot=snapshot)
+                    await asyncio.to_thread(check_execution_context, snapshot,effective,result)
+                    at = self.now()
+                    result, errors = admit(effective,result,self.observation,at,previous_plan=self.accepted,
+                                           checked=True,charger=self.charger_at(at),sample_times=self.observation_times())
                 else:
                     errors = [result.get("reason", "No incumbent")]
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -700,8 +729,6 @@ class Application:
                 continue
             if errors:
                 await self.archive_checked_candidate(snapshot, "rejected_request_candidate")
-                if result.get("appliance_conflict"):
-                    self.appliance_runs.accepted(result)
                 result["publication_errors"] = errors
                 if not await self.record_decision(snapshot, result, "rejected"):
                     continue
@@ -712,13 +739,8 @@ class Application:
                 )
                 await self.reject_plan(result, errors)
                 continue
-            if result.get("planning_model") == "v5_joint" or result.get("planning_route"):
-                if not await self.record_admission(snapshot, result, deadline, input_epoch, effective):
-                    continue
-            else:
-                self.plan_recovery.stamp(result)
-                if not await self.record_decision(snapshot, result, "accepted"):
-                    continue
+            if request_id != self.planning_request_id or not await self.record_admission(snapshot,result,deadline,input_epoch,effective):
+                continue
             if request_id != self.planning_request_id:
                 continue
             if not self.admission_current(snapshot, input_epoch):
@@ -739,27 +761,55 @@ class Application:
             self.ev_valid = self.observation.connected and self.observation.ev_state_known
             self.ess_valid = True
             self.conditional_valid = True
+            self.grant_revision = None
+            self.revoked_members.clear()
             self.control_changed.set()
             self.status, self.error = "ready", None
             self.finish_planning("ready")
             self.resolve_planning_issue(result["id"])
             self.update_issues(result)
-            self.deadline_warnings.update(result)
-            await self.deadline_warnings.deliver()
-            await self.notify_permission_issues()
-            for reason in result["reasons"]:
-                if reason["kind"] == "peak_precharge":
-                    await self.notifications.inform(
-                        "peak-precharge",
-                        {
-                            **reason,
-                            "peak_kw": result["summary"]["peak_kw"],
-                            "avoided_peak_kw": reason.get(
-                                "counterfactual_peak_kw", result["reference_summary"]["peak_kw"]
-                            ),
-                            "day": result["intervals"][0]["start"][:10],
-                        },
-                    )
+            self.store.put("v6.strategic",dict(plan_id=result["id"],status="incomplete",rows=[]))
+            self.explanation=asyncio.create_task(self.explain_plan(result["id"]))
+            await self.publish_choices(snapshot,result)
+
+    def observation_times(self) -> tuple[datetime,datetime] | None:
+        ha=self.live_ha
+        if not ha or self.observation.quality!="measured":
+            return None
+        return ha.meter_time(self.observation.at), ha.inputs.readings["ess_soc"].received_at
+
+    def charger_at(self, at: datetime) -> dict[str, Any] | None:
+        if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control:
+            return self.actuator.goe_control.planning_state(at, self.observation)
+        return None
+
+    def transition_errors(self, snapshot:Snapshot,result:dict[str,Any],at:datetime)->list[str]:
+        if snapshot.execution is None:
+            return []
+        errors=[]
+        captured=snapshot.execution.get("capture",{})
+        if captured and captured.get("answer")!=self.store.get("v6.answer"):
+            errors.append("Permission revision changed")
+        run=result.get("appliance")
+        if run:
+            actual=self.appliance_runs.run or {}
+            if any(run.get(k)!=actual.get(k) for k in ("id","revision","started_at")) or actual.get("phase") not in ("queued","running"):
+                errors.append("Appliance commitment changed")
+        state=snapshot.execution["charger"]
+        if isinstance(self.actuator,GuardedActuator) and self.actuator.goe_control:
+            state=self.actuator.goe_control.planning_state(at,self.observation)
+            before=snapshot.execution["charger"]
+            if any(before.get(k)!=state.get(k) for k in ("phase","acknowledged_phase","phase_committed","phase_restart","pending","selector_transitioning","start_requested_at","selector_requested_at") if k in before):
+                if not (acknowledged(before, state, at)
+                        and remaining_waveform(snapshot, result, self.observation, at, state)):
+                    errors.append("Charger transition requires reconciliation")
+        current=self.controller.ess_reserve.snapshot(at,self.observation.ess_kwh,snapshot.capabilities.ess_automatic_kwh)
+        if captured and (current or {}).get("used_at")!=(snapshot.execution.get("ess_reserve_recovery") or {}).get("used_at"):
+            errors.append("Reserve event changed")
+        if "execution_admission" in result:
+            result["execution_admission"].update(charger=json_data(state), reserve=json_data(current),
+              measured_work=json_data(self.required_work_reference),prior_allowance=json_data(self.controller.ess_delivery.limit))
+        return errors
 
     def admission_current(self, snapshot: Snapshot, input_epoch: int | None) -> bool:
         ha = self.live_ha
@@ -774,12 +824,12 @@ class Application:
         """Give restart authority only after observing the candidate archive in time."""
         request_id = self.planning_request_id
         audited = effective or snapshot
-        try:
-            check_execution_context(snapshot, audited, result)
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
-            self.status, self.error = "publication_rejected", str(exc)
-            self.finish_planning("error")
+        if result.get("request_id")!=request_id:
             return False
+        if effective is None:
+            await asyncio.to_thread(check_execution_context, snapshot,audited,result)
+            if request_id!=self.planning_request_id:
+                return False
 
         def current() -> bool:
             return request_id == self.planning_request_id and self.admission_current(snapshot, input_epoch)
@@ -818,11 +868,15 @@ class Application:
             return False
         at = self.now()
         admitted, errors = admit(audited, result, self.observation, at, previous_plan=self.accepted,
-                                 original_snapshot=snapshot)
+                                 original_snapshot=snapshot,checked=True,charger=self.charger_at(at),sample_times=self.observation_times())
+        errors.extend(self.transition_errors(audited,admitted,at))
         if monotonic() >= deadline:
             await self.planning_overrun(snapshot, "Planning request expired during final admission validation")
             return False
-        if errors or not current():
+        if errors:
+            await self.reject_plan(candidate,errors)
+            return False
+        if not current():
             self.request_plan("acceptance_authority_changed")
             return False
         admitted["activation"] = {"candidate_id": candidate["id"], "request_id": request_id,
@@ -836,10 +890,9 @@ class Application:
         except StorageUnavailable:
             # Only a matching, durably activated decision can resolve an unknown commit.
             try:
-                saved = await asyncio.to_thread(self.store.decision, admitted["id"], separate_connection=True)
+                activated = await asyncio.to_thread(self.store.activation_matches, snapshot.digest, admitted)
             except (StorageUnavailable, TimeoutError):
-                saved = None
-            activated = bool(saved and saved["disposition"] == "accepted" and saved["result"] == admitted)
+                activated = False
         if request_id != self.planning_request_id:
             return False
         # An authorized commit may have a delayed acknowledgement. Reconcile its
@@ -850,6 +903,32 @@ class Application:
         if not activated or not current():
             self.request_plan("activation_unconfirmed")
             return False
+        if admitted.get("execution_admission"):
+            # A commit can be authorized in time yet acknowledged after the
+            # handover segment changed. Never reuse the old readback.
+            now=self.now()
+            final, errors=admit(audited,admitted,self.observation,now,previous_plan=self.accepted,checked=True,charger=self.charger_at(now),sample_times=self.observation_times())
+            errors.extend(self.transition_errors(audited, final, now))
+            # The committed envelope can never depend on an obsolete or
+            # larger pre-commit allowance.
+            proof = final["execution_admission"].get("residual")
+            staged = admitted["execution_admission"].get("residual")
+            if proof or staged:
+                committed = staged["by_proposal"] if staged else {g["proposal"]:g["caps"] for g in admitted["grants"]}
+                if not proof or any(
+                    value > dict(committed.get(key, ())).get(q, 0.) + 1e-9
+                    for key, caps in proof["by_proposal"].items() for q,value in caps
+                ):
+                    errors.append("Residual authority changed during activation")
+                elif proof != staged:
+                    self.store.event("activation_revalidated", dict(id=admitted["id"], at=now, proof=proof))
+            if errors:
+                self.store.event("activation_withheld",dict(id=admitted["id"],at=now,errors=errors))
+                self.ev_valid=self.ess_valid=self.conditional_valid=False
+                self.control_changed.set()
+                await self.reject_plan(admitted,errors)
+                return False
+            self.live_residual = (admitted["id"],proof) if proof else None
         result.update(admitted)
         return True
 
@@ -873,9 +952,10 @@ class Application:
         if not self.worker or (witness := self.worker.checked_candidate) is None:
             return
         self.worker.checked_candidate = None
-        if (witness.get("input_digest") == snapshot.digest and witness.get("snapshot_id") == snapshot.id
-                and witness.get("validation", {}).get("passed")):
-            await self.record_decision(snapshot, witness, disposition)
+        req=self.engine.request
+        if req and witness.get("key")==req.digest and witness.get("candidate"):
+            await self.record_decision(snapshot,dict(id=uuid4().hex,valid=False,status=disposition,
+                format=6,input_digest=snapshot.digest,request_id=req.identity,evidence=pack(witness)),disposition)
 
     async def record_decision(self, snapshot: Snapshot, result: dict[str, Any], disposition: str) -> bool:
         try:
@@ -928,29 +1008,51 @@ class Application:
             issue["notification"] = ("delivered" if self.notifications.target else "local_only") if delivered else "retrying"
             self.store.put("planning_issue", issue)
 
-    async def notify_permission_issues(self) -> None:
-        """Notify only for demonstrated, revision-scoped permission proposals."""
-        issues = self.store.get("issues", {})
-        for issue in issues.values():
-            if issue.get("state") != "pending" or not issue.get("proposed_peak_kw"):
+    async def notify_permission_issues(self)->None:
+        for item in self.current_choices(self.now()):
+            if item["state"]=="pending":
+                await self.notifications.inform("decision:"+item["goal_id"],dict(kind=item["kind"],message=item["text"]+" Open Decisions needing attention."))
+
+    async def publish_choices(self,s:Snapshot,result:dict[str,Any])->None:
+        rows=[]
+        proposal=result.get("proposal")
+        if proposal:
+            kw=proposal["limit_kw"]
+            rows.append(dict(kind="collective",title="Collective peak request",goal_id=proposal["id"],revision=s.revision,
+                offer=proposal,expiry=proposal["expiry"],state="pending" if proposal["state"]=="review" else "refused",
+                proposed_peak_kw=kw,text=f"Up to {kw*1000:.0f} W in certified quarters for {', '.join(proposal['members'])} until {proposal['expiry']}."))
+        for opt in result.get("options",[]):
+            if opt["kind"]=="target" and not any(g.id==opt["change"] for g in self.goals):
                 continue
-            title = next((g.title for g in self.snapshot.goals if g.id == issue["goal_id"]),
-                         "Battery peak strategy" if issue.get("kind") == "ess_peak" else "EV goal")
-            peak = round(issue["proposed_peak_kw"], 1)
-            delivered = await self.notifications.inform(f"permission:{issue['goal_id']}:{issue['revision']}", {
-                "kind": "permission_required", "goal_id": issue["goal_id"], "revision": issue["revision"],
-                "peak_kw": peak, "message": (f"{title} needs your decision about a {peak * 1000:.0f} W "
-                    "quarter-hour import ceiling. Open Decisions needing attention to approve or reject. "
-                    "Permitted charging continues while waiting.")})
-            issue["notification"] = ("delivered" if self.notifications.target else "local_only") if delivered else "retrying"
-        self.store.put("issues", issues)
+            rows.append(dict(kind="conflict",title="Conflicting service",goal_id=opt["id"],revision=s.revision,
+                expiry=opt["first_action"],option=opt,state="pending",
+                text=f"Move {opt['change']} to {opt['deadline']}. Estimated cash EUR {opt['cost']:.2f}, peak {opt['peak_kw']:.2f} kW. Waiting past {opt['first_action']} loses this verified alternative."))
+        if result.get("status")=="conflict" and (self.decision_basis(s.observation)!=self.decision_basis() or not any(instant(x["expiry"])>self.now() for x in rows)):
+            await self.notifications.inform("conflict:"+str(s.revision),dict(kind="conflict",message="Competing obligations. No current verified change is available. Review remaining deadlines."))
+        conflict=result.get("status")=="conflict"
+        if rows or conflict:
+            rows=[row for row in rows if self.now()<instant(row["expiry"])]
+            pending=dict(revision=s.revision,basis=self.decision_basis(s.observation),choices=rows,decision=result["id"],
+                         conflict=conflict,options=result.get("options",[]))
+            if conflict:
+                pending["prior"] = (self.accepted or {}).get("id")
+                pending["reference"] = json_data(s.observation)
+                pending["run_revision"] = self.appliance_runs.saved["revision"]
+            if not any(self.now()<instant(x["expiry"]) for x in rows) or pending["basis"]!=self.decision_basis():
+                pending["withdrawn"]=True
+            self.pending_decision=pending
+            self.store.put("v6.pending",pending)
+        else:
+            self.pending_decision={}
+            self.store.put("v6.pending",None)
+        self.control_changed.set()
+        await self.notify_permission_issues()
 
     def update_issues(self, plan: dict[str, Any]) -> None:
         issues = self.store.get("issues", {})
-        proposals = {p["goal_id"]: p for p in plan.get("permission_proposals", [])}
         for goal in plan["goals"]:
             key = f"{goal['id']}:{goal['revision']}"
-            if goal.get("status") == "manual_reference_required":
+            if goal.get("status") == "reference_required":
                 continue  # Scope-limited future results are not separate source incidents.
             if goal["shortfall_kwh"] is None:
                 issues[key] = {
@@ -973,16 +1075,9 @@ class Application:
                     "text": "Forecast shortfall. No higher-permission plan has been demonstrated to meet this goal; useful permitted work continues.",
                     "proposed_peak_kw": None,
                 }
-                if goal["id"] in proposals:
-                    issues[key] = proposals[goal["id"]]
             elif key in issues:
                 del issues[key]
         active = {f"{g['id']}:{g['revision']}" for g in plan["goals"]}
-        for proposal in plan.get("permission_proposals", []):
-            if proposal.get("kind") == "ess_peak":
-                key = f"{proposal['goal_id']}:{proposal['revision']}"
-                issues[key] = proposal
-                active.add(key)
         self.store.put("issues", {key: value for key, value in issues.items() if key in active})
 
     def ev_command_usable(self, command: Command) -> bool:
@@ -996,6 +1091,15 @@ class Application:
         if (not observation.connected or observation.quality != "measured"
                 or not -5 <= (at - observation.at).total_seconds() <= self.policy.measurement_max_age_seconds):
             return False
+        if command.ev_kw and not self.control_permissions(at)[0]:
+            return False
+        if command.ev_kw and (self.accepted or {}).get("grants"):
+            baseline = max(self.policy.billing_floor_kw, observation.monthly_peak_kw)
+            if command.peak_limit_kw > baseline and not any(
+                instant(q) <= at < instant(q) + timedelta(minutes=15) and 4 * energy >= command.peak_limit_kw
+                for grant in self.applicable_grants(at) for q, energy in grant["caps"]
+            ):
+                return False
         if command.target_kwh is not None and observation.ev_kwh >= command.target_kwh - 1e-6:
             return False
         if command.prepare_phase:
@@ -1006,7 +1110,8 @@ class Application:
             return False
         manual = (progress or {}).get("manual") or {}
         if manual.get("enabled") and (manual["status"] != "active" or at >= instant(manual["goal"]["deadline"])
-                or manual["delivered_kwh"] >= manual["quantity_kwh"] or observation.ev_kwh >= manual["limit_kwh"]):
+                or min(manual["quantity_kwh"]-manual["delivered_kwh"],manual["limit_kwh"]-observation.ev_kwh)
+                   <= possible_ev(self.snapshot.capabilities,observation,at)):
             return False
         return observation.ev_state_known and observation.ev_phase_known
 
@@ -1033,8 +1138,8 @@ class Application:
         if require_direct and direct is None:
             raise ValueError("EV hardware control is waiting for direct P1 inputs")
         self.ev_phase_request = (phase, self.revision, self.actuator.ev_epoch)
-        command = self.controller.tick(self.observation, at, self.accepted, self.revision,
-                                       self.ev_valid, self.ess_valid, self.conditional_valid,
+        command = self.controller.tick(self.observation, at, self.control_plan(at), self.revision,
+                                       *self.control_permissions(at),
                                        direct=direct, require_direct=require_direct)
         command = self.phase_target(command, phase)
         await self.actuator.apply_ev(command, self.revision, self.observation)
@@ -1111,15 +1216,13 @@ class Application:
             except StorageUnavailable as exc:
                 self.error = str(exc)
             self.plan_recovery.attempt()
-            self.controller.appliance_peak_limit = self.appliance_runs.peak_limit()
+            self.refresh_decisions(at)
             command = self.controller.tick(
                 self.observation,
                 at,
-                self.accepted,
+                self.control_plan(at),
                 self.revision,
-                self.ev_valid,
-                self.ess_valid,
-                self.conditional_valid,
+                *self.control_permissions(at),
                 direct=direct,
                 require_direct=require_direct,
             )
@@ -1137,13 +1240,18 @@ class Application:
                 else:
                     command = self.phase_target(command, phase)
             self.save_ev_task()
+            try:
+                self.store.put("v6.delivery",dict(ess=self.controller.ess_delivery.state(),export=self.controller.ess_export_delivery.state()))
+            except StorageUnavailable as exc:
+                self.ess_valid=False
+                self.error=str(exc)
             used_at = self.controller.ess_reserve.used_at
             reserve_use = used_at.isoformat() if used_at else None
             if reserve_use != self.saved_reserve_used_at:
                 try:
                     if self.store.save_ess_reserve_use(reserve_use):
                         self.saved_reserve_used_at = reserve_use
-                        if self.accepted and self.accepted.get("planning_model") == "v5_joint":
+                        if self.accepted and self.accepted.get("planning_model") == "v6":
                             self.request_plan("ess_reserve_changed", restart=True)
                 except StorageUnavailable as exc:
                     self.error = str(exc)
@@ -1155,11 +1263,6 @@ class Application:
                 except (OSError, RuntimeError) as exc:
                     self.error = f"Actuator unavailable: {type(exc).__name__}: {exc}"
                     self.store.event("actuator_error", {"reason": self.error, "generation": self.revision})
-            activation = self.controller.deadline_execution.activation_key
-            if activation is not None and activation != self.deadline_activation_key:
-                self.deadline_activation_key = activation
-                self.store.event("deadline_fallback_activated", {"scope": activation, "plan_id": command.plan_id, "at": at})
-                self.request_plan("deadline_fallback_activated")
             key = (command.plan_id, command.reason)
             if not command.replan:
                 self.control_replan_key = None
@@ -1311,67 +1414,205 @@ class Application:
             },
         )
 
-    def approval_issue_state(self, identity: str, state: str) -> None:
-        issues = self.store.get("issues", {})
-        for issue in issues.values():
-            if issue["goal_id"] == identity:
-                issue["state"] = state
-        self.store.put("issues", issues)
+    def refresh_decisions(self,at:datetime)->None:
+        pending=self.pending_decision
+        if not pending or pending.get("withdrawn"):
+            return
+        if (pending["revision"]!=self.revision or pending["basis"]!=self.decision_basis()
+                or any(at>=instant(x["expiry"]) for x in pending["choices"])):
+            self.pending_decision=dict(pending,withdrawn=True)
+            self.store.put("v6.pending",self.pending_decision)
+            self.store.event("options_withdrawn",dict(id=pending["decision"],at=at))
+            if not self.requested.is_set() and self.status!="planning":
+                self.request_plan("options_changed")
 
-    def approve(self, identity: str, state: str, peak: float | None, revision: int) -> Goal | PeakPermission:
-        if state not in ("granted", "rejected"):
-            raise ValueError("Unknown approval action")
-        if identity.startswith("ess-peak-"):
-            issue = next((i for i in self.store.get("issues", {}).values() if i["goal_id"] == identity), None)
-            if issue is None:
-                raise KeyError(identity)
-            if revision != issue["revision"] or issue["forecast_id"] != self.snapshot.forecast_id:
-                raise ValueError("ESS permission belongs to an obsolete forecast")
-            if peak is None or not 0 < peak <= self.snapshot.capabilities.grid_connection_kw:
-                raise ValueError("Invalid ESS approved ceiling")
-            permission = PeakPermission.from_dict(
-                {
-                    "id": identity,
-                    "forecast_id": issue["forecast_id"],
-                    "deadline": issue["deadline"],
-                    "peak_kw": peak,
-                    "state": state,
-                    "revision": revision,
-                }
-            )
-            permissions = self.store.get("peak_permissions", {})
-            permissions[identity] = json_data(permission)
-            self.store.put("peak_permissions", permissions)
-            self.store.event("ess_approval", permission)
-            self.approval_issue_state(identity, state)
-            self.changed("ess_approval_changed", ess=state == "rejected")
-            return permission
-        old = next((g for g in self.goals + self.snapshot.goals if g.id == identity), None)
-        if old is None:
-            raise KeyError(identity)
-        if old.revision != revision:
-            raise ValueError("Approval belongs to an obsolete goal revision")
-        if state == "granted" and (
-            peak is None or not 0 < peak <= self.snapshot.capabilities.grid_connection_kw
-        ):
-            raise ValueError("Invalid approved peak")
-        new = replace(
-            old,
-            approval_state=state if state == "granted" or old.approval_state != "granted" else "granted",
-            approved_peak_kw=peak if state == "granted" else old.approved_peak_kw,
-            rejected_peak_kw=peak if state == "rejected" else None,
-            approval_revision=old.revision,
-        )
-        self.goals = tuple(new if g.id == identity else g for g in self.goals)
-        if old.kind == "daily":
-            approvals = self.store.get("daily_approvals", {})
-            approvals[identity] = json_data(new)
-            self.store.put("daily_approvals", approvals)
-        self.store.put("goals", self.goals)
-        self.store.event("approval", new)
-        self.approval_issue_state(identity, state)
-        self.changed("approval_changed", ev=state == "rejected")
-        return new
+    def applicable_grants(self, at: datetime) -> list[dict[str, Any]]:
+        plan = self.accepted or {}
+        if (not self.conditional_valid or not plan.get("grants")
+                or self.revision not in (plan["revision"], self.grant_revision)):
+            return []
+        o = self.observation
+        progress = o.ev_progress
+        run = self.appliance_runs.run or {}
+        active = set()
+        if (self.ev_valid and o.connected and o.ev_state_known
+                and (progress is None or progress.get("usable") and progress.get("valid_until")
+                     and at <= instant(progress["valid_until"]))):
+            if required_ev_open(plan, o, at):
+                active.add("ev")
+            else:
+                # A later fall in stock must not revive spent authority.
+                self.revoked_members.add("ev")
+        task = plan.get("appliance") or {}
+        if (run.get("id") and run["id"] == task.get("id") and run.get("revision") == task.get("revision")
+                and run.get("phase") in ("queued", "starting", "running")):
+            active.add("appliance/" + run["id"])
+        active.difference_update(self.revoked_members)
+        pending = self.pending_decision
+        if pending.get("conflict"):
+            if not self.common_continuation(plan, at):
+                return []
+            for option in pending["options"]:
+                active.discard("ev" if option["kind"] == "target" else "appliance/" + option["change"])
+        proof = (plan.get("execution_admission") or {}).get("residual")
+        if self.live_residual and self.live_residual[0] == plan.get("id"):
+            proof = self.live_residual[1]
+        caps = proof.get("by_proposal", {}) if proof else {}
+        return [dict(g, caps=caps[g["proposal"]]) if proof else g
+                for g in plan["grants"] if g["revision"] == plan["revision"] and at < instant(g["expiry"])
+                and g["members"] and active.issuperset(g["members"]) and (not proof or g["proposal"] in caps)]
+
+    def common_continuation(self, plan: dict[str, Any], at: datetime) -> bool:
+        pending = self.pending_decision
+        # The options were checked under baseline caps. Match the independent
+        # admission first. No proposed permission participates in that proof.
+        if (self.revision != pending["revision"] or plan.get("revision") != self.revision
+                or not all(at < instant(o["first_action"]) for o in pending["options"])
+                or not compatible(dict(plan, grants=[]), pending["options"], at)):
+            return False
+        if not pending.get("reference"):
+            return bool(not pending.get("withdrawn") and self.decision_basis()==pending["basis"])
+        # The answer is stale. The already admitted action can survive only
+        # if the common prefix still reaches every alternative with at least
+        # the same quarter headroom and the same available stocks.
+        ref = pending.get("reference")
+        o = self.observation
+        if (not ref or not pending.get("prior") or pending["prior"] != plan.get("id")
+                or pending["run_revision"] != self.appliance_runs.saved["revision"]
+                or not self.ess_valid or o.quality != "measured"
+                or not 0 <= (at-o.at).total_seconds() <= self.policy.measurement_max_age_seconds
+                or o.connected != ref["connected"] or o.ev_state_known != ref["ev_state_known"]
+                or o.ev_phases != ref["ev_phases"] or not o.ev_phase_known
+                or o.monthly_peak_kw != ref["monthly_peak_kw"] or o.ev_kwh != ref["ev_kwh"]
+                or (o.ev_progress or {}).get("manual") != (ref.get("ev_progress") or {}).get("manual")):
+            return False
+        opening = instant(pending["options"][0]["opening"]["start"])
+        if any(instant(option["opening"]["start"])!=opening for option in pending["options"]):
+            return False
+        quarter = at.replace(minute=at.minute//15*15, second=0, microsecond=0)
+        if not quarter <= instant(ref["at"]) <= opening <= at or o.at < instant(ref["at"]) or o.quarter_import_kwh < ref["quarter_import_kwh"]:
+            return False
+        stock, prefix = ref["ess_kwh"],ref["quarter_import_kwh"]
+        cursor = opening
+        f = plan["flows"]
+        for i,row in enumerate(plan["intervals"]):
+            if instant(row["end"]) <= cursor:
+                continue
+            if instant(row["start"]) > cursor or row["withdrawal_kwh"] or f["ev_kw"][i]:
+                return False
+            until = min(at,instant(row["end"]))
+            hours = (until-cursor).total_seconds()/3600
+            prefix += hours*f["import_kw"][i]
+            stock += hours*(f["charge"][i]-f["discharge"][i])
+            cursor = until
+            if cursor == at:
+                break
+        meter, ess = self.observation_times() or (o.at, o.at)
+        if (meter < quarter or max(meter, ess) > o.at
+                or (at-min(meter,ess)).total_seconds() > self.policy.measurement_max_age_seconds):
+            return False
+        upper = o.quarter_import_kwh + self.controller.c.grid_connection_kw*(at-meter).total_seconds()/3600
+        return bool(cursor==at and upper<=prefix+1e-9 and abs(stock-o.ess_kwh)<=1e-9)
+
+    def control_plan(self, at: datetime) -> dict[str, Any] | None:
+        plan = self.accepted
+        if not plan or not plan.get("grants"):
+            return plan
+        # The original evidence and generation stay immutable.
+        proof = (plan.get("execution_admission") or {}).get("residual")
+        if self.live_residual and self.live_residual[0] == plan.get("id"):
+            proof = self.live_residual[1]
+        return dict(plan, grants=self.applicable_grants(at), grant_generation=self.revision,
+                    handover_bound=proof.get("intervening") if proof else None)
+
+    def control_permissions(self, at: datetime) -> tuple[bool, bool, bool]:
+        pending = self.pending_decision
+        plan = self.accepted or {}
+        conditional = self.conditional_valid and (not plan.get("grants") or bool(self.applicable_grants(at)))
+        if pending.get("conflict"):
+            if not self.common_continuation(plan, at):
+                return False, False, False
+            conditional = conditional and bool(plan.get("grants"))
+            if pending.get("withdrawn") or self.decision_basis()!=pending["basis"]:
+                return False, self.ess_valid, conditional
+        return self.ev_valid,self.ess_valid,conditional
+
+    def start_permitted(self,run:dict[str,Any],at:datetime)->bool:
+        plan=self.accepted or {}
+        if not plan.get("activation") or not self.ess_valid:
+            return False
+        if self.pending_decision.get("conflict"):
+            if not self.current_choices(at) or not self.control_permissions(at)[1]:
+                return False
+            for option in self.pending_decision["options"]:
+                if option["change"]==run["id"] or dict(option["starts"]).get(run["id"])!=run["planned_start"]:
+                    return False
+        if not plan.get("grants"):
+            return True
+        grants = self.applicable_grants(at)
+        task = plan.get("appliance") or {}
+        if (run.get("id"), run.get("revision")) != (task.get("id"), task.get("revision")):
+            return False
+        if len(grants) == len(plan["grants"]):
+            return True
+        # A noninterruptible start must still fit after losing part of the envelope.
+        observation = self.observation
+        samples = self.observation_times()
+        if samples:
+            observation = replace(observation, at=min(samples[0], observation.at))
+        return bool(task.get("accounting_end") and task.get("planned_start")
+                    and start_fits(plan, grants, at, observation, self.policy, self.controller.c.grid_connection_kw))
+
+    def current_choices(self,at:datetime)->list[dict[str,Any]]:
+        pending=self.pending_decision
+        if pending.get("withdrawn"):
+            return []
+        if pending.get("revision")!=self.revision or pending.get("basis")!=self.decision_basis():
+            return []
+        return [x for x in pending["choices"] if at<instant(x["expiry"])]
+
+    def decision_basis(self,observed:Observation|None=None)->str:
+        o=observed or self.observation
+        return sha256(encode((self.revision,o.connected,o.ev_state_known,o.ev_kwh,o.ess_kwh,o.monthly_peak_kw,o.quarter_import_kwh,
+            (o.ev_progress or {}).get("manual"),self.appliance_runs.saved["revision"])).encode()).hexdigest()
+
+    def approve(self,identity:str,state:str,peak:float|None,revision:int)->dict[str,Any]:
+        issue=next((x for x in self.current_choices(self.now()) if x["goal_id"]==identity),None)
+        if not issue or type(revision) is not int or revision!=self.revision or issue["state"]!="pending":
+            raise ValueError("Obsolete decision. Recalculate for current evidence.")
+        if issue["kind"]=="collective":
+            if state not in ("granted","rejected") or peak!=issue["proposed_peak_kw"]:
+                raise ValueError("Response exceeds the offered scope")
+            answer=dict(issue["offer"],state=state)
+            previous=self.store.get("v6.answer") or {}
+            grant=previous if previous.get("state")=="granted" else previous.get("grant")
+            if state=="rejected" and grant and instant(grant["expiry"])>self.now():
+                answer["grant"]=grant
+            self.pending_decision={}
+            self.store.put_states({"v6.answer":answer,"v6.pending":None})
+            self.store.event("collective_response",answer)
+            self.request_plan("collective_response",restart=True)
+        else:
+            if state!="granted" or peak is not None:
+                raise ValueError("Choose only the verified deadline change")
+            opt=issue["option"]
+            key=opt["change"]
+            if opt["kind"]=="finish":
+                run=self.appliance_runs.run
+                if not run or run["phase"]!="queued" or run["id"]!=key:
+                    raise ValueError("Cycle changed")
+                self.appliance_runs.saved["revision"]+=1
+                run.update(deadline=opt["deadline"],revision=self.appliance_runs.saved["revision"],planned_start=None,plan_id=None)
+                self.appliance_runs.changed("accepted_deadline")
+            else:
+                if not any(g.id==key and g.kind!="trip" for g in self.goals):
+                    raise ValueError("Requirement changed")
+                self.goals=tuple(replace(g,deadline=instant(opt["deadline"]),revision=g.revision+1) if g.id==key else g for g in self.goals)
+                self.store.put("goals",self.goals)
+                self.changed("accepted_deadline",ev=True)
+            self.pending_decision={}
+            self.store.put("v6.pending",None)
+        return dict(id=identity,state=state)
 
     def observe(self, observation: Observation, *, live: bool = False) -> None:
         previous = self.observation
@@ -1488,7 +1729,7 @@ class Application:
                 or progress.get("counter_issue") or progress.get("counter_stalled")):
             return
         plan = self.accepted or {}
-        advisory = plan.get("manual_advisory", {})
+        advisory = plan.get("manual_advisory") or {}
         demand = next((d for d in advisory.get("instructions", [advisory.get("instruction")])
                        if d and instant(d["would_start"]) <= at < instant(d["instruction_end"])), None)
         if (advisory.get("status") == "checked" and demand and plan.get("revision") == self.revision
@@ -1504,7 +1745,7 @@ class Application:
             return
         position = next((t for t, i in enumerate(plan.get("intervals", []))
                          if instant(i["start"]) <= at < instant(i["end"])), None)
-        if (position is not None and sum(plan["flows"][k][position] for k in ("pv_ev", "grid_ev", "solar_dis_ev")) > 1e-5):
+        if (position is not None and plan["flows"]["ev_kw"][position] > 1e-5):
             self.ev_progress.feedback.request_refresh(at, {"manual_id":manual["id"],
                 "would_start":plan["intervals"][position]["start"], "source":"accepted", "plan_id":plan["id"]})
 
@@ -1531,24 +1772,24 @@ class Application:
         finished = activity.get("finished_at") or now
         activity["elapsed_seconds"] = max(0, (finished - started).total_seconds()) if started else 0
         planning_issue = self.store.get("planning_issue")
-        daily_approvals = self.store.get("daily_approvals", {})
+        ev_allowed,ess_allowed,conditional_allowed=self.control_permissions(now)
+        display_plan = self.control_plan(now)
         current_goals = tuple(goal for goal in self.goals if self.goal_is_current(goal, now))
         requirements = []
         for goal in daily_goals(now, now + timedelta(hours=168), self.policy, self.goals):
-            approved = daily_approvals.get(goal.id)
-            requirements.append(Goal.from_dict(approved) if approved and approved["revision"] == goal.revision else goal)
+            requirements.append(goal)
         warning = progress_warning(self.observation, now, (*current_goals, *requirements),
                                    self.ha.entities.get("ev_soc") if self.ha else None)
-        issues = list(self.store.get("issues", {}).values()) + self.deadline_warnings.view() + (
+        issues = self.current_choices(now)+list(self.store.get("issues", {}).values()) + (
             [planning_issue] if planning_issue else [])
         statuses = {(g["id"], g["revision"]): g.get("status") for g in (self.accepted or {}).get("goals", [])}
         display_issues = []
         for issue in issues:
             status = statuses.get((issue.get("goal_id"), issue.get("revision")))
             dependency = issue.get("state") == "reconciliation_required" and (
-                issue.get("progress_cause") == "progress" or status in ("progress_unavailable", "manual_reference_required")
+                issue.get("progress_cause") == "progress" or status in ("progress_unavailable", "reference_required")
                 or warning is not None and warning["cause"] == "post_trip"
-                and (issue.get("progress_cause") == "post_trip" or status == "unknown_return_state"))
+                and (issue.get("progress_cause") == "post_trip" or status == "unknown"))
             if not dependency:
                 display_issues.append(issue)
         if warning:
@@ -1589,12 +1830,11 @@ class Application:
             "goals": [json_data(goal) for goal in current_goals],
             "schedule_goals": [json_data(goal) for goal in (*current_goals, *requirements)],
             "trip_calendar": self.trips.status(),
-            "accepted": self.accepted,
-            "ev_plan_valid": self.ev_valid,
-            "plan_authority": {"ev": self.ev_valid, "ess": self.ess_valid,
-                               "conditional": self.conditional_valid},
-            "deadline_execution": {"active": self.controller.deadline_execution.active,
-                                   "plan_id": self.controller.deadline_execution.plan_id},
+            "accepted": {k:v for k,v in display_plan.items() if k not in ("evidence","execution","events","windows")} if display_plan else None,
+            "ev_plan_valid": ev_allowed,
+            "plan_authority": {"ev": ev_allowed, "ess": ess_allowed,
+                               "conditional": conditional_allowed},
+            "strategic": self.store.get("v6.strategic",{}),
             "ev_manual": self.manual_view(now),
             "ev_progress_usable": None if self.observation.ev_progress is None else bool(
                 self.observation.ev_progress.get("usable") and self.observation.ev_progress.get("valid_until")

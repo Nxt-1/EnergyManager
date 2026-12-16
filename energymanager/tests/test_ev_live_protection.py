@@ -37,12 +37,12 @@ def test_soc_lead_does_not_stop_active_task_and_later_goal_does_not_extend_it():
 
 def test_live_source_loss_and_unknown_state_remain_authoritative():
     s, plan = example()
-    plan["flows"]["pv_ev"] = plan["flows"]["grid_ev"]
-    plan["flows"]["grid_ev"] = [0.0] * len(s.intervals)
+    plan["flows"]["ev_import_kw"] = [0.0] * len(s.intervals)
     control = FastControl(s.capabilities, s.policy)
     o = replace(s.observation, pv_ac_kw=4)
     assert control.tick(o, o.at, plan, 1).current_a > 0
-    assert control.tick(replace(o, pv_ac_kw=0), o.at, plan, 1).current_a == 0
+    later=o.at+timedelta(minutes=14)
+    assert control.tick(replace(o,at=later,pv_ac_kw=0,quarter_import_kwh=.92,ess_kwh=0), later, plan, 1).current_a == 0
     assert control.tick(replace(o, ev_state_known=False), o.at, plan, 1).current_a == 0
 
 
@@ -99,46 +99,6 @@ def test_unavoidable_household_excess_is_explicit_and_quarter_reset_releases_old
     assert control.peak_evidence["prefix_kwh"] == 0
 
 
-def test_frozen_stop_restart_review_preserves_required_energy_and_checked_timeout_fallback():
-    from time import monotonic
-    from energymanager.optimization import JointModel
-    from energymanager.planner import Planner
-    from energymanager.validation import validate
-
-    s, _ = example()
-    rates = [2.3, 2.3, 0, 2.3] + [0.0] * (len(s.intervals) - 4)
-    target = s.observation.ev_kwh + sum(rates[t] * i.hours * s.capabilities.ev_efficiency
-                                       for t, i in enumerate(s.intervals))
-    s = replace(s, observation=replace(s.observation, ev_power_kw=2.3),
-                goals=(replace(s.goals[0], target_soc_percent=target / s.capabilities.ev_capacity_kwh * 100),))
-    from copy import deepcopy
-    model = JointModel(s)
-    fixed = deepcopy(model)
-    for t, rate in enumerate(rates):
-        for name, value in (("amps_one", rate / .23), ("amps_three", 0)):
-            index = fixed.linear.variables[name][t]
-            fixed.linear.lower[index] = fixed.linear.upper[index] = value
-    solved = fixed.run(2)
-    assert solved["feasible"]
-    flows = solved["flows"]
-    values = model.warm_from(flows)
-    assert model.linear.accepts(values) and validate(s, flows) == []
-    result = {"flows": flows, "values": values, "status": "SYNTHETIC", "feasible": True}
-    planner = Planner()
-    planner.started = monotonic()
-    planner.deadline = planner.started + 8
-    selected, review = planner.review_active_continuation(model, result,
-        model.value(model.economic, values), model.value(model.cash, values))
-    assert review["state"] == "continued", review
-    assert all(selected["flows"]["one"][t] > .5 for t in range(4))
-    assert selected["flows"]["ev_energy"][4] == pytest.approx(flows["ev_energy"][4])
-    assert validate(s, selected["flows"]) == []
-    planner.deadline = monotonic()
-    retained, review = planner.review_active_continuation(model, result,
-        model.value(model.economic, values), model.value(model.cash, values))
-    assert retained is result and review["state"] == "unverified"
-
-
 def test_measured_dc_can_cover_current_quarter_instead_of_a_future_store_allocation():
     s, plan = example()
     plan["flows"]["dc_store"] = [2.0] * len(s.intervals)
@@ -172,7 +132,8 @@ async def test_real_full_recalculation_keeps_the_running_command_with_a_soc_lead
                 policy=replace(s.policy, planning_budget_seconds=4, daily_soc_percent=0),
                 observation=replace(s.observation, ev_kwh=24.6, ev_power_kw=2.3))
     store = Store(tmp_path / "synthetic-recalculation.sqlite")
-    app = Application(store, snapshot=s, demo=False)
+    s = replace(s,intervals=(*s.intervals,replace(s.intervals[-1], start=s.intervals[-1].end,end=s.observation.at+timedelta(days=7))))
+    app = Application(store, snapshot=s, policy=s.policy,demo=False)
     origin = monotonic()
     app.now = lambda: s.observation.at + timedelta(seconds=monotonic() - origin)
     app.accepted = plan
@@ -209,38 +170,3 @@ def test_stop_prepares_for_a_known_next_quarter_load_increase_without_blocking_s
         interval["house_kw"] = .5
     permitted = FastControl(s.capabilities, s.policy).tick(o, at, plan, 1)
     assert permitted.current_a == 10
-
-
-def test_useful_pv_can_justify_a_near_term_interruption_without_lending_grid_authority():
-    from time import monotonic
-    from energymanager.optimization import JointModel
-    from energymanager.planner import Planner
-    from energymanager.validation import validate
-
-    s, _ = example(house=0)
-    rates = [2.3 if timedelta(minutes=5) <= i.start - s.observation.at < timedelta(minutes=20) else 0.0
-             for i in s.intervals]
-    target = s.observation.ev_kwh + sum(rate * i.hours * s.capabilities.ev_efficiency
-                                       for rate, i in zip(rates, s.intervals))
-    s = replace(s, observation=replace(s.observation, ev_power_kw=2.3, ev_phases=1,
-                                      ess_kwh=s.capabilities.ess_min_kwh, ess_grid_kwh=0),
-                intervals=tuple(replace(i, pv_ac_kw=rate, pv_dc_kw=0) for i, rate in zip(s.intervals, rates)),
-                goals=(replace(s.goals[0], target_soc_percent=target / s.capabilities.ev_capacity_kwh * 100),))
-    model = JointModel(s)
-    from copy import deepcopy
-    fixed = deepcopy(model)
-    for t, rate in enumerate(rates):
-        for name, value in (("amps_one", rate / .23), ("amps_three", 0)):
-            index = fixed.linear.variables[name][t]
-            fixed.linear.lower[index] = fixed.linear.upper[index] = value
-    solved = fixed.run(2)
-    assert solved["feasible"] and validate(s, solved["flows"]) == []
-    assert solved["flows"]["grid_cumulative"][-1] == pytest.approx(0, abs=1e-6)
-    result = {**solved, "values": model.warm_from(solved["flows"])}
-    planner = Planner()
-    planner.started = monotonic()
-    planner.deadline = planner.started + 4
-    selected, review = planner.review_active_continuation(model, result,
-        model.value(model.economic, result["values"]), model.value(model.cash, result["values"]))
-    assert selected is result and review["state"] == "infeasible", review
-    assert review["stop"] == s.intervals[0].start.isoformat()

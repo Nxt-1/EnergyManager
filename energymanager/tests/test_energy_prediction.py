@@ -12,8 +12,7 @@ def prediction_fixture():
     summary = {"as_of": "2026-10-24T21:30:00+00:00", "timezone": "Europe/Brussels", "partial": True,
                "kwh": {"import": 10, "export": 4, "solar_ac": 2, "solar_dc": 1, "solar": 3,
                        "house": 5, "ev": 2, "ess_charge": 1, "ess_discharge": 2}}
-    flow = {"grid_ev": 1, "grid_house": 2, "grid_store": 0, "export": 1, "pv_store": .5,
-            "solar_dis_ev": .2, "solar_dis_house": .3, "grid_dis_house": .4, "dc_invert": 1, "pv_ev": .6}
+    flow=dict(import_kw=3,export_kw=1,ac_in=.5,ac_out=1.85,ev_kw=1.8)
     plan = {"id": "synthetic", "revision": 2, "valid": True, "forecast_at": summary["as_of"],
             "intervals": [{"start": "2026-10-24T21:00:00Z", "end": "2026-10-24T23:00:00Z",
                            "pv_ac_kw": 2, "pv_dc_kw": 1, "house_kw": .4}],
@@ -57,8 +56,7 @@ def test_prediction_uses_elapsed_hours_until_local_midnight(date, remaining):
     summary.update(as_of=now.isoformat(), kwh=dict.fromkeys(summary["kwh"], 0))
     plan["forecast_at"] = now.isoformat()
     plan["intervals"][0].update(start=now.isoformat(), end=end.isoformat())
-    plan["flows"]["grid_ev"] = [0]
-    plan["flows"]["grid_house"] = [1]
+    plan["flows"]["import_kw"]=[1]
     result = end_of_day_energy(summary, plan, 2, 7200, .95)
     assert result is not None and result["import"] == pytest.approx(remaining)
 
@@ -116,8 +114,7 @@ async def test_midnight_estimate_is_immutable_persisted_and_mode_isolated(tmp_pa
     _, plan = prediction_fixture()
     plan["forecast_at"] = (midnight - timedelta(minutes=5)).isoformat()
     plan["intervals"][0].update(start=midnight.isoformat(), end=(midnight + timedelta(hours=26)).isoformat())
-    plan["flows"]["grid_ev"] = [0]
-    plan["flows"]["grid_house"] = [1]
+    plan["flows"]["import_kw"]=[1]
     clock = [midnight + timedelta(seconds=1)]
     store = Store(tmp_path / "synthetic.sqlite")
     app = Application(store, snapshot=tiny(), demo=False)

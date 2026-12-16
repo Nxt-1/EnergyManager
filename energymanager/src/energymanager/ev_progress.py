@@ -82,7 +82,8 @@ class EVProgress:
                 s["uncertain"] = True
                 history.clear()
                 s["segments"] = s.get("segments", 0) + 1
-            s.update(entity_id=source, counter_kwh=total, counter_at=at.isoformat())
+            s.update(entity_id=source, counter_kwh=total, counter_at=at.isoformat(),
+                     counter_received_at=counter.received_at.isoformat())
             history.append({"at": at.isoformat(), "kwh": total})
             history[:] = [r for r in history if (at - instant(r["at"])).total_seconds()
                           <= max(60, policy.measurement_max_age_seconds * 2)]
@@ -180,6 +181,7 @@ class EVProgress:
                                if valid_at else None,
                 "entity_id": s.get("entity_id") or source or None, "counter_kwh": s.get("counter_kwh"),
                 "counter_at": s.get("counter_at"), "reported_kwh": reported,
+                "counter_received_at": s.get("counter_received_at", s.get("counter_at")),
                 "vehicle_observed_at": s.get("reported_vehicle_at"),
                 "estimated_kwh": energy, "credited_kwh": s.get("credited_kwh", 0.0),
                 "uncertain": s.get("uncertain", False), "segments": s.get("segments", 0),

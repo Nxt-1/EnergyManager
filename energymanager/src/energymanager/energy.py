@@ -130,14 +130,12 @@ def end_of_day_energy(summary: dict[str, Any], plan: dict[str, Any] | None,
         if left != cursor:
             return None  # Never treat an uncovered part of the remainder as zero energy.
         hours = (right - left).total_seconds() / 3600
-        imported = sum(flows[key][index] for key in ("grid_ev", "grid_house", "grid_store"))
-        charge = flows["pv_store"][index] + flows["grid_store"][index]
-        discharge = sum(flows[key][index] for key in ("solar_dis_ev", "solar_dis_house", "grid_dis_house"))
-        discharge += flows["dc_invert"][index] * discharge_efficiency
-        powers = {"import": imported, "export": flows["export"][index],
+        charge=flows["ac_in"][index]
+        discharge=flows["ac_out"][index]
+        powers={"import":flows["import_kw"][index],"export":flows["export_kw"][index],
                   "solar_ac": interval["pv_ac_kw"], "solar_dc": interval["pv_dc_kw"],
                   "solar": interval["pv_ac_kw"] + interval["pv_dc_kw"], "house": interval["house_kw"],
-                  "ev": flows["pv_ev"][index] + flows["grid_ev"][index] + flows["solar_dis_ev"][index],
+                  "ev":flows["ev_kw"][index],
                   "ess_charge": charge, "ess_discharge": discharge}
         if any(not math.isfinite(value) or value < -1e-6 for value in powers.values()):
             return None

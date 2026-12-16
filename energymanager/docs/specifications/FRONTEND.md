@@ -1,10 +1,12 @@
 # Frontend
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 This specification owns shared presentation and interaction. The feature owner defines data meaning and write authority. Read [Inputs](INPUTS.md) for measurement provenance, [EV](EV.md) for EV/calendar actions, [Appliances](APPLIANCES.md) for recording/managed runs and [Diagnostics](DIAGNOSTICS.md) for the dataset.
 
 ## Native and standalone clients
 
-The native HA dashboard strategy uses the installed loader and release-owned frontend assets. The loader discovers the app through the authenticated Supervisor API, establishes or renews standard ingress and reads `/api/dashboard` for bootstrap protocol, version, mode and active mappings. Serve dependent assets consistently under the release version. Keep credentials and unsaved installation data out of the response. The standalone dashboard shares implementation with native Overview, Planning, EV, Appliances, Settings and Diagnostics. Follow the [native dashboard setup](../../../energymanager-dashboard/README.md) and preserve personal dashboards.
+The native HA dashboard strategy uses the installed loader and release-owned frontend assets. The loader discovers the app through the authenticated Supervisor API, establishes or renews standard ingress and reads `/api/dashboard` for bootstrap protocol, version, mode and active mappings. Serve dependent assets consistently under the release version. Keep credentials and unsaved installation data out of the response. The standalone dashboard shares implementation with native Overview, Planning, EV, Appliances, Settings and Diagnostics. Follow the [native dashboard setup](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager-dashboard/README.md) and preserve personal dashboards.
 
 Keep interactive state while refreshing data. Compact polling/live transport must respect focused editors, graph engagement, selected history, active dialogs and unsaved settings. Handle out-of-order responses and preserve acknowledged writes. Routine state reads do not start diagnostics jobs. The app owns dispatch/permission state. Native sensor transport supports HA history and genuine exposed readings. Rendering a widget cannot bypass guarded actions.
 
@@ -26,7 +28,13 @@ Show forecast cash, stock-adjusted comparison and preferences separately. A task
 
 Planning activity provides stage, elapsed time, the effective limit for that request and cancel/recalculate. Show when a request reaches its time limit. Preserve usable accepted progress during calculation. Distinguish a checked time-limited result, planned service, approval and measured delivery. See the [EV page contract](EV.md#ev-page-and-manual-soc-presentation) for device-specific controls.
 
+Show replacement and cancellation separately from failure. Keep the operating plan distinct from a staged candidate, a pending confirmation, an unconfirmed activation and a historical result. Show the applicable [rejection incident](PLANNING.md#rejection-retry-and-escalation), reason, retry or escalation and recovery. If saved instructions cannot be restored, show why and whether fresh acceptance is needed.
+
 The shared [EV trip calendar](EV.md#trip-calendar-and-synchronization) reflows its toolbar and calendar sidebar on narrow displays. Calendar events and issue entries open the same details by pointer or keyboard. Closing details returns focus to the originating event or issue entry when available. The **Issues** controls provide a focus target when the originating item has disappeared.
+
+### Strategic ESS timeline
+
+In both clients reuse the ESS task bar beneath the power graphs. Show [supported strategic groups](ESS.md#strategic-activity-evidence) as coherent blocks synchronized with the visible time range, navigation and plan revision. Leave routine periods empty. Keep incomplete coverage distinguishable from a completed review. Provide keyboard, pointer and touch access to times, quantity and units, purposes, evidence, expected effects and limitations. Keep shared effects together. No additional graph annotations or default notifications.
 
 ## Graph history and quarter peaks
 
@@ -37,3 +45,9 @@ The measured monthly peak is a step series from its mapped source, including zer
 ## Notifications
 
 Apply ordinary notification configuration on restart. The optional HA destination supports notify entities or phone-specific actions. Deduplicate per notice and destination. Failed delivery remains retryable under its owner policy. Without a destination retain local evidence and mark phone delivery unconfigured. HA service acceptance is distinct from physical receipt.
+
+For a [proven conflict](PLANNING.md#conflicts-and-pending-decisions) notify the configured phone and expose the same evidence in the application. Identify the affected requests, deadlines and incompatible conditions. Show verified alternatives, each change, completion or residual shortfall, forecast cost and applicable quarter limits. Keep pending choices current. Show time remaining to act where known, consequences of waiting and any changed or withdrawn options. State when no verified option is available. Label an unresolved search separately. A phone notice, opening a review or dismissing it cannot change authority.
+
+Group related options while distinguishing independently selectable approvals from a genuinely joint [consent scope](ECONOMICS.md#consent-and-certificate-lifecycle). Show the supporting work, affected quarters, expiry and status. Bind the response to the reviewed revision. Do not apply a stale choice. Keep conflict, pending authorization, manual confirmation, rejected-plan escalation and measured-peak notices distinct. Deduplicate repeated displays of the same incident without hiding materially changed evidence.
+
+Before submitting or applying a response check the current option identity, scope and revision. Reopen current evidence when stale. Show the effect on each affected requirement and any independent work that can continue. No action follows from a timeout, receipt, silence or dismissal. Show only the current validity of a conditional grant, separately from the measured peak and automatic ceiling. Preserve [incident identity and handoff status](PERSISTENCE.md#incident-continuity) through restart.

@@ -209,6 +209,13 @@ class HomeAssistantAdapter:
             view["connection"] = {"ready": self.subscription.ready, "issue": self.subscription.error or None}
         return view
 
+    def meter_time(self, at: datetime) -> datetime:
+        # Attribute-only pushes and rereads do not advance the P1 clock.
+        counter = self.inputs.readings["quarter_import_kwh"]
+        row = self.subscription.rows.get(counter.entity_id, {})
+        received = row.get("state_received_at", counter.received_at)
+        return min(at, received, counter.reported_at or received)
+
     def direct_peak(
         self, c: Capabilities, at: datetime, ess_sent_at: datetime | None = None, *,
         ev_sent_at: datetime | None = None,
@@ -222,12 +229,8 @@ class HomeAssistantAdapter:
             return None
         if not 0 <= soc <= 100:
             return None
-        counter = self.inputs.readings["quarter_import_kwh"]
         quarter_at = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
-        counter_row = self.subscription.rows.get(counter.entity_id, {})
-        value_received_at = counter_row.get("state_received_at", counter.received_at)
-        # Re-evaluating the cache or receiving attributes cannot make an old total newer.
-        counter_at = min(at, value_received_at, counter.reported_at or value_received_at)
+        counter_at = self.meter_time(at)
         prefix = self.options.quarter_energy(quarter, counter_at)
         elapsed_hours = max(0.0, (counter_at - quarter_at).total_seconds()) / 3600
         # A delayed meter reset can report a prior-quarter total with a current timestamp.
@@ -251,7 +254,7 @@ class HomeAssistantAdapter:
                 confirmed = confirmed and meter.received_at > ev_sent_at and meter_at > ev_sent_at
         reference = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
         return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
-                          measured_ess_kw=ess)
+                          measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None)
 
     def cached_ev_observation(self, c: Capabilities, at: datetime, previous: Observation) -> Observation:
         if not self.subscription.ready:
@@ -304,30 +307,15 @@ class HomeAssistantAdapter:
         ev_kw, ess_kw = number("ev_kw"), number("ess_kw")
         pv_ac_kw = number("pv_ac_kw")
         house_kw = self.inputs.house_power(at)
-        quarter_kwh = self.options.quarter_energy(number("quarter_import_kwh"), at)
+        quarter_kwh = self.options.quarter_energy(number("quarter_import_kwh"), self.meter_time(at) if self.subscribed else at)
         ess_kwh = number("ess_soc") / 100 * c.ess_capacity_kwh
         if not 0 <= ess_kwh <= c.ess_capacity_kwh:
             raise ValueError("ESS state of charge outside physical bounds")
-        usable = max(0, ess_kwh - c.ess_automatic_kwh)
-        # Unknown initial inventory is conservatively restricted. New solar is proven only
-        # across fresh, import-free observations; restart never invents an eligible stock.
-        restricted = usable
-        if self.last_observation:
-            previous = self.last_observation
-            elapsed = (at - previous.at).total_seconds()
-            if 0 <= elapsed <= 30:
-                net_import = max(
-                    0,
-                    house_kw + ev_kw - pv_ac_kw - ess_kw,
-                )
-                restricted = min(
-                    usable, previous.ess_grid_kwh + net_import * elapsed / 3600 * c.ac_charge_efficiency
-                )
         prior = self.last_observation
         base = Observation(
             at, prior.ev_kwh if prior else 0., ess_kwh, False, house_kw, pv_ac_kw, number("pv_dc_kw"),
             ev_kw, ess_kw, quarter_kwh, number("monthly_peak_kw"),
-            prior.ev_phases if prior else c.phases[0], ess_grid_kwh=restricted,
+            prior.ev_phases if prior else c.phases[0],
         )
         observation = self.with_ev_readings(base, c, ev_row)
         self.last_observation = observation
@@ -385,6 +373,7 @@ class JsonForecastAdapter:
                 if not math.isfinite(value) or value < 0:
                     raise ValueError(f"Invalid {key}")
         intervals = []
+        grid = tuple(sorted(set(grid) | {a for a, _, _ in source if grid[0] < a < grid[-1]}))
         source_index = 0
         for left, right in zip(grid, grid[1:]):
             duration = (right - left).total_seconds()

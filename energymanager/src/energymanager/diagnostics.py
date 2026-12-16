@@ -624,7 +624,7 @@ class Diagnostics:
                     if not safe_content(data) or not safe_content(result_data):
                         raise ValueError('sensitive')
                     # Known execution/hold references; full snapshot/result are otherwise byte-preserved.
-                    references = {data.get('hold_plan_id')}
+                    references = {data.get('hold_plan_id'), ((data.get('execution') or {}).get('capture') or {}).get('previous'), (result_data.get('activation') or {}).get('candidate_id')}
                     execution = data.get('execution') or {}
                     for key in ('plan_id', 'accepted_plan_id', 'predecessor_plan_id', 'source_plan_id'):
                         references.add(execution.get(key))

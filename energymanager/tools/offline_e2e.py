@@ -21,9 +21,9 @@ from aiohttp.abc import AbstractResolver
 from aiohttp.test_utils import TestClient, TestServer
 
 from energymanager.configuration import configured_application
-from energymanager.domain import Goal, Snapshot
+from energymanager.domain import Snapshot
 from energymanager.hardware import HardwareControl
-from energymanager.validation import validate
+from energymanager.publication import check_execution_context
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.store import Store
@@ -51,7 +51,7 @@ class VerificationResolver(AbstractResolver):
 async def run(*, serve: bool = False, preview_fault: str | None = None,
               history_fixture: bool = False, routing_fixture: bool = False,
               ev_fault_fixture: bool = False, planner_failure_fixture: bool = False,
-              profiles_fixture: bool = False, deadline_margin_fixture: bool = False,
+              profiles_fixture: bool = False,
               feedback_fixture: bool = False, port: int = 8102, artifacts_dir: Path | None = None) -> None:
     issued = datetime.now(UTC)
     calls = []
@@ -506,11 +506,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 accepted = decision["result"]
                 frozen = Snapshot.from_dict(accepted.get("effective_snapshot") or decision["snapshot"])
                 assert accepted["valid"] and accepted["admission"]["passed"]
-                assert accepted["admission"]["input_digest"] == frozen.digest
-                assert accepted["intervals"] == (accepted.get("effective_snapshot") or decision["snapshot"])["intervals"]
-                assert accepted["planning_route"] == "v5_ordinary"
-                assert accepted["planning_model"] == "v5_joint"
-                assert not validate(frozen, accepted["flows"], accepted.get("service"), joint_routes=True, exact_ev=True)
+                assert accepted["input_digest"] == frozen.digest
+                assert accepted["format"] == 6 and accepted["planning_model"] == "v6"
+                check_execution_context(frozen, frozen, accepted)
                 assert "adoption_snapshot" not in accepted and "publication_repair" not in accepted
                 # Reconcile a cloned synthetic archive without starting an input, solver or actuator task.
                 recovery_store = Store(stem.with_name(stem.name + "-recovery").with_suffix(".sqlite"))
@@ -530,7 +528,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     assert recovered.plan_recovery.attempt(), recovered.plan_recovery.view()
                     recovery_seconds = monotonic() - before_recovery
                     assert recovered.ev_valid and recovered.ess_valid
-                    assert recovered.accepted == accepted and recovered.worker is None
+                    assert recovered.accepted == accepted and recovered.worker.process is None
                     assert len(calls) == calls_before_recovery
                 finally:
                     recovery_store.close()
@@ -550,7 +548,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     "accepted_seconds": current["planning_activity"]["elapsed_seconds"],
                     "fixture_seconds": monotonic() - before,
                     "intervals": len(current["accepted"]["intervals"]),
-                    "planning_route": accepted["planning_route"],
+                    "planning_model": accepted["planning_model"],
                     "planning_budget_seconds": application.policy.planning_budget_seconds,
                     "control_max_seconds": max(application.response_seconds, default=0),
                     "baseline_control_max_seconds": baseline_control_max,
@@ -591,18 +589,6 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 (run_directory / "offline-e2e.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
                 print(json.dumps(report, indent=2), flush=True)
                 if serve:
-                    if deadline_margin_fixture:
-                        if application.planning:
-                            application.planning.cancel()
-                            await asyncio.gather(application.planning, return_exceptions=True)
-                        goal = Goal("synthetic-margin", "SYNTHETIC PV margin display fixture",
-                                    application.now() + timedelta(days=1), 100)
-                        application.goals = (*application.goals, goal)
-                        application.deadline_warnings.update({"deadline_guard": {
-                            "status": "margin_shortfall", "scope": {
-                                "goal_id": goal.id, "revision": goal.revision, "title": goal.title,
-                                "deadline": goal.deadline.isoformat(),
-                                "target_kwh": goal.target(application.snapshot.capabilities, application.policy)}}})
                     if planner_failure_fixture:
                         # Freeze only the background planner so an accepted refresh
                         # cannot clear this explicitly labelled attention preview.
@@ -702,8 +688,6 @@ if __name__ == "__main__":
                         help="Show a SYNTHETIC unresolved EV incident and five-minute diagnostic trace")
     parser.add_argument("--planner-failure-fixture", action="store_true",
                         help="Record a SYNTHETIC rejected decision for diagnostic/export UI checks")
-    parser.add_argument("--deadline-margin-fixture", action="store_true",
-                        help="Show a SYNTHETIC deadline-margin warning; display evidence only, requires --serve")
     parser.add_argument("--feedback-fixture", action="store_true",
                         help="Enable local-only SYNTHETIC vehicle feedback/manual-reference preview controls")
     parser.add_argument("--input-fault", choices=("quarter", "stale", "unavailable", "read_failure", "charger", "progress"),
@@ -719,13 +703,11 @@ if __name__ == "__main__":
         parser.error("--ev-fault-fixture requires --serve")
     if arguments.planner_failure_fixture and not arguments.serve:
         parser.error("--planner-failure-fixture requires --serve")
-    if arguments.deadline_margin_fixture and not arguments.serve:
-        parser.error("--deadline-margin-fixture requires --serve")
     asyncio.run(run(serve=arguments.serve, preview_fault=arguments.input_fault,
                     history_fixture=arguments.history_fixture,
                     routing_fixture=arguments.routing_fixture,
                     ev_fault_fixture=arguments.ev_fault_fixture,
                     planner_failure_fixture=arguments.planner_failure_fixture,
-                    profiles_fixture=arguments.profiles_fixture, deadline_margin_fixture=arguments.deadline_margin_fixture,
+                    profiles_fixture=arguments.profiles_fixture,
                     feedback_fixture=arguments.feedback_fixture, port=arguments.port,
                     artifacts_dir=arguments.artifacts_dir))

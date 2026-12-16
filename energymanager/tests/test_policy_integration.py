@@ -6,81 +6,12 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from energymanager.adapters import HomeAssistantAdapter
-from energymanager.control import Command, FastControl, GuardedActuator
-from energymanager.domain import Goal, json_data
+from energymanager.control import Command, GuardedActuator
 from energymanager.forecasts import demo_snapshot
-from energymanager.planner import Planner
 from energymanager.service import Application
 from energymanager.store import Store
-from energymanager.validation import validate
 from energymanager.web import create_web
-from test_first_slice import tiny, solve
-
-
-def test_later_pv_cannot_erase_earlier_required_grid():
-    s = tiny(hours=2, ev=24, ess=2.8, house=0)
-    deadline = s.intervals[11].end
-    s = replace(
-        s,
-        goals=(Goal("early", "Early deadline", deadline, 42),),
-        intervals=tuple(replace(i, pv_ac_kw=4) if t >= 12 else i for t, i in enumerate(s.intervals)),
-    )
-    f = solve(s, optional=True)
-    assert sum(f["grid_ev"][:12]) > 0
-    assert sum(f["pv_ev"][12:]) > 0
-    assert validate(s, f) == []
-
-
-def test_no_forced_discharge_when_initial_soc_above_normal_ceiling():
-    s = tiny(ev=55, pv=4)
-    f = solve(s, optional=True, ceilings=[48] * len(s.intervals), tight_ceilings=True)
-    assert f["ev_energy"][-1] == pytest.approx(55)
-    assert sum(f["grid_ev"]) == pytest.approx(0)
-
-
-def test_permission_diagnostic_proposes_only_a_feasible_useful_extension():
-    s = tiny(hours=1, ev=24, house=0.4)
-    s = replace(
-        s,
-        policy=replace(s.policy, planning_budget_seconds=15),
-        goals=(Goal("urgent", "Urgent departure", s.intervals[-1].end, 47),),
-    )
-    result = Planner().plan(s)
-    assert result["valid"], result
-    assert result["goals"][0]["shortfall_kwh"] > 0.1
-    assert result["permission_proposals"], result["stages"]
-    assert 4 < result["permission_proposals"][0]["proposed_peak_kw"] <= 17
-    impossible = replace(s, goals=(replace(s.goals[0], target_soc_percent=100),))
-    result = Planner().plan(impossible)
-    assert result["valid"]
-    assert result["permission_proposals"] == []
-    assert min(result["flows"]["ev_energy"]) >= 0
-
-
-def test_optional_controller_cannot_draw_grid_during_source_loss():
-    s = tiny(hours=1, ev=24, pv=4)
-    f = solve(s, optional=True)
-    position = next(i for i, v in enumerate(f["pv_ev"]) if v > 1)
-    plan = {
-        "id": "accepted",
-        "flows": f,
-        "intervals": json_data(s.intervals),
-        "goals": [],
-        "reasons": [{"kind": "joint_capture"}],
-    }
-    at = s.intervals[position].start
-    o = replace(
-        s.observation,
-        at=at,
-        ev_kwh=f["ev_energy"][position],
-        pv_ac_kw=0,
-        pv_dc_kw=0,
-        ess_kwh=s.capabilities.ess_min_kwh,
-        ess_grid_kwh=0,
-        house_kw=0.5,
-    )
-    command = FastControl(s.capabilities, s.policy).tick(o, at, plan, 1)
-    assert command.ev_kw == 0
+from test_first_slice import tiny
 
 
 async def test_ha_measurements_and_actuator_calls_against_local_http_server():
@@ -153,7 +84,7 @@ async def test_ha_measurements_and_actuator_calls_against_local_http_server():
             assert (
                 unknown.ev_kwh == observation.ev_kwh
             )  # explicitly labelled last-known, never current evidence
-            assert unknown.ess_grid_kwh == pytest.approx(unknown.ess_kwh - s.capabilities.ess_min_kwh)
+            assert unknown.ess_grid_kwh==0.
             from energymanager.control import FastControl
 
             command = FastControl(s.capabilities, s.policy).tick(unknown, unknown.at, None, 2)
@@ -196,9 +127,9 @@ async def test_goal_edit_approval_delete_round_trip_api_and_same_origin(tmp_path
             json={"state": "granted", "peak_kw": 6, "revision": goal["revision"]},
             headers=headers,
         )
-        assert response.status == 200
+        assert response.status == 400  # no scoped offer
         response = await client.get("/api/state")
-        assert (await response.json())["goals"][0]["approval_state"] == "granted"
+        assert (await response.json())["goals"][0]["approval_state"] == "none"
         response = await client.post(
             "/api/replan", json={}, headers={**headers, "Origin": "http://evil.invalid"}
         )

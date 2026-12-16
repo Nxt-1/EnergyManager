@@ -1,5 +1,7 @@
 # Live control
 
+**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+
 This specification owns cross-device authority and protection. Refer to [Inputs](INPUTS.md) for HA and P1 quality, [EV](EV.md) and [ESS](ESS.md) for device behavior, [Planning](PLANNING.md#admission-and-recovery) for admission and [Persistence](PERSISTENCE.md) for recovery records.
 
 ## Hardware authority
@@ -12,7 +14,7 @@ Master off revokes ordinary authority immediately and independently requests per
 
 Fast control responds to relevant state updates, accepted plans and timers, including protocol, rollover and health deadlines. EV and ESS have independent serialized writers. Replace stale queued targets with the latest applicable intent. Recheck generation/expiry, device availability, current permissions and safety around each asynchronous write. Slow or pending EV commands cannot block eligible ESS dispatch. Actual acknowledgements and measured response can arrive later and have separate meaning.
 
-Keep ordinary variation in the next planning inputs. Trigger a fresh request for applicable structural changes. A still-admitted plan can run while calculation and historical work proceed. Preserve ledger and authorization boundaries when invalidating only part of a plan. Recheck source restrictions and quantity limits whenever modulating work.
+Keep ordinary variation in the next planning inputs. Trigger a fresh request for applicable structural changes. A still-admitted plan can run while calculation and historical work proceed. Preserve ledger and authorization boundaries when invalidating only part of a plan. Recheck applicable source and destination intent, [quarter authority](ECONOMICS.md#consent-and-certificate-lifecycle), [manual remainder](EV.md#unreliable-feedback-and-bounded-manual-recovery) and [directional allowance](ESS.md#planned-dispatch-and-delivery) whenever modulating work. Schedule wakes for actual command, delivery and permission boundaries even without an input change. Expired work cannot be sent late. Respect [appliance start guards](APPLIANCES.md#guarded-bosch-execution) and reconcile an ambiguous start without replay.
 
 Loss of an action's required input removes that action's authority. If the ESS command path still works, request the zero AC target for affected ESS dispatch. Complete subscription loss revokes prior-cache authority and leaves physical state unknown until fresh evidence. Reconcile on a validated new epoch. A valid independent meter may still protect the quarter when the combined household estimate has degraded. Local inverter fallback and command mapping are installation checks.
 
@@ -22,9 +24,13 @@ Use actual direct P1 imported energy already accumulated plus the time integral 
 
 Prefer reducing controlled EV current within legal bounds, then pause where the required reduction falls below minimum. Treat EV hands-off as externally controlled measured load, without hypothetical curtailment credit. Use physically available ESS dispatch for the remaining threat and to bridge measured load-response delay if the quarter would otherwise be at risk. The current quarter can use stock intended for a later peak where protection requires it. Apply the device-specific reserve limit and timing in [ESS](ESS.md#quarter-protection-dispatch). Recognize unavoidable excess when independent uncontrolled demand exceeds the possible response. Measured peak notices and projected peak indicators have separate evidence.
 
+This order applies only to immediate physical protection. It gives no scheduling priority or conflict resolution rule. Recompute the threat and remaining authorized capacity when support expires, including mid-quarter. Keep energy already imported, stop relying on expired shared headroom and retain independent authority. A bridge discharges only under the applicable ESS protection limits. Reconcile actual response, measured reserve use and any recovery obligation. Protection grants no future discretionary capacity.
+
 ## Startup, shutdown and recovery
 
 After restart, restore only compatible still-usable admitted instructions from the selected durable store. Review archived snapshot/digest and acceptance/activation, loaded configuration and goal/permission identity, remaining horizon and forecast freshness, fresh observations and actual charger progress. Unknown connection/phase, missing advancing readbacks, latched/reported faults, travel boundaries or a revoked scope prevent affected recovery. A structural invalidation or explicit Off cancels a pending startup candidate. Failed/missing or incompatible historical context requires a fresh plan with a visible reason.
+
+Require [current protocol and durable activation](PERSISTENCE.md#decision-evidence-and-activation). Reconcile unresolved activation outcomes before adopting a stored reference. Reconstruct the applicable [handover](PLANNING.md#logical-work-and-handover) from current evidence, including manual counters, active reserve events, remaining ESS windows and in-flight appliance starts. Restart cannot replenish an allowance, revive a grant, repeat a write or reset a protection clock. Keep independent protection available under its own gates.
 
 Preserve the original evidence and remaining live authority. Do not manufacture OFF time or command acknowledgements from startup dry-run values. An uncertain phase follows the guarded device protocol. A candidate recorded without timely activation cannot replace the previously recoverable plan. See [decision evidence and activation](PERSISTENCE.md#decision-evidence-and-activation).
 

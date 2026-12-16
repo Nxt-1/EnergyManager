@@ -255,6 +255,8 @@ class Store:
         if require_authority:
             require_authority()
         with connection:
+            if disposition=="accepted" and result.get("format")==6 and not result.get("activation"):
+                raise ValueError("V6 requires an archived activation")
             if disposition == "accepted" and "activation" in result:
                 self.require_archived_candidate(connection, snapshot, result)
             connection.execute(
@@ -310,7 +312,11 @@ class Store:
         if found is None or found[:2] != (snapshot.digest, "adoption_candidate"):
             raise ValueError("Activation must refer to an archived candidate for this snapshot")
         candidate = json.loads(read_archive(found[2]))
-        if candidate.get("candidate_for") != result["id"] or candidate.get("flows") != result["flows"]:
+        transient={"id","candidate_for","execution_admission","admission","adopted_at","publication_at","execution_context","activation"}
+        def immutable(row:dict[str,Any])->str:
+            return encode({k:v for k,v in row.items() if k not in transient})
+        if (candidate.get("candidate_for")!=result["id"] or result.get("format")!=6
+                or result.get("request_id")!=activation["request_id"] or immutable(candidate)!=immutable(result)):
             raise ValueError("Activation changed the archived candidate identity or trajectory")
 
     def activate_admission(self, snapshot: Any, result: dict[str, Any], current: Callable[[], bool]) -> bool:
@@ -345,6 +351,24 @@ class Store:
                 "seconds": result.get("seconds"),
             })
         return entries
+
+    # Read history and the current activation pointer in one statement. An
+    # accepted row remains in history after the pointer has moved elsewhere.
+    activation_query = (
+        "SELECT d.digest,d.snapshot,d.result,s.value FROM decisions d "
+        "JOIN state s ON s.key='accepted' WHERE d.id=? AND d.disposition='accepted'"
+    )
+
+    def activation_matches(self, digest: str, expected: dict[str, Any]) -> bool:
+        try:
+            with self.history(5.) as connection:
+                row = connection.execute(self.activation_query, (expected["id"],)).fetchone()
+            return bool(
+                row and row[0] == digest and sha256(read_archive(row[1]).encode()).hexdigest() == digest
+                and json.loads(read_archive(row[2])) == expected == json.loads(read_archive(row[3]))
+            )
+        except (sqlite3.Error, ValueError, zlib.error, TypeError) as exc:
+            raise StorageUnavailable("Cannot confirm current activation") from exc
 
     def decision(self, identity: str, *, separate_connection: bool = False) -> dict[str, Any] | None:
         statement = "SELECT digest,snapshot,result,disposition FROM decisions WHERE id=?"

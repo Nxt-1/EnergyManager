@@ -116,18 +116,7 @@ class ApplianceRuns:
                     raise ValueError("Dishwasher request changed; refresh before editing")
                 run.update(deadline=preview["deadline"],asap=preview["asap"],approved_peak_kw=None)
             else:
-                conflict = run.get("conflict")
-                choice = body.get("choice")
-                if (not conflict or body.get("proposal_id") != conflict.get("proposal_id")
-                        or choice not in ("later","on_time") or not conflict.get(choice)):
-                    raise ValueError("That alternative is no longer available")
-                proposal = conflict[choice]
-                if choice == "later":
-                    run.update(deadline=proposal["estimated_finish"],asap=False,approved_peak_kw=None)
-                else:
-                    if body.get("approved") is not True:
-                        raise ValueError("Explicit approval of the shown peak is required")
-                    run["approved_peak_kw"] = proposal["peak_kw"]
+                raise ValueError("Use the current shared decision")
             self.saved["revision"] += 1
             run.update(revision=self.saved["revision"],planned_start=None,estimated_finish=None,plan_id=None,conflict=None,blocked=None)
             self.changed("dishwasher_request_changed")
@@ -251,11 +240,6 @@ class ApplianceRuns:
                 self.last_eligibility = eligible
                 run["blocked"] = self.start_reason()
                 await self.execute()
-                if run.get("conflict") and (self.last_notice is None or (now-self.last_notice).total_seconds()>=60):
-                    self.last_notice = now
-                    await self.app.notifications.inform("dishwasher-choice-"+run["id"],{
-                        "message":"Dishwasher needs a deadline/peak choice. Open Appliances to review the alternatives.",
-                        "run_id":run["id"],"revision":run["revision"],"deadline":run["deadline"]})
         self.error = None
         self.persist()
 
@@ -280,8 +264,6 @@ class ApplianceRuns:
             self.native_delay()
         except ValueError as exc:
             return str(exc)
-        if self.run.get("conflict"):
-            return "Waiting for your deadline/peak choice"
         return bosch.authority_reason()
 
     def accepted(self, plan: dict[str,Any]) -> None:
@@ -289,10 +271,7 @@ class ApplianceRuns:
         if not run or run["phase"] != "queued":
             return
         evidence = plan.get("appliance") or {}
-        conflict = plan.get("appliance_conflict")
-        if conflict and conflict["id"]==run["id"] and conflict["revision"]==run["revision"]:
-            run.update(conflict=conflict,planned_start=None)
-        elif evidence.get("id")==run["id"] and evidence.get("revision")==run["revision"]:
+        if evidence.get("id")==run["id"] and evidence.get("revision")==run["revision"]:
             run.update(conflict=None,planned_start=evidence.get("planned_start"),estimated_finish=evidence.get("estimated_finish"),plan_id=plan["id"])
         self.persist()
 
@@ -301,10 +280,12 @@ class ApplianceRuns:
         if not run or run["phase"] != "queued" or not run.get("planned_start") or self.start_reason():
             return
         plan = self.app.accepted
-        if (not plan or plan["id"] != run.get("plan_id") or plan["revision"] != self.app.revision
+        if (not plan or plan["id"] != run.get("plan_id") or self.app.revision not in (plan["revision"], getattr(self.app, "grant_revision", None))
                 or not plan.get("admission",{}).get("passed")):
             return
         now = self.app.now()
+        if not self.app.start_permitted(run,now):
+            return
         observation = self.app.observation
         if (observation.quality != "measured" or not 0 <= (now-observation.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
                 or (now-instant(plan["forecast_at"])).total_seconds()>self.app.policy.forecast_max_age_seconds):
@@ -318,12 +299,14 @@ class ApplianceRuns:
             return
         self.native_delay()
         bosch = self.app.appliance_profiles.bosch
+        generation = self.app.revision
         previous_command = bosch.last_command
         run.update(phase="starting",command_at=now.isoformat())
         self.persist()  # An ambiguous write is never automatically repeated, including after restart.
         try:
             await self.app.appliance_profiles.bosch.command({"command":"start","program":run["program"]},
-                authorize=lambda: self.run is run and run["phase"]=="starting" and self.app.revision==plan["revision"])
+                authorize=lambda: self.run is run and run["phase"]=="starting" and self.app.revision == generation
+                and self.app.accepted is plan and self.app.start_permitted(run, self.app.now()))
         except ValueError as exc:
             if bosch.last_command is previous_command:
                 run.update(phase="queued",command_at=None,planned_start=None,estimated_finish=None,plan_id=None,blocked=str(exc))
@@ -331,12 +314,3 @@ class ApplianceRuns:
             else:
                 run.update(phase="attention",blocked=str(exc))
             self.persist()
-
-    def peak_limit(self) -> float | None:
-        run = self.run
-        bosch = self.app.appliance_profiles.bosch
-        if (not run or run["phase"] != "running" or bosch.at is None
-                or (self.app.now()-instant(bosch.at)).total_seconds()>15
-                or bosch.value("operation") != "run" or bosch.value("active_program") != run["program"]):
-            return None
-        return max(self.app.policy.automatic_peak_kw,run.get("approved_peak_kw") or 0)

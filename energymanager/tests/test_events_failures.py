@@ -10,7 +10,7 @@ from energymanager.forecasts import demo_snapshot
 from energymanager.planner import Planner
 from energymanager.service import Application
 from energymanager.store import Store
-from test_first_slice import tiny
+from test_first_slice import tiny,week
 
 
 class ProtectiveActuator(FakeActuator):
@@ -27,28 +27,31 @@ class ProtectiveActuator(FakeActuator):
 
 
 def test_timeout_and_malformed_solution_are_not_infeasibility(monkeypatch):
-    s = tiny()
-    planner = Planner()
-    monkeypatch.setattr(
-        planner, "run_model", lambda *a, **k: {"status": "Time limit reached", "feasible": False}
-    )
-    result = planner.plan(s)
-    assert not result["valid"]
-    assert result["status"] == "Time limit reached"
-    assert result.get("permission_proposals", []) == []
-    monkeypatch.setattr(
-        planner, "run_model", lambda *a, **k: {"status": "Optimal", "feasible": True, "flows": {}}
-    )
-    result = planner.plan(s)
-    assert result["status"] == "invalid_solution"
-    assert not result["valid"]
+    from energymanager.v6.planning import Outcome
+    from energymanager.publication import check_execution_context
+    s=week(tiny())
+    planner=Planner()
+    async def timeout(*args,**kwargs):
+        return Outcome("cutoff",None,{})
+    monkeypatch.setattr(planner.runtime,"plan",timeout)
+    result=planner.plan(s)
+    assert not result["valid"] and result["status"]=="cutoff" and not result.get("proposal")
+    result.update(valid=True,status="verified")
+    with pytest.raises((KeyError,ValueError)):
+        check_execution_context(s,s,result)
 
 
 async def test_real_solve_does_not_block_control_and_disconnect_cannot_be_resurrected(tmp_path):
-    short = tiny(hours=2, ev=24, house=0.4, planning_budget_seconds=3)
-    short = replace(short, goals=(Goal("charge", "Charge", short.intervals[-1].end, 45),))
-    accepted = Planner().plan(short)
-    assert accepted["valid"]
+    # This first solve only supplies the prior plan. Its search must not
+    # depend on fitting worker startup and verification into three seconds.
+    short = tiny(hours=2, ev=24, house=0.4)
+    goal = Goal("charge", "Charge", short.intervals[-1].end, 45)
+    prior = week(replace(short, goals=(goal,)))
+    accepted = await asyncio.to_thread(Planner().plan, prior)
+    assert accepted["valid"], (accepted["status"], accepted["seconds"], accepted["stages"][-3:])
+    assert accepted["status"] == "verified"
+    assert any(power > 0 for power in accepted["flows"]["ev_kw"])
+    accepted["adopted_at"] = short.observation.at.isoformat()
     full = demo_snapshot(
         start=short.observation.at,
         policy=replace(short.policy, planning_budget_seconds=4, control_period_seconds=0.02),
@@ -107,11 +110,11 @@ def test_oversized_trip_keeps_post_return_state_unknown():
         goals=goals,
         intervals=apply_requirements(s.intervals, goals, s.observation, s.capabilities, s.policy),
     )
-    result = Planner().plan(s)
+    result = Planner().plan(week(s))
     assert result["valid"], result
     assert result["goals"][0]["external_charging_required"]
-    assert result["goals"][1]["planned_kwh"] is None
-    assert result["goals"][1]["status"] == "unknown_return_state"
-    assert not result["summary"]["ev_terminal_state_known"]
-    assert sum(result["flows"]["grid_ev"]) == pytest.approx(0)
-    assert all(i["available"] is False for i in result["intervals"][12:])
+    assert result["goals"][1]["stock_kwh"] is None
+    assert result["goals"][1]["status"] == "unknown"
+    assert not result["flows"]["ev_energy"][-1]
+    assert sum(result["flows"]["ev_import_kw"]) == pytest.approx(0)
+    assert all(i["available"] is False for i in result["intervals"] if i["start"]>=trip.deadline.isoformat())
