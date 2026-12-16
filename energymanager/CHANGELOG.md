@@ -1,3 +1,7 @@
+## 6.0.2 - ESS delivery after measurement gaps
+
+- After measurements recover, the battery can resume supplying or charging within its existing allowance. Each timed gap consumes the maximum possible AC energy for its duration. Missing history still blocks the affected allowance.
+
 ## 6.0.1 - Strategic battery explanations
 
 - Fixed “Unknown evidence record Intervention” when saving a battery explanation after plan acceptance. The dashboard can show the activity and the decision download retains the comparison. Previously missing explanations are not reconstructed.

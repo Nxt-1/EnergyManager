@@ -22,22 +22,29 @@ class PowerSpan:
 
 
 def directional_kwh(
-    spans: tuple[PowerSpan, ...], start: datetime, end: datetime, direction: int
+    spans: tuple[PowerSpan, ...], start: datetime, end: datetime, direction: int, *, gap_limit_kw: float | None = None
 ) -> float | None:
-    """Integrate measured signed AC power (positive supplies the bus). None denotes incomplete support."""
-    cursor, stop = instant(start), instant(end)
+    """Return directional kWh. Only allowance accounting may bound explicit gaps at the AC limit."""
+    start, stop = instant(start), instant(end)
+    cursor = start
     if direction not in (-1, 1) or cursor > stop:
         raise ValueError("Invalid directional query")
     if cursor == stop:
         return 0.0
     energies = []
     for span in spans:
-        left, right = max(instant(span.start), instant(start)), min(instant(span.end), stop)
+        left, right = max(instant(span.start), start), min(instant(span.end), stop)
         if right <= left:
             continue
-        if left != cursor or span.kw is None:
+        if left != cursor:
             return None
-        energies.append(max(0.0, direction * span.kw) * (right - left).total_seconds() / 3600)
+        if span.kw is None:
+            if gap_limit_kw is None or not isfinite(gap_limit_kw) or gap_limit_kw <= 0:
+                return None
+            power = gap_limit_kw
+        else:
+            power = max(0.0, direction * span.kw)
+        energies.append(power * (right - left).total_seconds() / 3600)
         cursor = right
     return fsum(energies) if cursor == stop else None
 
@@ -65,6 +72,8 @@ class Allowance:
         at: datetime,
         measured: tuple[PowerSpan, ...],
         prior: "Allowance | None" = None,
+        *,
+        gap_limit_kw: float | None = None,
     ) -> "Allowance":
         if not schedule or not window_id or not purpose:
             raise ValueError("Missing dispatch window")
@@ -92,24 +101,28 @@ class Allowance:
                 start, full = prior.start, prior.full_kwh
             else:
                 full = min(full, prior.full_kwh)
-            previous = prior._supported_remaining(adopted, measured)
+            previous = prior._supported_remaining(adopted, measured, gap_limit_kw)
             if previous is None:
                 pending = (*pending,*prior.pending_limits, (prior.adopted, prior.future_kwh))
             else:
                 future = min(future, previous)
         return cls(window_id, purpose, direction, start, end, adopted, full, future, pending)
 
-    def remaining(self, at: datetime, measured: tuple[PowerSpan, ...]) -> float:
+    def remaining(
+        self, at: datetime, measured: tuple[PowerSpan, ...], *, gap_limit_kw: float | None = None
+    ) -> float:
         at = instant(at)
         if not self.adopted <= at < self.end:
             return 0.0
-        return self._supported_remaining(at, measured) or 0.0
+        return self._supported_remaining(at, measured, gap_limit_kw) or 0.0
 
-    def _supported_remaining(self, at: datetime, measured: tuple[PowerSpan, ...]) -> float | None:
+    def _supported_remaining(
+        self, at: datetime, measured: tuple[PowerSpan, ...], gap_limit_kw: float | None
+    ) -> float | None:
         remaining = self.full_kwh
         limits = ((self.start, self.full_kwh), *self.pending_limits, (self.adopted, self.future_kwh))
         for since, budget in limits:
-            spent = directional_kwh(measured, since, at, self.direction)
+            spent = directional_kwh(measured, since, at, self.direction, gap_limit_kw=gap_limit_kw)
             if spent is None:
                 return None
             remaining = min(remaining, budget - spent)

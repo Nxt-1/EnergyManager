@@ -1,6 +1,6 @@
 # ESS
 
-**Approved V6 target · [F6 closed 15 December 2026](../research/V6_PACKAGE_4.md).** The published [V5 contracts](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remain in force. Implementation and verification are pending.
+**V6.** [F6 baseline](../research/V6_PACKAGE_4.md) with the approved 6.0.2 measurement-gap amendment. See [work state](../WORK_STATE.md) for publication and site status.
 
 This specification owns battery constraints, inverter-facing intent and measured delivery. Read [Live control](LIVE_CONTROL.md#quarter-hour-protection) and [Inputs](INPUTS.md#meter-boundaries) when changing peak intervention. Read [Optimization model](OPTIMIZATION_MODEL.md) and [Economics](ECONOMICS.md) when changing planned allocations.
 
@@ -18,13 +18,18 @@ Ordinary dispatch follows accepted charge, discharge or idle intent and its sour
 
 For each authorized dispatch window integrate the planned AC power in its direction over actual elapsed hours. Retain its identity, limits, purpose and expiry independently of LP and publication subdivisions. Instantaneous power can vary to meet the intent under device bounds, approved source/destination, remaining window energy and the current quarter budget. Household support is an upper allowance. It may deliver less if demand is absent. Explicit reserve charge and scheduled export for PV headroom have an energy target and time window. Do not make up a deficit by creating unplanned export or grid charge. Material shortfalls can inform later planning.
 
-For charge and discharge separately integrate measured AC power magnitude in that direction over elapsed time. Opposite delivery never refunds spent energy. Preserve boundary readings, uncertainty, source and attribution. An acknowledgement, requested setpoint or forecast supplies no measured credit. At actual adoption `a` within a window `[s,e)` and current instant `t` in `[a,e)`, let `B` be the authorized full-window energy, `F` the integral of the authorized directional schedule over `[a,e)`, limited by any tighter still-binding remainder at adoption and `M(x,y)` measured directional kWh over `[x,y)`.
+For charge and discharge separately integrate measured AC power magnitude in that direction over elapsed time. Opposite delivery never refunds spent energy. Preserve boundary readings, uncertainty, source and attribution. An acknowledgement, requested setpoint or forecast supplies no measured credit.
+
+At actual adoption `a` within `[s,e)`, let `B` be the authorized full-window energy and `F` the authorized directional schedule over `[a,e)`, limited by any tighter still-binding remainder at adoption. For each interval `[x,y)`, `M` counts only measured directional kWh and `U` bounds unmeasured use.
 
 ```text
-remaining(t) = max(0, min(B − M(s,t), F − M(a,t)))
+U(x,y) = sum(directional AC limit in kW × hours of each recorded gap inside [x,y))
+remaining(t) = max(0, min(B - M(s,t) - U(s,t), F - M(a,t) - U(a,t)))
 ```
 
-Include the actual prefix before adoption. For a future window use its start when reached. If either measurement span is unsupported, including a gap, give that direction zero usable allowance for the affected window unless reliable coverage is restored. Never assume zero use. Deduct measured delivery once from each applicable budget. At expiry no remainder carries forward. Account for pending response near exhaustion and wake at actual changes and expiry even without a new measurement. Physical power, stock, control and peak constraints continue to bind.
+Include the actual prefix before adoption. For a future window use its start when reached. Deduct each gap only for the part within each applicable budget, including any tighter inherited limit. Use the configured physical AC charging maximum for charge and AC discharge maximum for supply and scheduled export. Preserve a higher prior bound across restart while earlier history can apply. Count downtime from the last recorded boundary to the next reading as unmeasured. At 2.5 kW a 1.824734 s gap consumes at most 1.2672 Wh. Keep that amount separate from measured delivery, stock, reserve recovery and task completion.
+
+A missing prefix, discontinuous or overlapping records, or a gap without a valid physical bound leave zero usable allowance for the affected budget. A timed gap never authorizes control with unavailable live inputs. Resume ordinary dispatch only with current valid inputs and positive remaining authority. At expiry no remainder carries forward. Account for pending response near exhaustion and wake at actual changes and expiry even without a new measurement. Physical power, stock, control and peak constraints continue to bind.
 
 On compatible replacement preserve the original window, its measured use and any still-binding unspent allowance. Recompute the new plan's future slice at adoption and intersect applicable limits. Merely subdividing a window or changing plan identity must neither replenish nor independently shrink the allowance. A genuinely changed instruction must establish its own valid scope and reconcile overlapping use before dispatch. Never turn unused energy into permission for another direction or a later window. Keep [live protection](#quarter-protection-dispatch) distinct and include actual physical delivery in the applicable measurement history.
 

@@ -2,6 +2,10 @@
 
 Read the tested revision, scope and limitations before reusing an outcome. Current requirements are in [Architecture](ARCHITECTURE.md). External references below are relative to the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). For moved artifacts use `checkpoints/storage-migration-2026-11-13/migration.json`. Keep supplied data there and preserve original evidence.
 
+## 6.0.2 ESS measurement gaps
+
+`tests/test_ess_gap_budget.py` extends the [directional delivery checks](research/V6_PACKAGE_1.md#f7-implementation-and-verification) with a timed outage, resumed demand, asymmetric AC limits, export, replacement, restart and exhaustion. Check that the gap remains unmeasured, only the affected overlap consumes each budget, and missing history or invalid bounds still block it. These are offline checks.
+
 ## 6.0.1 strategic explanation regression
 
 `tests/test_decision_export.py::test_19_nonempty_ess_explanation_survives_restart_and_export` exercises the diagnostic worker after synthetic acceptance, checks the unchanged accepted reference and reopens SQLite. The dashboard summary omits the detailed comparison, which must survive in the decision download with its typed intervention. On 6.0.0 the same case reports `Unknown evidence record Intervention`. The check does not exercise live devices or recover missing reports.

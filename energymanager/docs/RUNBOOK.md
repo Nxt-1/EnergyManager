@@ -8,10 +8,11 @@ For historical V5.0.12 behavior use the [published specifications](https://githu
 
 ## Development coordination and current work state
 
-Before isolated implementation, identify the approved task, current owner and shared
-workflow baseline. Publish that approved baseline on main within the user's existing
-publishing authorization, then branch from it; keep separate pending design drafts out
-of the baseline. Existing branches reconcile the latest shared records before integration.
+Before implementation, identify the approved task, current owner and published workflow
+baseline. A small, isolated fix can be developed on main when the checkout is clean
+and matches published main. Use separate branches from the approved baseline for
+large releases, parallel work or unrelated local changes. Keep pending drafts separate
+and reconcile shared records before integration.
 
 For project coordination, message another chat only when the assigned work is complete
 or when a question needs that chat's answer to proceed. This applies in both directions.
@@ -255,15 +256,22 @@ large fixture as a routine check for unrelated changes.
 [CI](../../.github/workflows/ci.yml) and the
 [image-publication workflow](../../.github/workflows/publish.yml) define the current
 commands, checks and build targets. Use those sources rather than a copied test list.
-CI runs the main checks and the two offline application fixtures in parallel. Before
-advancing main, verify the candidate CI and reconcile the current baseline. On a
-fast-forward push to main, CI reuses a successful run of the CI workflow from a branch
+For a small fix already authorized for publication, reconcile published main, complete
+local verification and fast-forward main with the versioned commit in one push.
+This also works from an isolated local branch. The workflow runs the checks and both
+offline fixtures in parallel, then publishes automatically on success.
+If CI fails, the commit is on main but publication is blocked. Investigate the failure.
+Use a separate branch when only CI is authorized or repository rules require it.
+
+On a fast-forward push to main, CI can reuse a successful run from a branch
 push in this repository on the exact integrated SHA. If no eligible run exists, or if
 the lookup fails, main runs all checks on its own revision. A push resulting from a merge
 or rebase that changes the SHA therefore runs full CI unless that exact integrated SHA
 was already checked on a branch push. The `test` job reports the result of the full
-checks or links the reused run. Publication requires that job to pass. Verify the
-registry digest separately.
+checks or links the reused run. Publication requires that job to pass. When reusing
+branch results, check the publication job explicitly. It was skipped on the
+[6.0.0 main push](https://github.com/Nxt-1/EnergyManager/actions/runs/49822617306).
+Verify the registry digest separately.
 
 Keep application releases ordered on main. Integrate earlier releases and reconcile
 latest shared documents and announced drafts before publication; preserve unrelated

@@ -64,8 +64,8 @@ class FastControl:
         self.estimated_quarter_kwh = 0.0
         self.last_import_kw = 0.0
         self.peak = LivePeak(capabilities, policy)
-        self.ess_delivery = EssDelivery()
-        self.ess_export_delivery = EssDelivery()
+        self.ess_delivery = EssDelivery(capabilities)
+        self.ess_export_delivery = EssDelivery(capabilities)
         self.ess_reserve = EssReserve()
         self.ev_task = task if task and isinstance(task.get("execution_key"),str) else None
         self.peak_evidence: dict[str, Any] = {}
