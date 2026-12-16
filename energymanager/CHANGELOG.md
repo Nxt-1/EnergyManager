@@ -1,3 +1,7 @@
+## 6.0.5 - Graph and session updates
+
+- The graphs and scheduled sessions now switch plans together when the battery strategy review finishes. An incomplete or failed review still releases the new plan. Live readings and battery control continue immediately.
+
 ## 6.0.4 - ESS timeline coverage
 
 - An unchecked battery activity no longer turns the rest of the week white. New reviews keep ordinary periods blue and show confirmed strategies in their own colours. Older incomplete reviews lack the timing needed to fill in the gaps.

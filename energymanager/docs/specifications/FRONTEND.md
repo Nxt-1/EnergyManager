@@ -34,6 +34,8 @@ The shared [EV trip calendar](EV.md#trip-calendar-and-synchronization) reflows i
 
 ### Strategic ESS timeline
 
+On Overview and Planning, keep the previous plotted plan, scheduled sessions and their details together while the new plan's strategy review task is running. With no previous pair, wait for the review before showing the new forecast. Publish the pair on the next refresh after the task ends, including partial results, timeout, cancellation or failure. Only the latest accepted plan can replace the pair. Clear it if the plan is removed. Use the current task's lifetime for `strategic_pending`, independent of the stored review status. Keep live observations, other dashboard data and control current.
+
 On both dashboards fill the ESS lane in Scheduled sessions across the visible power graph range. Follow navigation, zoom and plan changes. Split history from the future at the current instant. Use the actual constituent periods of [supported strategic groups](ESS.md#strategic-activity-evidence), including gaps. Show one primary colour per period. Identify it through the accessible name, tooltip and segment details. Omit the legend beneath the lane. Resolve overlaps in the order below for display only.
 
 | Label | Colour | Evidence |
@@ -47,7 +49,7 @@ On both dashboards fill the ESS lane in Scheduled sessions across the visible po
 | Normal operation | ESS blue #007ac2 | Routine solar charging, household supply or idle time within confirmed coverage |
 | Unavailable | White with a subtle outline | Missing, restricted or inconclusive evidence |
 
-Use the current accepted plan and its matching review for future activity. Split the timeline at reviewed interval boundaries. Within reviewed periods, show normal operation wherever no relevant strategy applies. Outside those periods, retain supported purposes and leave the rest unavailable. Limit incomplete review notices to the affected periods. For older reviews without interval coverage, only a completed review establishes normal operation.
+Use the displayed accepted plan and its matching review for future activity. Split the timeline at reviewed interval boundaries. Within reviewed periods, show normal operation wherever no relevant strategy applies. Outside those periods, retain supported purposes and leave the rest unavailable. Limit incomplete review notices to the affected periods. For older reviews without interval coverage, only a completed review establishes normal operation.
 
 Apply the same coverage rule to the matching archived review for historical activity. History also requires [controller and measurement evidence](ESS.md#strategic-activity-evidence). Identify historical restrictions in details. Never project a replacement plan backwards.
 

@@ -12,6 +12,14 @@ export function requestError(error, path, method = 'GET') {
   return result;
 }
 
+// Delay only the plotted plan and its session details. Polling, live data and controls stay current.
+export function graphDisplay(current, previous) {
+  if (!current.strategic_pending || !current.accepted) return current;
+  return {...current, accepted: previous?.accepted ?? null, strategic: previous?.strategic,
+    revision: previous?.revision, plan_recovery: previous?.plan_recovery,
+    capabilities: previous?.capabilities ?? current.capabilities};
+}
+
 export class StatePoller {
   constructor(request) {
     this.request = request;

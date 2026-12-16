@@ -33,6 +33,24 @@ def app(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_strategy_pending_tracks_task_lifetime_even_on_failure_or_cancellation(app):
+    async def fail():
+        raise TimeoutError("synthetic review timeout")
+
+    assert not app.state()["strategic_pending"]
+    app.explanation = asyncio.create_task(fail())
+    assert app.state()["strategic_pending"]
+    with pytest.raises(TimeoutError):
+        await app.explanation
+    assert not app.state()["strategic_pending"]
+    app.explanation = asyncio.create_task(asyncio.sleep(0))
+    app.explanation.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await app.explanation
+    assert not app.state()["strategic_pending"]
+
+
+@pytest.mark.asyncio
 async def test_07_08_18_19_20_whole_application(app, monkeypatch):
     done = asyncio.Event()
     real = app.store.activate_admission
@@ -76,6 +94,7 @@ async def test_07_08_18_19_20_whole_application(app, monkeypatch):
         assert not app.control_task.done()
         if app.explanation:
             await app.explanation
+        assert not app.state()["strategic_pending"]
         diagnostics = app.store.get("v6.strategic")
         assert diagnostics["status"] in ("incomplete", "complete")
         assert diagnostics["plan_id"] == plan["id"]

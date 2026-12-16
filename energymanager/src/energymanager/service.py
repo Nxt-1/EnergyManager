@@ -1836,6 +1836,7 @@ class Application:
             "plan_authority": {"ev": ev_allowed, "ess": ess_allowed,
                                "conditional": conditional_allowed},
             "strategic": self.store.get("v6.strategic",{}),
+            "strategic_pending": self.explanation is not None and not self.explanation.done(),
             "ev_manual": self.manual_view(now),
             "ev_progress_usable": None if self.observation.ev_progress is None else bool(
                 self.observation.ev_progress.get("usable") and self.observation.ev_progress.get("valid_until")

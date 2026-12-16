@@ -772,7 +772,7 @@ test('compact daily energy keeps the frozen baseline across plans and rejects ot
 });
 
 const {GraphCursor, valueAt, clipSeries} = await import('../src/energymanager/assets/graph-cursor.js');
-const {requestError, StatePoller} = await import('../src/energymanager/assets/dashboard-client.js');
+const {graphDisplay, requestError, StatePoller} = await import('../src/energymanager/assets/dashboard-client.js');
 const {hasTextSelection} = await import('../src/energymanager/assets/text-selection.js');
 
 test('request failures name the endpoint and never imply a timed-out mutation was not applied', () => {
@@ -1099,6 +1099,41 @@ function syntheticTimeline() {
   const keys = segments => segments.map(item => [item.key, (item.start-origin)/60000, (item.end-origin)/60000]);
   return {state, at, iso, interval, run, keys};
 }
+
+test('ESS review holds only the plotted plan while compact polling advances, then releases even a failed review', async () => {
+  const {state, at, iso, keys} = syntheticTimeline();
+  const next = {...state.accepted, id:'next', revision:2, sessions:[{id:'new'}]};
+  const pending = {...state, now:iso(1), revision:2, accepted:next, observation:{grid_kw:2}, strategic_pending:true,
+    strategic:{plan_id:'next', status:'incomplete', rows:[]}};
+  const finished = {...pending, strategic_pending:false, accepted_plan_id:'next', accepted_unchanged:true};
+  delete finished.accepted;
+  const queue = [state, pending, finished];
+  const poller = new StatePoller(async () => queue.shift());
+  const first = graphDisplay(await poller.poll());
+  const held = graphDisplay(await poller.poll(), first);
+  assert.equal(held.accepted, state.accepted);
+  assert.equal(held.observation, pending.observation);
+  assert.equal(poller.state.accepted, next);
+  assert.deepEqual(keys(essSegments(held, {}, at(1), at(60))), [['normal',1,60]]);
+  const shown = graphDisplay(await poller.poll(), held);
+  assert.equal(shown.accepted, next);
+  assert.deepEqual(keys(essSegments(shown, {}, at(1), at(60))), [['unavailable',1,60]]);
+  assert.equal(graphDisplay({...pending, accepted:null}, held).accepted, null);
+  assert.equal(graphDisplay(pending).accepted, null);
+});
+
+test('a superseding review replaces the displayed pair once, including partial results', () => {
+  const {state, at, iso, keys} = syntheticTimeline();
+  const waiting = id => ({...state, accepted:{...state.accepted,id}, strategic_pending:true,
+    strategic:{plan_id:id,status:'incomplete',rows:[]}});
+  const latest = waiting('latest');
+  const held = graphDisplay(latest, graphDisplay(waiting('superseded'), state));
+  assert.equal(held.accepted, state.accepted);
+  const shown = graphDisplay({...latest, strategic_pending:false,
+    strategic:{...latest.strategic, coverage:[[iso(0),iso(40)]]}}, held);
+  assert.equal(shown.accepted, latest.accepted);
+  assert.deepEqual(keys(essSegments(shown, {}, at(0), at(60))), [['normal',0,40],['unavailable',40,60]]);
+});
 
 test('ESS coverage distinguishes empty reviews, incomplete evidence, holes and stale revisions', () => {
   const {state, interval, run, keys} = syntheticTimeline();
