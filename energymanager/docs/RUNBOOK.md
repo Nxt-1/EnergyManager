@@ -283,6 +283,13 @@ dispatch CI on main with `publish` enabled. Inspect the workflow at the revision
 being released. Documentation-only changes require no application version bump or
 image release.
 
+The Dockerfile pulls Python from Amazon ECR Public. The publication workflow pulls
+BuildKit from Google's mirror. Both use digest pins so builds can use the same
+images when Docker Hub authentication fails. When refreshing either pin, compare
+the upstream image index for `python:3.13-slim` or `moby/buildkit:buildx-stable-1`
+with its mirror and verify the linux/amd64 manifest and layers. Update the digest
+in the Dockerfile or publication workflow. Tag updates alone do not refresh a pin.
+
 Build locally with `--outdir` in an external run directory. Verify packaged runtime
 code/assets/defaults against the intended source, and import the built wheel from an
 isolated location that cannot silently load the checkout. Linux container verification
