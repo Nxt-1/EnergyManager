@@ -25,6 +25,7 @@ python -m build --wheel --no-isolation --outdir /tmp/dist
 cd /tmp
 whl=(/tmp/dist/*.whl)
 sha256sum "${whl[0]}" | tee /results/built.sha256
+python -m zipfile -t "${whl[0]}"
 python -m pip install --only-binary=:all: "${whl[0]}[dev]"
 python -m pip check
 python -m pip freeze | tee /results/installed.txt
@@ -39,6 +40,7 @@ for path in pkg.files:
     if path.parts[0]!='energymanager' or path.suffix!='.py':continue
     mod='.'.join(path.with_suffix('').parts).removesuffix('.__init__')
     names.add(mod)
+    assert (root/path).read_bytes() == (Path('/source/energymanager/src')/path).read_bytes(), path
     assert Path(importlib.import_module(mod).__file__).is_relative_to(root)
 assert 'energymanager.v6.handover' in names
 assert not {n.rsplit('.',1)[-1] for n in names}&{'milp','optimization','warm_start','deadline_guard','incumbent','charging_continuity','solar_capture'}
@@ -57,6 +59,9 @@ python -m pytest -q -p no:cacheprovider --junitxml=/results/tests.xml tests
 PYTHONPATH=src python -m pytest -q -p no:cacheprovider --junitxml=/results/integrity.xml /checks/test_integrity.py /checks/test_boundary.py
 # Documentation validation uses the isolated full local checkout.
 node --test tools/frontend.test.mjs
-python tools/offline_e2e.py --artifacts-dir /tmp/plain | tee /results/plain.log
-python tools/offline_e2e.py --routing-fixture --artifacts-dir /tmp/routed | tee /results/routed.log
+python tools/offline_e2e.py --artifacts-dir /tmp/plain 2>&1 | tee /results/plain.log
+python tools/offline_e2e.py --routing-fixture --artifacts-dir /tmp/routed 2>&1 | tee /results/routed.log
+if grep -E 'EOFError:|Traceback \(most recent call last\)|Task exception was never retrieved' /results/{plain,routed}.log; then
+    exit 1
+fi
 cat /sys/fs/cgroup/{memory.peak,memory.events,cpu.stat}

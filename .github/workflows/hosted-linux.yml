@@ -25,13 +25,12 @@ jobs:
             nproc
             grep -E '^Mem(Total|Available):' /proc/meminfo
             docker info --format '{{.NCPU}} {{.MemTotal}} {{.CgroupVersion}}'
-            cat /sys/fs/cgroup/{cpu.max,memory.max}
+            cat /proc/self/cgroup
           } | tee "$RUNNER_TEMP/evidence/host"
           test "$(nproc)" -ge 2
           awk '/^MemAvailable:/{ok=$2>=8388608} END{exit !ok}' /proc/meminfo
           docker info --format '{{.NCPU}} {{.MemTotal}} {{.CgroupVersion}}' | awk '{exit !($1>=2 && $2>=8589934592 && $3==2)}'
-          awk '{exit !($1=="max" || $1>=2*$2)}' /sys/fs/cgroup/cpu.max
-          awk '{exit !($1=="max" || $1>=8589934592)}' /sys/fs/cgroup/memory.max
+          python3 .qualification/capacity.py | tee -a "$RUNNER_TEMP/evidence/host"
           python3 .qualification/prepare.py "$RUNNER_TEMP"
           cp "$RUNNER_TEMP/needs.txt" "$RUNNER_TEMP/evidence/"
           docker build --progress=plain --pull -t em-review - <<'EOF' 2>&1 | tee "$RUNNER_TEMP/evidence/build.log"
@@ -44,6 +43,7 @@ jobs:
             -v "$RUNNER_TEMP/wheels:/wheels" em-review python -m pip download --no-cache-dir \
             --only-binary=:all: -d /wheels -r /needs
           (cd "$RUNNER_TEMP/wheels"; sha256sum *.whl) > "$RUNNER_TEMP/evidence/wheels.sha256"
+          (cd "$RUNNER_TEMP/wheels"; sha256sum -c "$RUNNER_TEMP/evidence/wheels.sha256")
       - name: Execute offline under cgroup limits
         shell: bash
         run: |

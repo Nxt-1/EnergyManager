@@ -77,6 +77,7 @@ class PlanningWorker:
         self.calculate = calculate
         self.process: BaseProcess | None = None
         self.receiver: WorkerPipe | None = None
+        self.launch: asyncio.Task[None] | None = None
         self.cleanup: asyncio.Task[None] | None = None
         self.checked_candidate: dict[str, Any] | None = None
 
@@ -89,10 +90,17 @@ class PlanningWorker:
         self.checked_candidate = None
         process = context.Process(target=calculate_in_process, args=(data, sender, self.calculate, deadline), daemon=True)
         self.process, self.receiver = process, receiver
-        launch = asyncio.create_task(asyncio.to_thread(process.start))
+
+        def start() -> None:
+            try:
+                process.start()
+            finally:
+                # The spawn thread alone owns this end until serialization finishes.
+                sender.close()
+
+        self.launch = asyncio.create_task(asyncio.to_thread(start))
         try:
-            await asyncio.shield(launch)
-            sender.close()
+            await asyncio.shield(self.launch)
             while True:
                 try:
                     kind, body = await asyncio.to_thread(receiver.recv)
@@ -108,19 +116,35 @@ class PlanningWorker:
                 else:
                     raise RuntimeError("Planning worker failed:\n" + body)
         finally:
-            # Cancellation during spawn must still wait for and reap that exact child.
-            try:
-                await asyncio.shield(launch)
-            finally:
-                sender.close()
+            if self.process is process:
                 await self.close()
 
+    async def _reap(self, launch: asyncio.Task[None], process: BaseProcess, receiver: WorkerPipe) -> None:
+        # run() propagates a startup failure. Even if that caller was cancelled,
+        # collect the launch result before releasing any handles.
+        await asyncio.gather(launch, return_exceptions=True)
+        await asyncio.to_thread(stop_process, process, receiver)
+
     async def close(self) -> None:
-        if self.cleanup is None and self.process is not None and self.receiver is not None:
-            self.cleanup = asyncio.create_task(asyncio.to_thread(stop_process, self.process, self.receiver))
-        if self.cleanup is not None:
-            await asyncio.shield(self.cleanup)
-        self.process = self.receiver = self.cleanup = None
+        if self.process is None:
+            return
+        if self.cleanup is None:
+            assert self.launch is not None and self.receiver is not None
+            self.cleanup = asyncio.create_task(self._reap(self.launch, self.process, self.receiver))
+        cleanup = self.cleanup
+        # Supersession, timeout and shutdown may cancel the owner in succession.
+        # Keep the worker occupied until its exact child and pipe are both closed.
+        cancelled = False
+        while not cleanup.done():
+            try:
+                await asyncio.wait({cleanup})
+            except asyncio.CancelledError:
+                cancelled = True
+        cleanup.result()  # A failed reap must keep blocking a replacement.
+        if self.cleanup is cleanup:
+            self.process = self.receiver = self.launch = self.cleanup = None
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 def watch_parent() -> None:

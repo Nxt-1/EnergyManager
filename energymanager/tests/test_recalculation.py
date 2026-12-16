@@ -613,3 +613,86 @@ async def test_shutdown_cancels_active_spawned_solver(tmp_path):
     assert app.worker.process is None
     assert pid not in {child.pid for child in active_children()}
     store.close()
+
+
+async def test_shutdown_during_spawn_drains_repeated_cancellation(tmp_path, monkeypatch):
+    """Both runtime supersession and the application loop can cancel the same launch."""
+    import energymanager.worker as module
+
+    store = Store(tmp_path / "synthetic.sqlite")
+    app = Application(store, snapshot=tiny())
+    worker = PlanningWorker(synthetic_calculation)
+    app.worker = worker
+    entered, release = asyncio.Event(), Event()
+    loop = asyncio.get_running_loop()
+    process_type = module.get_context("spawn").Process
+    real_start = process_type.start
+    before = {child.pid for child in active_children()}
+    order = []
+
+    def delayed_start(process):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(10)
+        real_start(process)
+        order.append(("started", process.pid))
+
+    stop = module.stop_process
+
+    def observed_stop(process, receiver):
+        pid = process.pid
+        stop(process, receiver)
+        order.append(("stopped", pid))
+
+    async def calculate(snapshot, request_id, deadline):
+        app.engine.runtime.active = asyncio.current_task()
+        try:
+            return await worker.run({"seconds": 30}, lambda _: None)
+        finally:
+            app.engine.runtime.active = None
+
+    monkeypatch.setattr(process_type, "start", delayed_start)
+    monkeypatch.setattr(module, "stop_process", observed_stop)
+    app.calculate_plan = calculate
+    app.planning = asyncio.create_task(app.run_calculation(app.snapshot))
+    await asyncio.wait_for(entered.wait(), 5)
+    work = app.active_calculation
+    assert work and worker.process and worker.receiver
+    receiver = worker.receiver
+    try:
+        app.engine.runtime.supersede()
+        await asyncio.sleep(0)
+        work.cancel()
+        await asyncio.sleep(0)
+        closing = asyncio.create_task(app.close())
+        await asyncio.sleep(0)
+        premature = work.done() or closing.done() or receiver.closed
+    finally:
+        release.set()
+    await asyncio.wait_for(closing, 10)
+    assert not premature
+    assert work.cancelled() and receiver.closed
+    assert len(order) == 2
+    pid = order[0][1]
+    assert pid and order == [("started", pid), ("stopped", pid)]
+    assert worker.process is worker.receiver is worker.launch is worker.cleanup is None
+    assert {child.pid for child in active_children()} == before
+    reply = await asyncio.wait_for(worker.run({}, lambda _: None), 10)
+    assert reply["synthetic"] and {child.pid for child in active_children()} == before
+    store.close()
+
+
+async def test_spawn_failure_closes_pipes_and_allows_next_worker(monkeypatch):
+    import energymanager.worker as module
+
+    worker = PlanningWorker(synthetic_calculation)
+    process_type = module.get_context("spawn").Process
+
+    def fail_start(process):
+        raise OSError("synthetic start failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(process_type, "start", fail_start)
+        with pytest.raises(OSError, match="synthetic start failure"):
+            await worker.run({}, lambda _: None)
+    assert worker.process is worker.receiver is worker.launch is worker.cleanup is None
+    assert (await asyncio.wait_for(worker.run({}, lambda _: None), 10))["synthetic"]
