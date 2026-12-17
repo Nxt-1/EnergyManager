@@ -1,6 +1,9 @@
 """Synthetic native-dashboard discovery and versioned asset delivery."""
 
+import gzip
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -69,6 +72,34 @@ async def test_versioned_native_bundle_is_complete_and_rejects_stale_versions(tm
         assert response.status == 404
         response = await client.get(f"/frontend/{__version__}/native-dashboard.js", headers={"Host": "outside.test"})
         assert response.status == 403
+
+
+async def test_dashboard_compression_preserves_compact_state_history_and_versioned_assets(tmp_path, monkeypatch):
+    application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=tiny())
+    monkeypatch.setattr(application, "start", AsyncMock())
+    plan = dict(id="synthetic", intervals=[{"house_kw": 1.0}] * 200)
+    monkeypatch.setattr(application, "state", lambda: dict(accepted=plan, observed=[]))
+    history = {"series": {"house": [[t, 1000] for t in range(500)]}}
+    monkeypatch.setattr("energymanager.web.graph_history", lambda *args: history)
+    async with TestClient(TestServer(create_web(application))) as client:
+        for path, directive in (
+            ("/api/state?compact=1", "no-store"),
+            ("/api/history?start=2026-01-01T10:00:00Z&end=2026-01-01T12:00:00Z", "no-store"),
+            (f"/frontend/{__version__}/application-view.js", "no-cache"),
+        ):
+            plain = await client.get(path, headers={"Accept-Encoding": "gzip;q=0, identity"}, auto_decompress=False)
+            assert plain.status == 200 and "Content-Encoding" not in plain.headers
+            body = await plain.read()
+            compressed = await client.get(path, headers={"Accept-Encoding": "br, gzip"}, auto_decompress=False)
+            assert compressed.headers["Content-Encoding"] == "gzip"
+            assert compressed.headers["Vary"] == "Accept-Encoding"
+            assert compressed.headers["Cache-Control"] == directive
+            data = await compressed.read()
+            assert len(data) < len(body) and gzip.decompress(data) == body
+        small = await client.get("/api/state?compact=1&plan_id=synthetic", auto_decompress=False)
+        assert "Content-Encoding" not in small.headers
+        result = json.loads(await small.read())
+        assert result["accepted_unchanged"] and "accepted" not in result
 
 
 def test_installed_loader_and_managed_yaml_are_self_contained():

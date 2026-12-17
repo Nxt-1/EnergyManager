@@ -1,3 +1,8 @@
+## 6.0.6 - Faster dashboard navigation
+
+- Home Assistant tabs reuse the current plan, recent graph history and daily totals. Recent data appears immediately while EnergyManager checks for updates. Settings, Diagnostics and other specialised views still load their own data on demand.
+- Larger dashboard assets, state and history responses use gzip when supported.
+
 ## 6.0.5 - Graph and session updates
 
 - The graphs and scheduled sessions now switch plans together when the battery strategy review finishes. An incomplete or failed review still releases the new plan. Live readings and battery control continue immediately.

@@ -5,6 +5,7 @@ import {
   nativeLiveState
 } from './native-live.js';
 import {hasTextSelection} from './text-selection.js';
+import {dashboardCache} from './dashboard-client.js';
 import {historySources, genuineEntities} from './ha-history.js';
 
 const runtimes = new Map();
@@ -22,6 +23,8 @@ export function generateDashboard(config, manifest, connection) {
     }
     set hass(value) {
       const previous = this.currentHass;
+      if (previous && (previous.connection !== value.connection || previous.user?.id !== value.user?.id ||
+          previous.user?.is_admin !== value.user?.is_admin)) this.stop();
       this.currentHass = value;
       const entities = runtimes.get(this.config?.addon)?.manifest.entities;
       const phase = runtimes.get(this.config?.addon)?.manifest.phase_selector;
@@ -62,14 +65,17 @@ export function generateDashboard(config, manifest, connection) {
       try {
         if (!runtime) throw new Error('Open EnergyManager through its managed dashboard strategy');
         const manifest = runtime.manifest;
-        const response = await fetch(runtime.assets + 'view.html', {
-          credentials: 'same-origin',
-          cache: 'no-store'
-        });
-        if (!response.ok) throw new Error('EnergyManager interface changed or is unavailable. Reload this dashboard.');
-        const markup = await response.text();
+        if (this.currentHass.user && !this.currentHass.user.is_admin) throw new Error('EnergyManager requires an HA administrator');
+        const cache = dashboardCache(runtime, this.currentHass);
+        if (!cache.markup) {
+          const response = await fetch(runtime.assets + 'view.html', {
+            credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(15000)
+          });
+          if (!response.ok) throw new Error('EnergyManager interface changed or is unavailable. Reload this dashboard.');
+          cache.markup = await response.text();
+        }
         if (!this.isConnected || generation !== (this.generation || 0)) return;
-        root.innerHTML = `<link rel="stylesheet" href="${runtime.assets}style.css"><link rel="stylesheet" href="${runtime.assets}native-dashboard.css"><p id="native-error" role="alert"></p>${markup}`;
+        root.innerHTML = `<link rel="stylesheet" href="${runtime.assets}style.css"><link rel="stylesheet" href="${runtime.assets}native-dashboard.css"><p id="native-error" role="alert"></p>${cache.markup}`;
         let changed = false;
         const api = async (path, method, body) => {
           if (changed) throw new Error('EnergyManager was updated. Reload this dashboard.');
@@ -85,6 +91,7 @@ export function generateDashboard(config, manifest, connection) {
         if (this.config.view === 'ev') tripIntents.delete(this.config.addon);
         const controller = await mountApplication(root, {
           native: true,
+          cache,
           entities: manifest.entities,
           historySources: manifest.history_sources,
           downloadUrl: path => `${runtime.base}api/${path}`,

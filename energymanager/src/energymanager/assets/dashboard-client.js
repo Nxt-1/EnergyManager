@@ -20,32 +20,67 @@ export function graphDisplay(current, previous) {
     capabilities: previous?.capabilities ?? current.capabilities};
 }
 
+// A runtime belongs to one add-on release. Never persist dashboard data in browser storage.
+const dashboards = new WeakMap();
+export function dashboardCache(runtime, hass) {
+  const owner = hass.connection || hass;
+  const user = hass.user?.id;
+  const cached = dashboards.get(runtime);
+  if (cached?.owner === owner && cached.user === user) return cached;
+  const cache = {owner, user, history: new Map(), energy: {}};
+  dashboards.set(runtime, cache);
+  return cache;
+}
+
 export class StatePoller {
-  constructor(request) {
+  constructor(request, cache = {}) {
     this.request = request;
-    this.state = null;
+    this.cache = cache;
     this.failures = 0;
     this.retryAt = 0;
   }
 
+  get state() { return this.cache.state; }
+
+  get recent() {
+    // Prime the view for up to two polling intervals. Older plans can still be validated by ID.
+    return Date.now() - this.cache.saved < 4000 ? this.state : null;
+  }
+
+  invalidate() {
+    this.cache.saved = undefined;
+    this.cache.pending = null;
+  }
+
   async poll(force = false) {
     if (!force && Date.now() < this.retryAt) return null;
+    if (this.cache.pending) return this.cache.pending;
     const query = new URLSearchParams({compact: '1'});
-    if (this.state?.accepted?.id) query.set('plan_id', this.state.accepted.id);
-    try {
-      const next = await this.request(`state?${query}`);
+    const plan = this.state?.accepted;
+    if (plan?.id) query.set('plan_id', plan.id);
+    const pending = this.request(`state?${query}`).then(next => {
+      if (this.cache.pending !== pending) return null;
       if (next.accepted_unchanged) {
-        if (!this.state?.accepted || this.state.accepted.id !== next.accepted_plan_id)
+        if (!plan || plan.id !== next.accepted_plan_id)
           throw new Error('Dashboard plan cache is out of sync; reload this dashboard');
-        next.accepted = this.state.accepted;
+        next.accepted = plan;
       }
-      this.state = next;
+      this.cache.state = next;
+      this.cache.saved = Date.now();
       this.failures = this.retryAt = 0;
       return next;
-    } catch (error) {
+    }).catch(error => {
+      if (this.cache.pending !== pending) return null;
+      this.cache.saved = undefined;
       this.failures++;
       this.retryAt = Date.now() + Math.min(30000, 2000 * 2 ** Math.min(this.failures - 1, 4));
       throw error;
+    });
+    this.cache.pending = pending;
+    try {
+      return await pending;
+    } finally {
+      if (this.cache.pending === pending) this.cache.pending = null;
     }
   }
 }

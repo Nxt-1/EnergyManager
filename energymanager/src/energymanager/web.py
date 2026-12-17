@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import logging
 import sqlite3
 from collections.abc import Callable
@@ -56,6 +57,18 @@ class RequestParseErrorFilter(logging.Filter):
 
 
 server_logger.addFilter(RequestParseErrorFilter())
+
+
+async def dashboard_response(request: web.Request, response: web.Response) -> web.Response:
+    """Compress substantial dashboard reads off the control loop when the client accepts gzip."""
+    response.headers["Vary"] = "Accept-Encoding"
+    body = response.body
+    if isinstance(body, bytes) and len(body) >= 2048:
+        encodings = request.headers.get("Accept-Encoding", "").lower().split(",")
+        if any(value.strip() == "gzip" for value in encodings):
+            response.body = await asyncio.to_thread(gzip.compress, body, compresslevel=3, mtime=0)
+            response.headers["Content-Encoding"] = "gzip"
+    return response
 
 
 def create_web(application: Application, *, configuration: ConfigurationFile | None = None) -> web.Application:
@@ -365,7 +378,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 display_fields = ("id", "revision", "valid", "status", "seconds", "intervals", "flows",
                                   "goals", "sessions", "summary", "reasons", "stages", "input_digest", "forecast_at")
                 result["accepted"] = {key: plan[key] for key in display_fields if key in plan}
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return await dashboard_response(request, web.json_response(result, headers={"Cache-Control": "no-store"}))
 
     async def energy(request: web.Request) -> web.Response:
         now = application.now()
@@ -391,7 +404,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                     application.snapshot.capabilities.ess_capacity_kwh, application.demo)
             except (TimeoutError, sqlite3.OperationalError, StorageUnavailable) as exc:
                 return web.json_response({"error": f"Archive history unavailable: {exc}"}, status=503)
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return await dashboard_response(request, web.json_response(result, headers={"Cache-Control": "no-store"}))
 
     async def dashboard(request: web.Request) -> web.Response:
         return web.json_response(dashboard_manifest(application), headers={"Cache-Control": "no-store"})
@@ -593,7 +606,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'",
             }
         )
-        return response
+        return await dashboard_response(request, response)
 
     app.add_routes(
         [

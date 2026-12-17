@@ -10,7 +10,11 @@ The native HA dashboard strategy uses the installed loader and release-owned fro
 
 Keep interactive state while refreshing data. Compact polling/live transport must respect focused editors, graph engagement, selected history, active dialogs and unsaved settings. Handle out-of-order responses and preserve acknowledged writes. Routine state reads do not start diagnostics jobs. The app owns dispatch/permission state. Native sensor transport supports HA history and genuine exposed readings. Rendering a widget cannot bypass guarded actions.
 
+Share recent dashboard data across native tabs in memory for the same HA connection, user and add-on runtime. Reuse the view markup and immutable accepted plan by ID. Show recent state immediately with current HA readings and revalidate in the background. Preserve the displayed graph and session pair during a strategy review. Share bounded, time-scoped history and dated daily totals. Keep editor drafts and specialised page requests local to their views. Invalidate previous state reads on writes. Never persist dashboard responses in browser storage.
+
 ## Browser requests and mutations
+
+Offer gzip for larger state, graph history and static dashboard responses when the client accepts it. Preserve cache directives and vary by accepted encoding. Keep compression off the control loop.
 
 Use a 15-second request deadline in both clients. Failed automatic state reads back off by 2, 4, 8, 16, then 30 seconds. An explicit read refresh may bypass that delay. The native loader may renew ingress and retry a GET on 401. Never automatically replay a browser mutation, including manual recalculate, a settings or permission change and a device action. A timeout, lost network response or unreadable response can mean that the server already applied it. Preserve any applicable edit draft and direct the user to check current state before manually retrying. A later failed read must not undo an acknowledged mutation. Server-side reconciliation and planning retries follow their own contracts.
 

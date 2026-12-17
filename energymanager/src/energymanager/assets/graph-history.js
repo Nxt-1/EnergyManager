@@ -2,10 +2,10 @@ import {essDisplayPower} from './display.js';
 
 // Only the current visible range can repaint the charts. Older requests may finish later.
 export class GraphHistory {
-  constructor(api, changed) {
+  constructor(api, changed, cache = new Map()) {
     this.api = api;
     this.changed = changed;
-    this.cache = new Map();
+    this.cache = cache;
     this.requests = new Map();
     this.key = null;
     this.data = null;
@@ -20,7 +20,6 @@ export class GraphHistory {
     if (this.disposed) return;
     if (scope !== this.scope) {
       this.scope = scope;
-      this.cache.clear();
       this.key = this.data = this.dataRange = null;
     }
     start = Math.floor(start / 60000) * 60000;
@@ -42,11 +41,15 @@ export class GraphHistory {
       return;
     }
     const cached = this.cache.get(key);
+    // Prime a remounted chart while revalidating an expired or rolling range.
+    const previous = cached?.data ? cached : !this.data && [...this.cache.values()].reverse().find(item =>
+      item.data && item.scope === scope && item.start < end && item.end > start &&
+      Math.abs(item.start - start) <= 60000 && Math.abs(item.end - end) <= 60000);
+    if (previous && Date.now() - previous.saved < 60000) {
+      this.data = previous.data;
+      this.dataRange = [previous.start, previous.end];
+    }
     if (cached && Date.now() - cached.saved < 30000) {
-      if (cached.data) {
-        this.data = cached.data;
-        this.dataRange = [start, end];
-      }
       this.error = cached.error || null;
       this.loading = false;
       return;
@@ -55,27 +58,29 @@ export class GraphHistory {
     if (this.requests.has(key)) return;
     const query = new URLSearchParams({start: new Date(start).toISOString(),
       end: new Date(end).toISOString(), points: '1200'});
-    const request = this.api(`history?${query}`).then(data => {
-      if (this.disposed) return;
+    let entry = cached;
+    if (!entry?.pending) {
+      entry = {scope, start, end};
+      entry.pending = this.api(`history?${query}`).then(data => {
+        entry.data = data;
+      }).catch(error => {
+        entry.error = error.message;
+      }).finally(() => {
+        entry.saved = Date.now();
+        delete entry.pending;
+      });
       this.cache.delete(key);
-      this.cache.set(key, {data, saved: Date.now()});
+      this.cache.set(key, entry);
       if (this.cache.size > 6) this.cache.delete(this.cache.keys().next().value);
-      if (!this.disposed && this.key === key) {
-        this.data = data;
-        this.dataRange = [start, end];
-        this.error = null;
-      }
-    }).catch(error => {
-      if (this.disposed) return;
-      this.cache.delete(key);
-      this.cache.set(key, {data: null, error: error.message, saved: Date.now()});
-      if (this.cache.size > 6) this.cache.delete(this.cache.keys().next().value);
-      if (this.key === key) {
-        this.error = error.message;
-      }
-    }).finally(() => {
+    }
+    const request = entry.pending.then(() => {
       this.requests.delete(key);
       if (!this.disposed && this.key === key) {
+        if (entry.data) {
+          this.data = entry.data;
+          this.dataRange = [start, end];
+        }
+        this.error = entry.error || null;
         this.loading = false;
         this.changed();
       }
@@ -94,7 +99,6 @@ export class GraphHistory {
 
   dispose() {
     this.disposed = true;
-    this.cache.clear();
   }
 }
 

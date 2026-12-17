@@ -772,7 +772,7 @@ test('compact daily energy keeps the frozen baseline across plans and rejects ot
 });
 
 const {GraphCursor, valueAt, clipSeries} = await import('../src/energymanager/assets/graph-cursor.js');
-const {graphDisplay, requestError, StatePoller} = await import('../src/energymanager/assets/dashboard-client.js');
+const {dashboardCache, graphDisplay, requestError, StatePoller} = await import('../src/energymanager/assets/dashboard-client.js');
 const {hasTextSelection} = await import('../src/energymanager/assets/text-selection.js');
 
 test('request failures name the endpoint and never imply a timed-out mutation was not applied', () => {
@@ -798,6 +798,48 @@ test('state polling reuses only the matching immutable plan and clears removed p
   assert.equal((await poller.poll()).accepted.id, 'two');
   assert.equal((await poller.poll()).accepted, null);
   await assert.rejects(poller.poll(), /out of sync/);
+});
+
+test('native tabs share only same-session state and validate expired snapshots by plan ID', async () => {
+  const runtime = {}, hass = {connection:{}, user:{id:'first'}};
+  const cache = dashboardCache(runtime, hass);
+  const first = {accepted:{id:'one'}, revision:1};
+  const overview = new StatePoller(async () => first, cache);
+  await overview.poll();
+  const planning = new StatePoller(async path => {
+    assert.match(path, /plan_id=one/);
+    return {accepted_unchanged:true, accepted_plan_id:'one', revision:2};
+  }, dashboardCache(runtime, {...hass}));
+  assert.equal(planning.recent, first);
+  cache.saved -= 5000;
+  assert.equal(planning.recent, null);
+  assert.equal((await planning.poll()).accepted, first.accepted);
+  assert.equal(overview.recent.revision, 2);
+  assert.equal(dashboardCache({}, hass).state, undefined);
+  assert.equal(dashboardCache(runtime, {...hass, user:{id:'second'}}).state, undefined);
+  dashboardCache(runtime, hass).state = first;
+  assert.equal(dashboardCache(runtime, {...hass, connection:{}}).state, undefined);
+});
+
+test('switches share an in-flight read and a write invalidates late replies across views', async () => {
+  const pending = [], cache = {};
+  const read = () => new Promise(resolve => pending.push(resolve));
+  const a = new StatePoller(read, cache), b = new StatePoller(read, cache);
+  const one = a.poll(), two = b.poll();
+  assert.equal(pending.length, 1);
+  pending.shift()({accepted:{id:'original'}});
+  assert.equal(await one, await two);
+  const old = b.poll();
+  a.invalidate();
+  assert.equal(b.recent, null);
+  const fresh = a.poll(true);
+  pending[1]({accepted:{id:'replacement'}});
+  await fresh;
+  pending[0]({accepted_unchanged:true, accepted_plan_id:'original'});
+  assert.equal(await old, null);
+  assert.equal(b.recent.accepted.id, 'replacement');
+  await assert.rejects(new StatePoller(async () => { throw Error('offline'); }, cache).poll(), /offline/);
+  assert.equal(a.recent, null);
 });
 
 test('failed state polls back off, permit explicit refresh and recover without retrying actions', async () => {
@@ -1303,6 +1345,39 @@ test('rolling graph history retains overlapping data through refresh and failure
   pending[2].resolve({sample_count: 0, series: {}});
   await [...history.requests.values()][0];
   history.dispose();
+});
+
+test('native history survives remounts, shares pending requests and revalidates rolling ranges', async () => {
+  const storage = new Map(), pending = [];
+  const read = () => new Promise(resolve => pending.push(resolve));
+  const first = new GraphHistory(read, () => assert.fail('disposed view repainted'), storage);
+  const mount = () => new GraphHistory(read, () => {}, storage);
+  first.load(0, 3600000, 7200000, 'configured/UTC');
+  first.dispose();
+  const second = mount();
+  second.load(0, 3600000, 7200000, 'configured/UTC');
+  assert.equal(pending.length, 1);
+  const history = {series:{}, sample_count:42};
+  pending.shift()(history);
+  await Promise.all([...first.requests.values(), ...second.requests.values()]);
+  assert.equal(second.data, history);
+  second.dispose();
+  const repeated = mount();
+  repeated.load(0, 3600000, 7200000, 'configured/UTC');
+  assert.equal(repeated.data, history);
+  assert.equal(pending.length, 0);
+  const rolling = mount();
+  rolling.load(60000, 3660000, 7200000, 'configured/UTC');
+  assert.equal(rolling.data, history);
+  assert.equal(pending.length, 1);
+  pending.shift()({series:{}, sample_count:43});
+  await Promise.all(rolling.requests.values());
+  assert.equal(rolling.data.sample_count, 43);
+  const other = mount();
+  other.load(60000, 3660000, 7200000, 'demo/UTC');
+  assert.equal(other.data, null);
+  pending.shift()({series:{}});
+  await Promise.all(other.requests.values());
 });
 
 test('graph history never retains another operating mode or timezone', async () => {

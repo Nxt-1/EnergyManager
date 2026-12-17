@@ -52,19 +52,19 @@ export async function mountApplication(root, options = {}) {
     hardwareChanging = false,
     hardwareIntent = false,
     hardwareError = null;
-  let dailyEnergy = null, energyRequestedAt = 0, energyDay = null, energyLoading = false;
+  const energy = options.cache?.energy ?? {};
   const graphModels = {};
   let incidentReport = null;
   let pendingTrip = options.openTrip;
   let selectedRange = null;
   let connectionError = null;
-  const statePoller = new StatePoller(api);
+  const statePoller = new StatePoller(api, options.cache);
   const planningActivity = new PlanningActivity($('planning-activity'), $('refresh'),
     () => api('replan', 'POST', {}), () => viewLocked(), () => root.querySelectorAll('[data-ev-replan]'));
   let batterySegments = [];
   const graphHistory = new GraphHistory(api, () => {
     if (state && !viewLocked() && ['overview', 'planning'].includes(page)) renderTimeRange(false);
-  });
+  }, options.cache?.history);
   const colors = {
     grid: '#dc2626',
     monthly_peak: '#dc2626',
@@ -109,6 +109,8 @@ export async function mountApplication(root, options = {}) {
       return result;
     } catch (error) {
       throw requestError(error, path, method);
+    } finally {
+      if (method !== 'GET') statePoller.invalidate();
     }
   }
   const sourceIds = key => historySources(key, options.entities, options.historySources);
@@ -599,7 +601,7 @@ export async function mountApplication(root, options = {}) {
         const connection = state.live_inputs.cards.ev?.label;
         connected = connection === 'Connected' ? true : connection === 'Away / disconnected' ? false : null;
       }
-      const rows = dailyEnergyRows(dailyEnergy, key, state).map(row => {
+      const rows = dailyEnergyRows(energy.data, key, state).map(row => {
         const source = {import:'grid_import_kwh',export:'grid_export_kwh',solar_ac:'pv_ac_kw',solar_dc:'pv_dc_kw',
           ess_charge:'ess_kw',ess_discharge:'ess_kw',house:'house',ev:'ev_kw'}[row.name];
         const coverage = row.partial ? ' Partial recorded coverage.' : '';
@@ -694,8 +696,15 @@ export async function mountApplication(root, options = {}) {
     state = options.liveState ? options.liveState(backendState) : backendState;
     graphState = graphDisplay(state, graphState);
   }
+  function display(next) {
+    backendState = next;
+    applyLiveState();
+    if (options.cache) options.cache.graph = graphState;
+    render();
+    refreshEnergy();
+  }
   async function refresh(force = false) {
-    if (loading) return;
+    if (loading && !force) return;
     loading = true;
     try {
       const nextState = await statePoller.poll(force);
@@ -706,12 +715,7 @@ export async function mountApplication(root, options = {}) {
       connectionError = null;
       renderConnectionError();
       // Keep click targets and their backing records on the same displayed revision.
-      if (!viewLocked()) {
-        backendState = nextState;
-        applyLiveState();
-        render();
-        refreshEnergy();
-      }
+      if (!viewLocked()) display(nextState);
     } catch (error) {
       if (lifecycle.signal.aborted) return;
       if (connectionError?.message !== error.message)
@@ -727,18 +731,16 @@ export async function mountApplication(root, options = {}) {
     const energyDate = new Intl.DateTimeFormat('en-CA', {timeZone: state.policy.timezone,
       year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date(state.now));
     const key = `${state.demo}/${state.policy.timezone}/${energyDate}`;
-    if (energyLoading || !['overview', 'planning'].includes(page) ||
-        (Date.now() - energyRequestedAt <= 30000 && energyDay === key)) return;
-    energyRequestedAt = Date.now();
-    energyDay = key;
-    energyLoading = true;
+    if (!['overview', 'planning'].includes(page) ||
+        (energy.key === key && Date.now() - energy.requested <= 30000)) return;
+    energy.requested = Date.now();
+    energy.key = key;
     try {
       const result = await api('daily-energy');
-      if (!lifecycle.signal.aborted) dailyEnergy = result;
+      if (energy.key === key) energy.data = result;
     } catch {
       // Retain the last dated subtotal; its tooltip states how far it was recorded.
     } finally {
-      energyLoading = false;
       if (!lifecycle.signal.aborted && !viewLocked()) renderLive();
     }
   }
@@ -932,7 +934,13 @@ export async function mountApplication(root, options = {}) {
   $('history-list').onclick = openDecision;
   $('approvals').addEventListener('click', openDecision, {signal: lifecycle.signal});
   if (!options.native) page = ['#planning', '#ev', '#profiles', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
-  await refresh(true);
+  const recent = statePoller.recent;
+  if (recent) {
+    graphState = options.cache.graph;
+    planningActivity.update(recent);
+    display(recent);
+    void refresh(true);
+  } else await refresh(true);
   if (page === 'settings') await settingsPage.show();
   const timer = setInterval(refresh, 2000);
   return {
