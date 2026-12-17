@@ -28,30 +28,31 @@ function syncLabel(info) {
   return `${labels[info.sync] || info.sync} · ${info.pending} pending ${info.pending === 1 ? 'change' : 'changes'}${referee}`;
 }
 
-function routeDiagnosis(issue) {
+function routeDiagnosis(issue, expired = false) {
+  if (!issue && expired) return 'The cause was not recorded.';
   if (!issue) return 'Stage and reason unknown. A fresh attempt is needed to diagnose this match.';
   const stage = {home: 'Home Assistant', venue: 'Venue', routes: 'Routes', places: 'Places', timing: 'Timing'};
   const leg = issue.leg === 'return' ? 'Return' : 'Outbound';
   const status = issue.http_status ? ' (HTTP ' + issue.http_status + ')' : '';
-  const reason = {
-    home_location: 'Home coordinates unavailable. Check zone.home in Home Assistant.',
-    credentials: 'Missing credentials. Check the Google Maps key in Settings.',
-    destination: 'Missing venue. Check the source calendar location.',
-    no_route: 'No driving route. Check the source calendar location.',
-    access_denied: 'Access denied. Check the key restrictions, API access and billing.',
-    quota: 'Rate or quota limit reached. Check the Google Maps quota.',
-    request_rejected: 'Request rejected. Check the source location, times and Maps settings.',
-    timeout: 'Request timed out. Try again later.',
-    connection: 'Connection failed. Check connectivity.',
-    provider: 'Service unavailable. Try again later.',
-    invalid_response: 'Invalid response. Try again later.',
-    invalid_journey: 'Invalid journey. Check the fixture times and venue.',
-    traffic_timing: 'Traffic estimates could not confirm on-time arrival. Try again later.',
-    past_arrival: 'Required arrival has passed. Check the fixture time.',
-    past_departure: 'Required departure has passed. Check the fixture time.'
+  const reasons = {
+    home_location: ['Home coordinates unavailable.', 'Check zone.home in Home Assistant.'],
+    credentials: ['Missing credentials.', 'Check the Google Maps key in Settings.'],
+    destination: ['Missing venue.', 'Check the source calendar location.'],
+    no_route: ['No driving route.', 'Check the source calendar location.'],
+    access_denied: ['Access denied.', 'Check the key restrictions, API access and billing.'],
+    quota: ['Rate or quota limit reached.', 'Check the Google Maps quota.'],
+    request_rejected: ['Request rejected.', 'Check the source location, times and Maps settings.'],
+    timeout: ['Request timed out.', 'Try again later.'],
+    connection: ['Connection failed.', 'Check connectivity.'],
+    provider: ['Service unavailable.', 'Try again later.'],
+    invalid_response: ['Invalid response.', 'Try again later.'],
+    invalid_journey: ['Invalid journey.', 'Check the fixture times and venue.'],
+    traffic_timing: ['Traffic estimates could not confirm on-time arrival.', 'Try again later.'],
+    past_arrival: ['Required arrival has passed.', 'Check the fixture time.'],
+    past_departure: ['Required departure has passed.', 'Check the fixture time.']
   };
-  return leg + ' · ' + stage[issue.stage] + status + ' · ' +
-    (reason[issue.code] || 'Unknown failure. Check the venue and Maps settings.');
+  const [reason, action] = reasons[issue.code] || ['Unknown failure.', 'Check the venue and Maps settings.'];
+  return leg + ' · ' + stage[issue.stage] + status + ' · ' + reason + (expired ? '' : ' ' + action);
 }
 
 function loadCalendar() {
@@ -588,10 +589,10 @@ export class TripCalendarPage {
       const update = updates.get(match.id);
       if (match.missing) issues.push({kind: 'source', label: 'Source match missing',
         detail: 'Keep its drives or remove them.'});
-      else if (match.error) issues.push({kind: 'route', label: 'Route unresolved',
+      else if (match.error && !match.expired) issues.push({kind: 'route', label: 'Route unresolved',
         detail: routeDiagnosis(match.failure)});
       else if (match.place_warning) issues.push({kind: 'route', label: 'Place name unavailable',
-        detail: routeDiagnosis(match.place_warning) + ' Using the saved city or venue label.'});
+        detail: routeDiagnosis(match.place_warning, match.expired) + ' Using the saved city or venue label.'});
       if (update) issues.push({kind: 'source', label: 'Match updated',
         detail: 'Match time or location changed. Both drives were regenerated.', notice: update.key});
       const {event} = match;
@@ -736,7 +737,8 @@ export class TripCalendarPage {
         `<p><strong class="trip-problem-${issue.kind}">${esc(issue.label)}</strong> · ${esc(issue.detail)}
         ${issue.notice ? `<button type="button" data-dismiss="${esc(issue.notice)}">Dismiss</button>` : ''}</p>`
       ).join('')}
-      ${match && !match.missing && !match.removed ? this.matchDetails(match, current.drive) : ''}
+      ${match && !match.removed && (!match.missing || (match.expired && match.error)) ?
+        this.matchDetails(match, current.drive) : ''}
       <div class="trip-actions">
         ${current.drive ? '<button type="button" data-edit-drive>Edit drive</button>' : ''}
         ${current.issues.some(issue => issue.retry) ? '<button type="button" data-retry-sync>Retry</button>' : ''}
@@ -768,8 +770,12 @@ export class TripCalendarPage {
       match.error ? 'No retry scheduled before the three-hour cutoff.' :
       match.place_warning ? 'No retry scheduled for the optional name lookup.' :
         'No retry needed. Routing succeeded.';
-    const diagnosis = drive && (match.error || match.place_warning) ?
-      '<p>' + esc(routeDiagnosis(match.failure || match.place_warning)) + '</p>' : '';
+    let diagnosis = '';
+    if (match.expired && match.error) {
+      diagnosis = '<p>Routing failed. ' + esc(routeDiagnosis(match.failure, true)) + '</p>';
+    } else if (drive && (match.error || match.place_warning)) {
+      diagnosis = '<p>' + esc(routeDiagnosis(match.failure || match.place_warning, match.expired)) + '</p>';
+    }
     return diagnosis + '<p>' + esc(projection) + '</p><p>Last attempt ' +
       esc(this.eventTime(match.last_attempt) || 'unknown') + '. ' + esc(retry) + '</p>';
   }

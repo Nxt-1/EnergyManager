@@ -1,3 +1,7 @@
+## 6.0.10 - Car calendar issue history
+
+- Three hours after kickoff, a referee match routing failure leaves the Issues list and count. Event details keep the diagnosis and explain why regeneration is closed. Separate problems such as failed exports and missing matches remain visible.
+
 ## 6.0.9 - Shared dashboard banner
 
 - All six tabs share a left-aligned planning icon, page title, EV status, hardware switch, Recalculate and Add goal. The EV tab keeps its separate EV hardware switch. The graph date range now sits under Power viewer.

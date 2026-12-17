@@ -2548,3 +2548,62 @@ test('match details distinguish legacy, retry, expiry and optional Places result
   assert.match(warning, /Both drives have valid planning projections/);
   assert.match(warning, /No retry scheduled for the optional name lookup/);
 });
+
+test('referee expiry refreshes open details and leaves independent issues on hidden calendars', () => {
+  const page = Object.create(TripCalendarPage.prototype);
+  const elements = {};
+  const element = key => elements[key] ??= {contains: () => false, setAttribute() {}, querySelector: element};
+  page.root = {getRootNode: () => ({}), querySelector: element, querySelectorAll: () => []};
+  page.calendar = {batchRendering: render => render(), removeAllEvents() {}, addEvent() {}};
+  page.display = {referee: {visible: false}, drives: {visible: false}};
+  page.state = {policy: {timezone: 'Europe/Brussels'}};
+  page.showIssues = true;
+  const legacy = day => ({
+    id: String(day), error: 'unknown', expired: true,
+    event: {title: 'Synthetic match ' + day, start: '2026-12-' + day + 'T09:00:00Z', calendars: ['referee']}
+  });
+  const info = page.info = {calendar: 'drives', referee_selected: ['referee'], selected: [], resolved: {},
+    matches: [legacy('05'), legacy('12')], trips: [], notices: [], failed_exports: []};
+  const toggle = element('[data-issues-toggle]');
+  const list = element('[data-issues-list]');
+  const detail = element('[data-event-detail]');
+  page.renderEvents();
+  assert.equal(toggle.textContent, 'Issues');
+  assert.match(list.innerHTML, /No outstanding issues/);
+  page.detailId = 'match:05:referee';
+  page.renderReview();
+  assert.match(detail.innerHTML, /cause was not recorded/);
+  assert.match(detail.innerHTML, /regeneration window has closed/);
+  assert.doesNotMatch(detail.innerHTML, /fresh attempt|Regenerate drives/);
+
+  const match = {...legacy('17'), expired: false, last_attempt: '2026-12-17T08:30:00Z',
+    failure: {leg: 'return', stage: 'routes', code: 'provider', http_status: 503}, legacy_projection: true};
+  info.matches.push(match, {...legacy('20'), expired: false});
+  page.renderEvents();
+  assert.equal(toggle.textContent, 'Issues (2)');
+  assert.match(list.innerHTML, /Try again later/);
+  page.detailId = 'match:17';
+  page.detailSnapshot = page.events.get(page.detailId);
+  match.expired = true;
+  page.renderEvents();
+  assert.equal(toggle.textContent, 'Issues (1)');
+  assert.match(list.innerHTML, /Synthetic match 20/);
+  assert.doesNotMatch(list.innerHTML, /Synthetic match 17/);
+  assert.match(detail.innerHTML, /Return .*Routes .*HTTP 503.*Service unavailable/);
+  assert.ok(detail.innerHTML.includes(page.eventTime(match.last_attempt)));
+  assert.match(detail.innerHTML, /previous planning projection is retained/);
+  assert.doesNotMatch(detail.innerHTML, /Try again|Next retry|Regenerate drives/);
+
+  info.notices.push({kind: 'match_changed', trip: '17', key: 'change'});
+  info.matches[1].missing = true;
+  info.trips.push({id: 'drive', title: 'Synthetic drive', source: '17'});
+  info.failed_exports.push('drive');
+  page.renderEvents();
+  assert.equal(toggle.textContent, 'Issues (4)');
+  assert.match(list.innerHTML, /Source match missing/);
+  assert.match(list.innerHTML, /Sync failed/);
+  assert.match(list.innerHTML, /Match updated/);
+  assert.match(detail.innerHTML, /Dismiss/);
+  assert.match(detail.innerHTML, /HTTP 503/);
+  assert.doesNotMatch(detail.innerHTML, /Route unresolved|Try again/);
+});
