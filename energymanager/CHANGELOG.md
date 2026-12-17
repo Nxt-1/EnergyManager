@@ -1,3 +1,8 @@
+## 6.0.12 - ESS strategy history
+
+- Overview and Planning show the battery strategy the controller requested, including peak protection and charging pauses. Missing or different meter readings no longer erase known intent. Check the Power viewer for actual delivery.
+- New history stores compact strategy changes across recalculations and restarts. Earlier history uses available archived commands and reviews.
+
 ## 6.0.11 - Diagnostics and local clock display
 
 - Review decisions and errors in Diagnostics. The Diagnostics tab turns orange for a pending choice and slowly pulses red for an active error. Reduced motion keeps the red steady.

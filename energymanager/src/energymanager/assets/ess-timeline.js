@@ -57,19 +57,13 @@ function reviewPeriods(review) {
   return {periods, coverage};
 }
 
-function operation(reviewed, active, evidence) {
-  const purposes = new Set(active.flatMap(item => item.keys));
+function operation(reviewed, purposes, evidence) {
   const keys = Object.keys(labels).filter(key => purposes.has(key));
   const planned = keys[0] || (reviewed ? 'normal' : 'unavailable');
   if (!evidence) return {key: planned, keys};
-  const {mode, flow} = evidence;
+  const {mode} = evidence;
   if (mode === 'protection' || mode === 'paused') return {key: 'protection', keys};
-  if (mode !== 'tracking') return {key: 'unavailable', keys};
-  // A plan describes intent. Only show it over measurements consistent with that activity.
-  const expected = {recovery: 'charge', preparation: 'charge', headroom: 'supply',
-    economic: 'charge', preserve: 'idle'};
-  const key = keys.find(key => expected[key] === flow) || (planned === 'normal' ? 'normal' : 'unavailable');
-  return {key, keys};
+  return {key: mode === 'tracking' ? planned : 'unavailable', keys};
 }
 
 export function essSegments(state, history, start, end) {
@@ -83,7 +77,7 @@ export function essSegments(state, history, start, end) {
     if (previous && previous.end === left && previous.key === key && previous.source === segment.source &&
         previous.incomplete === segment.incomplete && previous.issue === segment.issue &&
         previous.evidence?.mode === segment.evidence?.mode &&
-        previous.evidence?.plan_id === segment.evidence?.plan_id &&
+        previous.keys?.join() === segment.keys?.join() &&
         previous.rows?.length === segment.rows?.length &&
         (!segment.rows || segment.rows.every((row, i) => row === previous.rows[i]))) {
       previous.end = right;
@@ -103,8 +97,8 @@ export function essSegments(state, history, start, end) {
     for (let i = 1; i < cuts.length; i++) {
       const active = items.filter(item => item.start < cuts[i] && item.end > cuts[i-1]);
       const reviewed = coverage.some(range => range.start <= cuts[i-1] && range.end >= cuts[i]);
-      const {key, keys} = operation(reviewed, active, evidence);
-      append(cuts[i-1], cuts[i], key, {keys, rows: active.map(item => item.row),
+      const {key, keys} = operation(reviewed, new Set(active.flatMap(item => item.keys)), evidence);
+      append(cuts[i-1], cuts[i], key, {keys, rows: evidence ? undefined : active.map(item => item.row),
         source: evidence ? 'history' : 'plan', evidence, incomplete: !reviewed});
     }
   }
@@ -112,16 +106,33 @@ export function essSegments(state, history, start, end) {
   let cursor = start;
   const pastEnd = Math.min(now, end);
   const missing = {issue: history?.unavailable ? 'Battery strategy history could not be loaded.' :
-    'There is no confirmed battery activity for this period.'};
-  for (const span of history?.spans || []) {
-    const left = Math.max(cursor, span.start), right = Math.min(pastEnd, span.end);
-    if (!(right > left)) continue;
+    'No battery strategy was recorded for this period.'};
+  // The graph archive is cached. Use the controller's recent changes up to the current instant.
+  const recent = state.ess_strategies || [];
+  function historySpan(span, limit) {
+    // Match Date.parse precision so a fractional millisecond cannot create an empty button.
+    const left = Math.max(cursor, Math.trunc(span.start)), right = Math.min(limit, Math.trunc(span.end));
+    if (!(right > left)) return;
     append(cursor, left, 'unavailable', missing);
-    const id = span.evidence.plan_id;
-    if (!reviews.has(id)) reviews.set(id, reviewPeriods(history.reviews?.[id]));
-    covered(left, right, reviews.get(id), span.evidence);
+    const evidence = span.evidence;
+    if (evidence.mode === 'unknown') {
+      append(left, right, 'unavailable', missing);
+    } else if (evidence.plan_id && history?.reviews?.[evidence.plan_id]) {
+      // Only pre-upgrade commands need their matching archived review.
+      const id = evidence.plan_id;
+      if (!reviews.has(id)) reviews.set(id, reviewPeriods(history.reviews[id]));
+      covered(left, right, reviews.get(id), evidence);
+    } else {
+      const purposes = new Set((evidence.purposes || []).map(value => purposeKeys.get(value)));
+      const {key, keys} = operation(evidence.reviewed, purposes, evidence);
+      append(left, right, key, {keys, source: 'history', evidence,
+        incomplete: evidence.reviewed === false || Boolean(evidence.plan_id)});
+    }
     cursor = right;
   }
+  const boundary = Math.min(pastEnd, Math.trunc(recent[0]?.start ?? pastEnd));
+  for (const span of history?.spans || []) historySpan(span, boundary);
+  for (const span of recent) historySpan(span, pastEnd);
   append(cursor, pastEnd, 'unavailable', missing);
   cursor = Math.max(start, now);
   const uncovered = {issue: 'No accepted battery plan covers this period.'};
@@ -216,25 +227,22 @@ export function essDetail(state, archive, segment) {
     body += strategyList(items);
   } else {
     const messages = {
-      protection: 'Peak protection was active. The meter recorded power supplied by the ESS.',
-      paused: 'Peak protection restricted charging. The meter recorded zero AC power.',
+      protection: 'The controller requested battery support to limit the grid peak.',
+      paused: 'The controller requested a charging pause to limit the grid peak.',
       restricted: 'The controller restricted battery operation because inputs were unavailable.',
-      unconfirmed: 'The controller requested peak protection. The battery response was not confirmed.',
-      tracking: key === 'normal' ? 'Recorded battery operation matched routine use.' :
-        key === 'unavailable' ? 'The meter recorded power, but the battery strategy could not be confirmed.' :
-        'The measured power direction matched the strategy in the plan at the time.'
+      tracking: key === 'unavailable' ? missingReview : reasons[key]
     };
     const recorded = {key, reason: messages[evidence.mode]};
     const readings = observedPoints(state, archive, 'ess', true).filter(([at, value]) =>
       at >= start && at < end && Number.isFinite(value));
     if (readings.length) recorded.charge = `Recorded charge · ${Math.round(readings[0][1])}%${readings.length > 1 ?
       ' → ' + Math.round(readings.at(-1)[1]) + '%' : ''}`;
-    body += strategyList([recorded]);
+    body += '<p class="muted">Controller intent</p>' + strategyList([recorded]);
     const otherPlans = keys.filter(purpose => purpose !== key)
       .map(purpose => ({key: purpose, reason: reasons[purpose]}));
     if (otherPlans.length) body += `<p class="muted">Planned strategy</p>${strategyList(otherPlans)}`;
   }
-  if (segment.incomplete && (planned ? key !== 'unavailable' : evidence.plan_id))
+  if (segment.incomplete && key !== 'unavailable')
     body += `<p class="muted">${missingReview}</p>`;
   return body;
 }

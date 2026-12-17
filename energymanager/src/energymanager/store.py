@@ -117,6 +117,10 @@ class Store:
     def archive_intent(self, kind: str, command: dict[str, Any]) -> None:
         self.event(kind, command)
 
+    def save_ess_strategy(self, key: str, span: dict[str, Any]) -> bool:
+        self.put(key, span)
+        return True
+
     def save_ev_task(self, task: Any) -> bool:
         self.put("ev_task", task)
         return True

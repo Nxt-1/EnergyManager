@@ -127,7 +127,8 @@ class FastControl:
                           / (max(p.control_period_seconds, 1) / 3600))
             discharge, target = self.peak.reserve(at, None, None, baseline, baseline, direct, 0., 0., 0., support)
             self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": prefix,
-                                  "import_kw": direct.import_kw, "protection_target_kw": target}
+                                  "import_kw": direct.import_kw, "protection_target_kw": target,
+                                  "ess_peak_override": discharge is not None}
             if discharge:
                 self.ess_reserve.requested(at, p.measurement_max_age_seconds)
             return Command(generation, None, at, 0, discharge or 0., o.ev_phases, 0, target,
@@ -252,6 +253,7 @@ class FastControl:
         self.estimated_quarter_kwh = projection.prefix_kwh
         self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": projection.prefix_kwh,
                               "task_target_kwh": task_target, "plan_id": plan["id"] if plan else None,
+                              "ess_tracking": ess_valid and position is not None, "ess_peak_override": False,
                               "unavoidable_kwh": projection.unavoidable_kwh,
                               "ev_limit_kw": projection.ev_kw, "import_limit_kw": projection.import_kw}
         desired_ess = net_house + (o.ev_power_kw if self.ev_enabled else 0)
@@ -306,7 +308,9 @@ class FastControl:
             # Use the physical reserve for residual current-quarter risk, including
             # observed EV power that has not yet responded to a reduction.
             external = max(ev, o.ev_power_kw) if self.ev_enabled else 0
-            ess = min(max(0, net_house + external - headroom), physical_discharge)
+            protective_ess = min(max(0, net_house + external - headroom), physical_discharge)
+            self.peak_evidence["ess_peak_override"] = protective_ess != ess
+            ess = protective_ess
         elif ev > 0 and abs(ev - self.last_ev_kw) > 0.5 and self.last_ev_kw > 0:
             if self.deviation_since is None:
                 self.deviation_since = at

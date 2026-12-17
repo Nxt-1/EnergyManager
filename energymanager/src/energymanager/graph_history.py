@@ -146,7 +146,6 @@ def graph_history(path: Path | Store, start: datetime, end: datetime, now: datet
     count = 0
     capacity_fallback = False
     source_changes: list[tuple[float, dict[str, list[str]]]] = []
-    ess_readings: list[tuple[datetime, float | None, str | None]] = []
 
     def add(at: datetime, values: dict[str, float | None]) -> None:
         if not start <= at <= stop:
@@ -166,8 +165,6 @@ def graph_history(path: Path | Store, start: datetime, end: datetime, now: datet
                 add(previous + timedelta(seconds=max_age_seconds), empty)
             values = graph_values(sample, ev_capacity, ess_capacity, demo)
             if not demo:
-                source = sample.get("source_readings", {}).get("ess_kw", {})
-                ess_readings.append((at, values["ess"], source.get("received_at")))
                 sources = graph_sources(sample)
                 if not source_changes or sources != source_changes[-1][1]:
                     source_changes.append((at.timestamp() * 1000, sources))
@@ -191,6 +188,6 @@ def graph_history(path: Path | Store, start: datetime, end: datetime, now: datet
     return {"start": start.isoformat(), "end": end.isoformat(), "as_of": now.isoformat(),
             "bucket_seconds": width, "sample_count": count, "capacity_fallback": capacity_fallback,
             "source_changes": source_changes,
-            "ess_history": ess_history(path, ess_readings, start, stop, max_age_seconds),
+            "ess_history": {} if demo else ess_history(path, start, stop, max_age_seconds),
             "series": {name: [point for _, bucket in sorted(groups.items()) for point in bucket.points()]
                        for name, groups in buckets.items()}}

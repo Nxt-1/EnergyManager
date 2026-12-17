@@ -1289,21 +1289,23 @@ test('ESS recorded interventions override plans, restrict by evidence, and never
   const history = {reviews:{old:{status:'complete',rows:[
     {periods:[[iso(-30),iso(-10)]],purposes:['tariff_shift']}] }},
     spans:[span(-35,-25,'protection'),span(-25,-20,'tracking','charge'),span(-20,-10,'tracking'),
-      span(-10,-8,'paused'),span(-8,-5,'restricted'),span(-5,-1,'unconfirmed'),span(-1,5,'tracking')]};
+      span(-10,-8,'paused'),span(-8,-5,'restricted'),span(-5,-1,'unknown'),span(-1,5,'tracking')]};
   const segments = essSegments(state, history, at(-40), at(10));
   assert.deepEqual(keys(segments), [['unavailable',-40,-35],['protection',-35,-30],['protection',-30,-25],
-    ['economic',-25,-20],['unavailable',-20,-10],['protection',-10,-8],['unavailable',-8,-5],
+    ['economic',-25,-10],['protection',-10,-8],['unavailable',-8,-5],
     ['unavailable',-5,-1],['normal',-1,0],['normal',0,10]]);
   const body = i => essDetail(state, {series:{ess_soc:[[at(-28), 57]]}}, segments[i]);
-  assert.match(body(2), /^<p[^>]*>History · [^<]+<\/p><ul/);
+  assert.match(body(2), /^<p[^>]*>History · [^<]+<\/p>.*Controller intent.*<ul/);
   assert.match(body(2), /Peak protection.*Recorded charge · 57%<\/p><\/li>.*Planned strategy/s);
   assert.match(body(0), /ess-swatch ess-unavailable/);
   assert.match(body(2), /ess-swatch ess-protection.*Planned strategy.*ess-swatch ess-economic/s);
   assert.equal(body(3).match(/ess-swatch ess-economic/g).length, 1);
   assert.match(body(2), /Planned strategy.*Economic charging/);
   assert.doesNotMatch(body(2), /Planned power profile/);
-  assert.match(body(6), /restricted/);
-  assert.match(body(7), /not confirmed/);
+  assert.match(body(4), /charging pause/);
+  assert.match(body(5), /restricted/);
+  assert.match(body(6), /No battery strategy/);
+  assert.doesNotMatch(body(2) + body(3) + body(4), /meter recorded|measured power|matched|confirmed/i);
   delete history.reviews.old;
   assert.equal(essSegments(state, history, at(-1), at(0))[0].key, 'unavailable');
 });
@@ -2628,4 +2630,24 @@ test('referee expiry refreshes open details and leaves independent issues on hid
   assert.match(detail.innerHTML, /Dismiss/);
   assert.match(detail.innerHTML, /HTTP 503/);
   assert.doesNotMatch(detail.innerHTML, /Route unresolved|Try again/);
+});
+
+test('ESS strategy changes bridge the archive cache without extending expiry or changing the future', () => {
+  const {state, at, keys} = syntheticTimeline();
+  const intent = (start, end, mode, purposes=[], reviewed=true) =>
+    ({start:at(start), end:at(end), evidence:{mode, purposes, reviewed}});
+  const purposes = ['tariff_shift', 'quarter_protection'];
+  const history = {spans:[intent(-20,-8,'tracking',purposes), intent(-8,-2,'tracking')]};
+  state.ess_strategies = [intent(-8,-6,'tracking',purposes), intent(-6,-4,'paused',purposes),
+    intent(-3,-2,'tracking',[],false), intent(-2,3,'protection')];
+  history.spans[0].start += .437;
+  state.ess_strategies[0].start += .437;
+  const segments = essSegments(state, history, at(-20), at(4));
+  assert.deepEqual(keys(segments), [['preparation',-20,-6],['protection',-6,-4],
+    ['unavailable',-4,-3],['unavailable',-3,-2],['protection',-2,0],['normal',0,4]]);
+  const body = essDetail(state, {}, segments[1]);
+  assert.match(body, /Controller intent.*charging pause.*Peak preparation.*Economic charging/s);
+  assert.doesNotMatch(body, /meter|recorded charge|confirmed/i);
+  assert.match(essDetail(state, {}, segments[3]), /incomplete or missing/);
+  assert.match(essLane(segments, 'UTC', String), /aria-label="Peak protection/);
 });

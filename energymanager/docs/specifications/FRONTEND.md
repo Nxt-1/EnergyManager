@@ -60,7 +60,7 @@ On both dashboards fill the ESS lane in Scheduled sessions across the visible po
 
 | Label | Colour | Evidence |
 |---|---|---|
-| Peak protection | Red | Active ESS peak override with a corresponding measured response, including a confirmed pause |
+| Peak protection | Red | Controller request for peak support or a protective charging pause |
 | Reserve recovery | Diagonally striped red | Recovery from a measured reserve deficit |
 | Peak preparation | Orange | Advance charging for a later quarter, including both `anticipatory_quarter_reduction` and `quarter_protection` |
 | Creating solar headroom | Yellow | Releasing capacity for forecast solar production |
@@ -71,9 +71,9 @@ On both dashboards fill the ESS lane in Scheduled sessions across the visible po
 
 Use the displayed accepted plan and its matching review for future activity. Split the timeline at reviewed interval boundaries. Within reviewed periods, show normal operation wherever no relevant strategy applies. Outside those periods, retain supported purposes and leave the rest unavailable. Limit incomplete review notices to the affected periods. For older reviews without interval coverage, only a completed review establishes normal operation.
 
-Apply the same coverage rule to the matching archived review for historical activity. History also requires [controller and measurement evidence](ESS.md#strategic-activity-evidence). Identify historical restrictions in details. Never project a replacement plan backwards.
+Show [recorded controller intent](ESS.md#strategic-activity-evidence) up to the current instant. Join adjacent periods with the same strategy and purposes across plan changes. Include recent changes while the graph archive is cached. Use the same coverage rule for historical plan purposes. An explicit peak override remains visible even without a review. Leave only unknown strategy white and explain restrictions in details. The Power viewer shows actual execution independently.
 
-Support tap, click and keyboard access to the segments. Start the compact dialog with Planned or History and the local time range. List each strategy once, with a square matching its lane colour and pattern before the name. Place its short explanation and supported energy or state of charge directly underneath. Stack overlapping purposes in display order and show each shared quantity once. In history, distinguish the observed activity from any additional planned purposes. Leave the power profile and Power levels dropdown out of ESS details. Distinguish energy retained, released and stored. Keep financial results, alternative schedules and raw technical data out of these details. Retain technical evidence in Diagnostics. No additional graph annotations or default notifications.
+Support tap, click and keyboard access to the segments. Start the compact dialog with Planned or History and the local time range. List each strategy once, with a square matching its lane colour and pattern before the name. Place its short explanation and supported energy or state of charge directly underneath. Stack overlapping purposes in display order and show each shared quantity once. In history, identify controller intent and distinguish additional planned purposes. Any recorded state of charge is independent of intent. Never imply confirmed execution. Leave the power profile and Power levels dropdown out of ESS details. Distinguish energy retained, released and stored. Keep financial results, alternative schedules and raw technical data out of these details. Retain technical evidence in Diagnostics. No additional graph annotations or default notifications.
 
 ## Graph history and quarter peaks
 

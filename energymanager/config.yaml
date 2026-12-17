@@ -1,7 +1,7 @@
 name: Energy Manager
 # Keep this version in sync with Dockerfile ARG BUILD_VERSION and the Python package.
 # Changes to this manifest on main request image publication after CI passes.
-version: "6.0.11"
+version: "6.0.12"
 slug: energy_manager
 description: Joint EV, ESS and appliance planning and control for Home Assistant
 url: https://github.com/Nxt-1/EnergyManager

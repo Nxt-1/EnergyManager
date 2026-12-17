@@ -1,4 +1,4 @@
-"""Join measured ESS operation to explicit controller evidence for the dashboard only."""
+"""Record controller strategy independently of measured ESS operation."""
 
 from __future__ import annotations
 
@@ -12,14 +12,138 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Iterator
 
+from .control import Command
 from .domain import instant, json_data
 from .store import Store, StorageUnavailable, read_history
 from .v6.archive import unpack
 
 
+# Fixed-width UTC microseconds keep range and predecessor reads on the state primary key.
+PREFIX = "ess.strategy."
+
+
+def _key(milliseconds: float) -> str:
+    return PREFIX + f"{round(milliseconds * 1000):020d}"
+
+
+class StrategyHistory:
+    """Track changes even when the archive deduplicates otherwise identical commands."""
+
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self._recent: list[dict[str, Any]] = []
+        self.pending: list[dict[str, Any]] = []
+        try:
+            self.review(store.get("v6.strategic", {}))
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            # An unreadable optional review cannot prevent controller recovery.
+            self.review({})
+            store.archive_error = f"Saved ESS strategy review unavailable ({type(error).__name__})"
+
+    @property
+    def recent(self) -> list[dict[str, Any]]:
+        return list(_parts(self._recent))
+
+    def review(self, summary: dict[str, Any]) -> None:
+        self.plan_id = summary.get("plan_id")
+        complete = summary.get("status") == "complete" and "coverage" not in summary
+        coverage = [(instant(a), instant(b)) for a, b in summary.get("coverage", [])]
+        periods: list[tuple[datetime, datetime, list[str]]] = []
+        for row in summary.get("rows", []):
+            ranges = (row.get("intervention") or {}).get("periods") or [(row["start"], row["end"])]
+            periods.extend((instant(a), instant(b), row["purposes"]) for a, b in ranges)
+
+        # Compile the matching review once. A tick or delayed review can straddle a purpose boundary.
+        edges = {t for a, b, _ in periods for t in (a, b)} | {t for a, b in coverage for t in (a, b)}
+        self.edges: list[float] = []
+        self.strategies: list[dict[str, Any]] = [dict(reviewed=complete, purposes=[])]
+        for at in sorted(edges):
+            purposes = {purpose for a, b, values in periods if a <= at < b for purpose in values}
+            reviewed = complete or any(a <= at < b for a, b in coverage)
+            strategy = dict(reviewed=reviewed, purposes=sorted(purposes))
+            if strategy != self.strategies[-1]:
+                self.edges.append(at.timestamp() * 1000)
+                self.strategies.append(strategy)
+
+        for span in self.pending:
+            if span["evidence"].get("plan_id") == self.plan_id:
+                self._resolve(span)
+                self._save(span)
+        self.pending.clear()
+
+    def _resolve(self, span: dict[str, Any]) -> None:
+        mode = span["evidence"]["mode"]
+        index = bisect_right(self.edges, span["start"])
+        span["evidence"] = dict(mode=mode, **self.strategies[index])
+        span["changes"] = []
+        while index < len(self.edges) and self.edges[index] < span["end"]:
+            span["changes"].append((self.edges[index], dict(mode=mode, **self.strategies[index+1])))
+            index += 1
+
+    def _save(self, span: dict[str, Any]) -> bool:
+        try:
+            return self.store.save_ess_strategy(_key(span["start"]), span)
+        except (sqlite3.Error, StorageUnavailable) as error:
+            self.store.archive_error = f"ESS strategy archive unavailable ({type(error).__name__})"
+            return False
+
+    def record(self, command: Command, peak: dict[str, Any], enabled: bool, max_age: float) -> None:
+        at = instant(command.at)
+        until = at + timedelta(seconds=max_age)
+        if command.valid_until is not None:
+            until = min(until, instant(command.valid_until))
+        tracking = command.plan_id and peak.get("ess_tracking") and command.plan_id == peak.get("plan_id")
+        mode = "unknown"
+        if enabled and until > at:
+            if peak.get("ess_peak_override"):
+                mode = "protection" if command.ess_kw > 0 else "paused"
+            elif peak.get("unavailable"):
+                mode = "restricted"
+            elif tracking:
+                mode = "tracking"
+        start = at.timestamp() * 1000
+        end = max(start, until.timestamp() * 1000)
+        span: dict[str, Any] = dict(start=start, end=end, evidence=dict(mode=mode))
+        if tracking and mode in ("tracking", "protection", "paused"):
+            if command.plan_id == self.plan_id:
+                self._resolve(span)
+            else:
+                span["evidence"]["plan_id"] = command.plan_id
+
+        previous = self._recent[-1] if self._recent else None
+        if previous and start < previous["start"]:
+            return
+        if (previous and previous["end"] >= start and previous["evidence"] == span["evidence"]
+                and (not previous.get("changes") or previous["changes"][0][0] > start)):
+            # Renew the existing expiry without adding another record or splitting on plan identity.
+            span["start"] = previous["start"]
+            if previous != span and self._save(span):
+                previous.update(span)
+            return
+        if self._save(span):
+            # Persist just the new boundary. Archive readers clip its predecessor the same way.
+            if previous:
+                previous["end"] = min(previous["end"], start)
+            if "plan_id" in span["evidence"]:
+                self.pending.append(span)
+            self._recent.append(span)
+            del self._recent[:-120]
+
+
+def _parts(spans: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    for span in spans:
+        left, right, evidence = span["start"], span["end"], span["evidence"]
+        for at, following in span.get("changes", ()):
+            if at >= right:
+                break
+            yield dict(start=left, end=at, evidence=evidence)
+            left, evidence = at, following
+        yield dict(start=left, end=right, evidence=evidence)
+
+
 def _commands(connection: Any, postgres: bool, start: datetime, end: datetime,
               deadline: float) -> Iterator[tuple[datetime, dict[str, Any]]]:
-    # The event-time index bounds the scan. Use the controller's clock for the actual join.
+    # Legacy events are indexed by recording time. Use the controller clock for the actual window.
     query = ("SELECT at, kind, body FROM events WHERE kind IN "
              "('command_intent','commanded_dry_run','protective_command','actuator_error') AND ")
     if postgres:
@@ -43,7 +167,7 @@ def _commands(connection: Any, postgres: bool, start: datetime, end: datetime,
 
 def _windows(commands: Iterator[tuple[datetime, dict[str, Any]]], age: timedelta,
              stop: datetime) -> Iterator[tuple[datetime, datetime, dict[str, Any]]]:
-    """Group renewals of the same intent. A simultaneous measurement precedes the new command."""
+    """Read pre-upgrade intent only within its recorded validity."""
     current: dict[str, Any] = {}
     start = until = stop
     for at, command in commands:
@@ -54,14 +178,13 @@ def _windows(commands: Iterator[tuple[datetime, dict[str, Any]]], age: timedelta
         if peak.get("unavailable"):
             info = dict(mode="restricted")
         elif isinstance(target, (int, float)) and not isinstance(target, bool) and math.isfinite(target):
-            flow = "supply" if target > 0 else "charge" if target < 0 else "idle"
             if peak.get("ess_peak_override") is True or (
                 command.get("reason") == "Direct P1 peak protection while household inputs are uncertain"
                 and target > 0 and "protection_target_kw" in peak
             ):
-                info = dict(mode="protection" if target > 0 else "paused", flow=flow, plan_id=plan)
+                info = dict(mode="protection" if target > 0 else "paused", plan_id=plan)
             elif peak.get("ess_peak_override") is False and plan and peak.get("plan_id") == plan:
-                info = dict(mode="tracking", flow=flow, plan_id=plan)
+                info = dict(mode="tracking", plan_id=plan)
         if current != info or until < at:
             if current and start < at:
                 yield start, min(until, at), current
@@ -105,52 +228,55 @@ def _reviews(connection: Any, identities: set[str], deadline: float) -> dict[str
     return reviews
 
 
-def ess_history(path: Path | Store, readings: list[tuple[datetime, float | None, str | None]],
-                start: datetime, stop: datetime, max_age_seconds: float) -> dict[str, Any]:
-    """Only show a response after a matching measurement, never extrapolate across an expiry or outage."""
-    if not readings:
-        return {}
-    age = timedelta(seconds=max_age_seconds)
+def _legacy(path: Path | Store, start: datetime, stop: datetime, age: timedelta) -> dict[str, Any]:
     deadline = monotonic() + 2
-    spans: list[dict[str, Any]] = []
-    identities: set[str] = set()
     postgres = isinstance(path, Store) and path.postgres
+    spans = []
+    identities = set()
+    with read_history(path, 2) as connection:
+        commands = _commands(connection, postgres, start - age, stop, deadline)
+        for issued, until, intent in _windows(commands, age, stop):
+            if until > max(start, issued):
+                spans.append(dict(start=max(start, issued).timestamp() * 1000,
+                                  end=until.timestamp() * 1000, evidence=intent))
+                if intent.get("plan_id"):
+                    identities.add(intent["plan_id"])
+        return dict(spans=spans, reviews=_reviews(connection, identities, deadline))
+
+
+def ess_history(path: Path | Store, start: datetime, stop: datetime, max_age_seconds: float) -> dict[str, Any]:
+    if start >= stop:
+        return {}
+    spans: list[dict[str, Any]] = []
+    result: dict[str, Any] = {"spans": []}
     try:
+        left, right = start.timestamp() * 1000, stop.timestamp() * 1000
         with read_history(path, 2) as connection:
-            commands = _commands(connection, postgres, start - age, stop, deadline)
-            for issued, until, intent in _windows(commands, age, stop):
-                if until <= max(issued, start):
-                    continue
-                if intent["mode"] == "restricted":
-                    spans.append(dict(start=max(start, issued).timestamp() * 1000,
-                                      end=until.timestamp() * 1000, evidence=intent))
-                    continue
-                # A plan, requested output or actuator acknowledgement cannot establish delivery.
-                index = bisect_right(readings, issued, key=lambda pair: pair[0])
-                while index < len(readings) and readings[index][0] < until:
-                    at, watts, received = readings[index]
-                    index += 1
-                    left = max(start, at)
-                    right = min(until, at + age, readings[index][0] if index < len(readings) else stop)
-                    if right <= left or watts is None:
-                        continue
-                    # Sampling an unchanged cache again cannot confirm a new intervention.
-                    if received and not issued < instant(received) <= at:
-                        continue
-                    flow = "supply" if watts > 0 else "charge" if watts < 0 else "idle"
-                    info = intent
-                    if flow != intent["flow"]:
-                        if intent["mode"] == "tracking":
-                            continue
-                        info = dict(intent, mode="unconfirmed")
-                    if intent["plan_id"]:
-                        identities.add(intent["plan_id"])
-                    begin, finish = left.timestamp() * 1000, right.timestamp() * 1000
-                    if spans and spans[-1]["end"] == begin and spans[-1]["evidence"] == info:
-                        spans[-1]["end"] = finish
-                    else:
-                        spans.append(dict(start=begin, end=finish, evidence=info))
-            return dict(spans=spans, reviews=_reviews(connection, identities, deadline))
+            previous = connection.execute(
+                "SELECT key FROM state WHERE key>=? AND key<=? ORDER BY key DESC LIMIT 1",
+                (PREFIX, _key(left))).fetchone()
+            rows = connection.execute("SELECT value FROM state WHERE key>=? AND key<? ORDER BY key",
+                                      (previous[0] if previous else PREFIX, _key(right)))
+            for (value,) in rows:
+                span = json.loads(value)
+                if spans:
+                    spans[-1]["end"] = min(spans[-1]["end"], span["start"])
+                spans.append(span)
+        # Never scan commands or detailed comparison reports for the new archive.
+        if not previous:
+            cutoff = start + timedelta(milliseconds=spans[0]["start"] - left) if spans else stop
+            result = _legacy(path, start, cutoff, timedelta(seconds=max_age_seconds))
     except (TimeoutError, sqlite3.OperationalError, StorageUnavailable, KeyError, TypeError, ValueError) as error:
-        # A missing optional overlay must not remove independently recorded graph traces.
-        return {"unavailable": type(error).__name__}
+        # Legacy archive failure must not discard newer records or the independent power traces.
+        result["unavailable"] = type(error).__name__
+    for span in _parts(spans):
+        span["start"] = max(left, span["start"])
+        span["end"] = min(right, span["end"])
+        if span["end"] <= span["start"]:
+            continue
+        last = result["spans"][-1] if result["spans"] else None
+        if last and last["end"] == span["start"] and last["evidence"] == span["evidence"]:
+            last["end"] = span["end"]
+        else:
+            result["spans"].append(span)
+    return result

@@ -18,6 +18,7 @@ from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, Policy, Snapshot, daily_goals, instant, json_data
 from .v6.handover import acknowledged, remaining_waveform, possible_ev
 from .publication import admit, check_execution_context
+from .ess_history import StrategyHistory
 from .ev_progress import EVProgress, progress_warning
 from .required_work import capture_required_work, close_required_work, credit_required_work
 from .execution import freeze_execution
@@ -57,6 +58,7 @@ class Application:
         forecast: ForecastSource | None = None,
     ) -> None:
         self.store, self.demo = store, demo
+        self.ess_history = StrategyHistory(store)
         self.ha, self.forecast = ha, forecast
         self.forecast_data: dict[str, Any] | None = None
         self.input_task: asyncio.Task[None] | None = None
@@ -207,6 +209,8 @@ class Application:
             *(t for t in live_tasks if t),
             return_exceptions=True,
         )
+        if not self.demo and self.current_command:
+            self.ess_history.record(replace(self.current_command, at=at), {}, False, 0)
         if isinstance(self.actuator, GuardedActuator) and self.actuator.enabled and self.live_ha:
             try:
                 await self.actuator.stop(self.revision, at=at)
@@ -282,6 +286,9 @@ class Application:
             *self.control_permissions(at),
         )
         command = replace(command, reason=f"Affected instruction revoked: {reason}")
+        if not self.demo:
+            self.ess_history.record(command, self.controller.peak_evidence, getattr(self.actuator, "enabled", False),
+                                    self.policy.measurement_max_age_seconds)
         self.save_ev_task()
         try:
             await self.actuator.apply(command, self.revision, self.observation)
@@ -382,8 +389,10 @@ class Application:
             if identity==(self.accepted or {}).get("id"):
                 self.store.put("v6.details."+identity,pack(response))
                 rows=[{k:v for k,v in row.items() if k!="comparison"} for row in response.get("rows",[]) if row["visible"]]
-                self.store.put("v6.strategic",dict(plan_id=identity,status=response["status"],rows=json_data(rows),
-                                                   coverage=json_data(response.get("coverage", []))))
+                summary = dict(plan_id=identity, status=response["status"], rows=json_data(rows),
+                               coverage=json_data(response.get("coverage", [])))
+                self.store.put("v6.strategic", summary)
+                self.ess_history.review(summary)
         except (ValueError,RuntimeError,StorageUnavailable,TypeError) as err:
             self.error=str(err)
 
@@ -771,6 +780,7 @@ class Application:
             self.finish_planning("ready")
             self.resolve_planning_issue(result["id"])
             self.update_issues(result)
+            self.ess_history.review({})
             self.store.put("v6.strategic",dict(plan_id=result["id"],status="incomplete",rows=[]))
             self.explanation=asyncio.create_task(self.explain_plan(result["id"]))
             await self.publish_choices(snapshot,result)
@@ -1229,6 +1239,9 @@ class Application:
                 direct=direct,
                 require_direct=require_direct,
             )
+            if not self.demo:
+                self.ess_history.record(command, self.controller.peak_evidence, getattr(self.actuator, "enabled", False),
+                                        self.policy.measurement_max_age_seconds)
             self.control_inputs_pending = False
             phase_request = getattr(self, "ev_phase_request", None)
             if phase_request is not None and isinstance(self.actuator, GuardedActuator):
@@ -1849,5 +1862,6 @@ class Application:
             "issues": issues,
             "command": self.last_command,
             "observed": self.observed,
+            "ess_strategies": self.ess_history.recent,
             "control_max_seconds": max(self.response_seconds, default=0),
         }

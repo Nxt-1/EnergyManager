@@ -301,6 +301,9 @@ class PostgresStore(Store):
     def event(self, kind: str, body: Any) -> None:
         self._enqueue(kind, body, instant(body["at"]) if kind == "measurement" else None)
 
+    def save_ess_strategy(self, key: str, span: dict[str, Any]) -> bool:
+        return self._queue(RuntimeState(key, encode(span)))
+
     def save_ev_task(self, task: Any) -> bool:
         return self._queue(RuntimeState("ev_task", encode(task)))
 
