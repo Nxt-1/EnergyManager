@@ -28,6 +28,30 @@ if TYPE_CHECKING:
     from .service import Application
 
 
+MATCH_LIFETIME = timedelta(hours=3)
+ROUTE_ERRORS = (RoutingUnavailable, ValueError, aiohttp.ClientError, TimeoutError, OverflowError)
+
+
+def route_issue(exc: Exception, leg: str, stage: str) -> dict[str, Any]:
+    """Only allow fixed categories and validated HTTP status across the storage and UI boundary."""
+    status = None
+    if isinstance(exc, RoutingUnavailable):
+        code, status = exc.code, exc.http_status
+    elif isinstance(exc, TimeoutError):
+        code = "timeout"
+    elif isinstance(exc, aiohttp.ClientError):
+        code = "connection"
+    else:
+        code = "invalid_response"
+    if code == "home_location":
+        stage = "home"
+    elif code == "destination":
+        stage = "venue"
+    elif code in ("traffic_timing", "past_departure", "past_arrival", "invalid_journey"):
+        stage = "timing"
+    return {"leg": leg, "stage": stage, "code": code, "http_status": status}
+
+
 class TripCalendar:
     def __init__(self, app: Application) -> None:
         self.app = app
@@ -45,10 +69,21 @@ class TripCalendar:
         self.router: GoogleRoutesClient | None = None
         self.last_sync: datetime | None = None
         self.force_routes = False
-        self.maps_key = ""
+        self._maps_key = ""
+        self.maps_revision = 0
         self.last_referee_sync: datetime | None = None
         self.referee_sync = "inactive"
         self.referee_generation = 0
+
+    @property
+    def maps_key(self) -> str:
+        return self._maps_key
+
+    @maps_key.setter
+    def maps_key(self, key: str) -> None:
+        if key != self._maps_key:
+            self.maps_revision += 1
+            self._maps_key = key
 
     def save(self) -> None:
         self.app.store.put("trip_calendar_v1", self.data)
@@ -443,7 +478,7 @@ class TripCalendar:
                     and key not in known
                     and not item.get("removed")
                     and (covered is None or covered(item["event"]))
-                    and instant(item["event"]["start"]) + timedelta(hours=3) > self.app.now()
+                    and instant(item["event"]["start"]) + MATCH_LIFETIME > self.app.now()
                 ):
                     if not item.get("missing"):
                         item["missing"] = True
@@ -452,10 +487,25 @@ class TripCalendar:
             self.save()
             self.wake.set()
 
+    def expire_match(self, match: dict[str, Any]) -> bool:
+        if self.app.now() < instant(match["event"]["start"]) + MATCH_LIFETIME:
+            return False
+        if match.get("regenerate"):
+            # A skipped generation must not supersede a legacy planning goal.
+            match.update(regenerate=False, expired_unresolved=True)
+        match.pop("retry_at", None)
+        return True
+
     def match_action(self, identity: str, action: str) -> None:
         match = self.data["matches"][identity]
         if action == "regenerate":
-            match.update(regenerate=True, removed=False)
+            if self.expire_match(match):
+                self.save()
+                raise ValueError("Regeneration ends three hours after kickoff.")
+            if match.get("missing") or match.get("removed"):
+                raise ValueError("The source match is missing.")
+            # Invalidate any previous attempt still awaiting a provider response.
+            match = self.data["matches"][identity] = {**match, "regenerate": True}
             match.pop("retry_at", None)
             match.pop("failures", None)
         elif action == "remove":
@@ -485,7 +535,10 @@ class TripCalendar:
         if "Home" in (origin, destination):
             if self.app.ha is None:
                 raise RoutingUnavailable("Home not available", code="home_location")
-            home = home_coordinates(await self.app.ha.entity_state("zone.home"))
+            try:
+                home = home_coordinates(await self.app.ha.entity_state("zone.home"))
+            except (ValueError, OverflowError, TimeoutError, aiohttp.ClientError) as exc:
+                raise RoutingUnavailable("Home not available", code="home_location") from exc
             if origin == "Home":
                 left = home
             if destination == "Home":
@@ -529,9 +582,15 @@ class TripCalendar:
                 "A drive needs a positive away period; enter fixed start and end", code="invalid_journey"
             )
         city = drive.get("destination_city") or ("Home" if drive["destination"] == "Home" else "")
+        warning = None
         if not city and route.destination_place_id:
-            place = await self.places().details(route.destination_place_id)
-            city = place["city"] or place["label"]
+            try:
+                place = await self.places().details(route.destination_place_id)
+                city = place["city"] or place["label"]
+            except ROUTE_ERRORS as exc:
+                if drive.get("source") not in self.data["matches"]:
+                    raise
+                warning = route_issue(exc, "outbound", "places")
         return {
             "start": start.isoformat(),
             "end": end.isoformat(),
@@ -543,14 +602,13 @@ class TripCalendar:
             "origin": drive["origin"],
             "destination": drive["destination"],
             "destination_city": city,
-            "title": "Drive to " + (city or drive["destination"]),
+            "title": ("Drive to " + (city or drive["destination"]))[:1000],
+            **({"place_warning": warning} if warning else {}),
         }
 
     async def generate(self, match: dict[str, Any]) -> None:
         event, key = match["event"], match["id"]
         start = instant(event["start"])
-        if start + timedelta(hours=3) <= self.app.now():
-            return
         outward = {
             "mode": "routed",
             "origin": "Home",
@@ -571,16 +629,59 @@ class TripCalendar:
             "start": (start + timedelta(hours=2.5)).isoformat(),
             "end": (start + timedelta(hours=3.5)).isoformat(),
         }
-        maps_key = self.maps_key
-        estimates = [await self.estimate(outward), await self.estimate(back)]
-        if self.data["matches"].get(key) is not match or self.maps_key != maps_key:
-            return  # Ignore route responses for a superseded source revision.
+        revision = self.maps_revision
+        attempted = self.app.now()
+
+        def current() -> bool:
+            return (
+                self.data["matches"].get(key) is match
+                and self.maps_revision == revision
+                and not match.get("missing")
+                and not match.get("removed")
+                and not self.expire_match(match)
+            )
+
+        if not current():
+            return
+        estimates = []
+        for leg, drive in (("outbound", outward), ("return", back)):
+            try:
+                if not event["location"].strip():
+                    raise RoutingUnavailable("Missing venue", code="destination")
+                if leg == "outbound" and instant(outward["end"]) <= self.app.now():
+                    raise RoutingUnavailable("Required departure has passed", code="past_departure")
+                estimate = await self.estimate(drive)
+            except ROUTE_ERRORS as exc:
+                if not current():
+                    return
+                failures = match.get("failures", 0) + 1
+                delay = min(14400, 300 * 2 ** min(6, failures - 1))
+                match.update(
+                    error="Route unresolved",
+                    failure=route_issue(exc, leg, "routes"),
+                    last_attempt=attempted.isoformat(),
+                    failures=failures,
+                    retry_at=(self.app.now() + timedelta(seconds=delay)).isoformat(),
+                )
+                return
+            if not current():
+                return
+            estimates.append(estimate)
         # Both routes must be checked before replacing either last-good drive.
         staged = TripStore(self.app.store)
         staged.state = deepcopy(self.trips.state)
         staged.defer_writes = True
         resolved = self.data["resolved"].copy()
-        updated = {**match}
+        updated = {**match, "regenerate": False, "last_attempt": attempted.isoformat()}
+        for field in ("error", "failure", "retry_at", "failures"):
+            updated.pop(field, None)
+        if estimates[0].get("place_warning"):
+            previous = staged.state["trips"].get(self.leg_id(key, "out"), {})
+            if previous.get("destination") == outward["destination"] and previous.get("destination_city"):
+                estimates[0].update(
+                    destination_city=previous["destination_city"],
+                    title=("Drive to " + previous["destination_city"])[:1000],
+                )
         for leg, drive, estimate in zip(("out", "back"), (outward, back), estimates, strict=True):
             identity = self.leg_id(key, leg)
             drive.update(
@@ -598,8 +699,6 @@ class TripCalendar:
                 "revision": trip["revision"],
                 "checked_at": self.app.now().isoformat(),
             }
-        updated["regenerate"] = False
-        updated.pop("error", None)
         if match["changed"]:
             staged.notice(key, match["fingerprint"], "match_changed")
         matches = {**self.data["matches"], key: updated}
@@ -610,26 +709,23 @@ class TripCalendar:
 
     async def refresh_routes(self) -> None:
         force_routes, self.force_routes = self.force_routes, False
+        paired = set()
         for match in list(self.data["matches"].values()):
-            if match.get("regenerate") and not match.get("removed") and not match.get("missing"):
-                if (
-                    match.get("retry_at")
-                    and instant(match["retry_at"]) > self.app.now()
-                    and not force_routes
-                ):
-                    continue
-                maps_key = self.maps_key
-                try:
-                    await self.generate(match)
-                except (RoutingUnavailable, ValueError, aiohttp.ClientError, TimeoutError):
-                    if self.data["matches"].get(match["id"]) is not match or self.maps_key != maps_key:
-                        continue
-                    match["error"] = "Routes unavailable; previous drives retained"
-                    match["failures"] = match.get("failures", 0) + 1
-                    delay = min(14400, 300 * 2 ** min(6, match["failures"] - 1))
-                    match["retry_at"] = (self.app.now() + timedelta(seconds=delay)).isoformat()
+            if self.expire_match(match) or not match.get("regenerate"):
+                continue
+            if match.get("removed") or match.get("missing"):
+                continue
+            # A forced refresh must not also republish either leg independently.
+            paired.add(match["id"])
+            if match.get("retry_at") and instant(match["retry_at"]) > self.app.now() and not force_routes:
+                continue
+            await self.generate(match)
         for key, drive in list(self.trips.state["trips"].items()):
             old = self.data["resolved"].get(key, {})
+            if drive.get("source") in paired and (
+                drive["actor"] == "automatic" or old.get("revision") == drive["revision"]
+            ):
+                continue
             anchor = drive["end"] if drive["timing"] == "arrive" else drive["start"]
             underway = (
                 old.get("revision") == drive["revision"]
@@ -661,11 +757,11 @@ class TripCalendar:
                 and not force_routes
             ):
                 continue
-            maps_key = self.maps_key
+            maps_revision = self.maps_revision
             try:
                 estimate = await self.estimate(drive)
-            except (RoutingUnavailable, ValueError, aiohttp.ClientError, TimeoutError):
-                if self.trips.state["trips"][key]["revision"] != revision or self.maps_key != maps_key:
+            except ROUTE_ERRORS:
+                if self.trips.state["trips"][key]["revision"] != revision or self.maps_revision != maps_revision:
                     continue
                 failures = old.get("failures", 0) + 1 if old.get("attempt_revision") == revision else 1
                 delay = min(14400, 300 * 2 ** min(6, failures - 1))
@@ -678,7 +774,7 @@ class TripCalendar:
                 }
                 self.trips.notice(key, revision, "invalid_endpoints")
                 continue
-            if self.trips.state["trips"][key]["revision"] != revision or self.maps_key != maps_key:
+            if self.trips.state["trips"][key]["revision"] != revision or self.maps_revision != maps_revision:
                 continue
             changed = {
                 field: estimate[field]
@@ -777,7 +873,7 @@ class TripCalendar:
         replaced = {
             identity
             for key, match in self.data["matches"].items()
-            if not match.get("regenerate")
+            if not match.get("regenerate") and not match.get("expired_unresolved")
             for identity in match["event"].get("legacy_ids", ["calendar-" + key])
         }
         preserved = tuple(
@@ -866,7 +962,34 @@ class TripCalendar:
                     self.wake.set()
                 await self.deliver_notices()
 
+    def match_status(self, match: dict[str, Any], goal_ids: set[str]) -> dict[str, Any]:
+        result = match.copy()
+        result["expired"] = self.expire_match(result)
+        cutoff = instant(match["event"]["start"]) + MATCH_LIFETIME
+        result["queued"] = bool(
+            result.get("regenerate") and not result.get("retry_at")
+            and not result.get("removed") and not result.get("missing")
+        )
+        if result.get("retry_at") and (
+            instant(result["retry_at"]) >= cutoff or result.get("removed") or result.get("missing")
+        ):
+            result.pop("retry_at")
+        identity = match["id"]
+        # A routine route refresh can recover the optional name independently.
+        outward = self.data["resolved"].get(self.leg_id(identity, "out"), {})
+        if not result.get("regenerate") and not result.get("error") and outward.get("place_warning"):
+            result["place_warning"] = outward["place_warning"]
+        result["projected_legs"] = [
+            leg for leg, suffix in (("outbound", "out"), ("return", "back"))
+            if "drive-" + self.leg_id(identity, suffix) in goal_ids
+        ]
+        result["legacy_projection"] = bool(
+            goal_ids.intersection(match["event"].get("legacy_ids", ["calendar-" + identity]))
+        )
+        return result
+
     def status(self) -> dict[str, Any]:
+        goal_ids = {goal.id for goal in self.app.goals}
         notices = []
         for key, notice in self.trips.state["notices"].items():
             identity = notice["trip"]
@@ -909,7 +1032,7 @@ class TripCalendar:
             "blocked_imports": blocked_imports,
             "trips": list(self.trips.state["trips"].values()),
             "resolved": self.data["resolved"],
-            "matches": list(self.data["matches"].values()),
+            "matches": [self.match_status(match, goal_ids) for match in self.data["matches"].values()],
             "series": self.data["series"],
             "notices": notices,
             "sync": self.sync.status if self.sync else "disconnected",

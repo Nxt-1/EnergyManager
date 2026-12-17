@@ -1,11 +1,17 @@
 """Synthetic drives/routes only; no installation data or provider requests."""
 
 from dataclasses import replace
-from datetime import UTC, datetime
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+
+import aiohttp
+from aiohttp import web
+from aiohttp.test_utils import TestServer
 
 import pytest
 
 from energymanager.domain import Goal
+from energymanager.trip_places import TripPlaces
 from energymanager.routing import RouteLeg, RoutingUnavailable
 from energymanager.service import Application
 from energymanager.store import Store
@@ -262,3 +268,245 @@ async def test_same_endpoint_manual_distance_and_snapshot_withdrawals_count_once
     assert sum(interval.withdrawal_kwh for interval in snapshot.intervals) == pytest.approx(77 * 0.18)
     with pytest.raises(ValueError, match="fixed start and end"):
         app.trips.upsert(drive(origin="Home", destination="Home", manual_km=77, timing="depart"))
+
+
+KICKOFF = datetime(2026, 11, 15, 12, tzinfo=UTC)
+PRIVATE = "https://synthetic.invalid/SECRET?address=PRIVATE-STREET"
+
+
+def fixture(key="one", location="PRIVATE-STREET"):
+    return {"key": key, "title": key, "start": KICKOFF.isoformat(), "location": location}
+
+
+async def test_independent_match_diagnostics_and_fixed_backoff(app, caplog):
+    owner = app.trips
+    owner.enable()
+    owner.sources("referee", [fixture(), fixture("two", "Other"), fixture("three", "")], True)
+
+    async def leg(origin, destination, *args, **kwargs):
+        if destination == "PRIVATE-STREET":
+            raise RoutingUnavailable(PRIVATE, code="access_denied", http_status=403)
+        if origin == "Other":
+            raise RoutingUnavailable(PRIVATE, code="quota", http_status=429)
+        return RouteLeg(10, 600)
+
+    owner.router.leg = leg
+    await owner.refresh_routes()
+    first, second, third = owner.status()["matches"]
+    assert first["failure"] == dict(leg="outbound", stage="routes", code="access_denied", http_status=403)
+    assert second["failure"] == dict(leg="return", stage="routes", code="quota", http_status=429)
+    assert third["failure"]["code"] == "destination" and third["failure"]["stage"] == "venue"
+    assert not app.goals and not owner.trips.pending()
+    for match in (first, second, third):
+        assert match.pop("event")["title"]
+        assert not match["projected_legs"] and match["last_attempt"] == app.now().isoformat()
+        assert match["retry_at"] == (app.now() + timedelta(minutes=5)).isoformat()
+        evidence = str(match) + caplog.text + str(owner.trips.state["notices"])
+        assert all(secret not in evidence for secret in ("SECRET", "PRIVATE-STREET", "synthetic.invalid"))
+
+    now = app.now()
+    app.now = lambda: now
+    await owner.refresh_routes()
+    assert owner.status()["matches"][0]["failures"] == 1
+    for minutes in (10, 20, 40, 80, 160, 240, 240):
+        now = datetime.fromisoformat(owner.status()["matches"][0]["retry_at"])
+        await owner.refresh_routes()
+        assert owner.status()["matches"][0]["retry_at"] == (now + timedelta(minutes=minutes)).isoformat()
+    owner.match_action(first["id"], "regenerate")
+    assert owner.status()["matches"][0]["queued"]
+    owner.router = SyntheticRoutes()
+    await owner.refresh_routes()
+    recovered, unchanged, _ = owner.status()["matches"]
+    assert recovered["projected_legs"] == ["outbound", "return"]
+    assert not recovered["queued"] and not recovered["regenerate"]
+    assert not {"failure", "error", "retry_at", "failures"}.intersection(recovered)
+    assert unchanged["failure"] == second["failure"]
+
+
+@pytest.mark.parametrize("error,code", [
+    (TimeoutError(PRIVATE), "timeout"),
+    (aiohttp.ClientConnectionError(PRIVATE), "connection"),
+    (ValueError(PRIVATE), "invalid_response"),
+    (RoutingUnavailable(PRIVATE, code="provider", http_status=503), "provider"),
+    (RoutingUnavailable(PRIVATE, code="request_rejected", http_status=400), "request_rejected"),
+    (RoutingUnavailable(PRIVATE, code="no_route"), "no_route"),
+    (RoutingUnavailable(PRIVATE, code=PRIVATE, http_status=999), "unavailable"),
+])
+async def test_match_route_error_allowlist(app, error, code):
+    owner = app.trips
+    owner.sources("referee", [fixture()], True)
+
+    async def leg(*args, **kwargs):
+        raise error
+
+    owner.router.leg = leg
+    await owner.refresh_routes()
+    failure = owner.status()["matches"][0]["failure"]
+    assert failure["code"] == code and failure["stage"] == "routes"
+    assert PRIVATE not in str(failure)
+
+
+async def test_coordinates_key_timing_and_legacy_match(app):
+    owner = app.trips
+    owner.sources("referee", [fixture()], True)
+    match, = owner.data["matches"].values()
+    match.update(error="Routes unavailable", retry_at=(app.now() + timedelta(hours=2)).isoformat())
+    await owner.refresh_routes()
+    legacy, = owner.status()["matches"]
+    assert "failure" not in legacy and "last_attempt" not in legacy
+    home = app.ha
+    app.ha = None
+    owner.match_action(match["id"], "regenerate")
+    await owner.refresh_routes()
+    assert owner.status()["matches"][0]["failure"]["stage"] == "home"
+
+    class InvalidHome:
+        async def entity_state(self, identity):
+            return {"attributes": {"latitude": 1000, "longitude": 5}}
+
+    app.ha = InvalidHome()
+    owner.force_routes = True
+    await owner.refresh_routes()
+    assert owner.status()["matches"][0]["failure"]["code"] == "home_location"
+    app.ha = home
+    owner.router = None
+    owner.force_routes = True
+    await owner.refresh_routes()
+    assert owner.status()["matches"][0]["failure"]["code"] == "credentials"
+
+    class Unstable:
+        duration = 0
+
+        async def leg(self, *args, **kwargs):
+            self.duration += 180
+            return RouteLeg(10, self.duration)
+
+    owner.router = Unstable()
+    owner.force_routes = True
+    await owner.refresh_routes()
+    assert owner.status()["matches"][0]["failure"]["code"] == "traffic_timing"
+    app.now = lambda: KICKOFF - timedelta(hours=1, minutes=5)
+    owner.router = SyntheticRoutes()
+    await owner.refresh_routes()
+    failure = owner.status()["matches"][0]["failure"]
+    assert failure["stage"] == "timing" and failure["code"] == "past_departure"
+    assert not owner.trips.pending()
+
+
+@pytest.mark.parametrize("status,expected", [
+    (403, "access_denied"), (429, "quota"), (400, "request_rejected"),
+    (500, "provider"), (200, "invalid_response"),
+])
+async def test_optional_places_and_atomic_return_failure(app, status, expected, caplog):
+    owner = app.trips
+    owner.enable()
+    owner.sources("referee", [fixture()], True)
+    calls = []
+    fail_return = True
+    recovered = False
+
+    async def leg(origin, destination, *args, **kwargs):
+        calls.append("back" if isinstance(origin, str) else "out")
+        if calls[-1] == "back" and fail_return:
+            raise RoutingUnavailable(PRIVATE, code="no_route")
+        return RouteLeg(40, 1800, "synthetic-place")
+
+    async def details(request):
+        calls.append("places")
+        if recovered:
+            return web.json_response({"id": "test", "formattedAddress": "Venue", "displayName": {"text": "City"}})
+        return web.json_response({"error": PRIVATE, "addressComponents": [None]}, status=status)
+
+    server = web.Application()
+    server.router.add_get("/places/synthetic-place", details)
+    owner.router.leg = leg
+    async with TestServer(server) as endpoint, aiohttp.ClientSession() as session:
+        owner.places = lambda: TripPlaces(session, "SECRET", str(endpoint.make_url("/")).rstrip("/"))
+        await owner.refresh_routes()
+        match, = owner.status()["matches"]
+        assert match["failure"]["leg"] == "return" and not owner.trips.pending() and not app.goals
+        assert not owner.data["resolved"] and not owner.trips.state["trips"]
+        fail_return = False
+        calls.clear()
+        owner.force_routes = True
+        await owner.refresh_routes()
+        assert calls == ["out", "out", "places", "back"]
+        match, = owner.status()["matches"]
+        assert "error" not in match and match["projected_legs"] == ["outbound", "return"]
+        assert match["place_warning"] == dict(
+            leg="outbound", stage="places", code=expected, http_status=status if status != 200 else None
+        )
+        assert "SECRET" not in str(match) + str(owner.trips.state["notices"]) + caplog.text
+        assert len(app.goals) == len(owner.trips.pending()) == 2
+        assert any(t["title"] == "Drive to PRIVATE-STREET" for t in owner.trips.pending())
+        for trip in owner.trips.pending():
+            owner.trips.acknowledge(trip["id"], trip["revision"])
+        before = deepcopy((owner.trips.state, owner.data["resolved"], app.goals))
+        fail_return = True
+        owner.sources("referee", [fixture(location="New venue")], True)
+        owner.force_routes = True
+        await owner.refresh_routes()
+        match, = owner.status()["matches"]
+        assert match["failure"]["leg"] == "return" and "place_warning" not in match
+        assert match["projected_legs"] == ["outbound", "return"]
+        assert before == (owner.trips.state, owner.data["resolved"], app.goals)
+        assert not owner.trips.pending()
+        fail_return = False
+        owner.match_action(match["id"], "regenerate")
+        await owner.refresh_routes()
+        assert owner.status()["matches"][0]["place_warning"]["code"] == expected
+        recovered = True
+        owner.force_routes = True
+        await owner.refresh_routes()
+        assert "place_warning" not in owner.status()["matches"][0]
+        assert any(t["title"] == "Drive to City" for t in owner.trips.pending())
+
+
+@pytest.mark.parametrize("seconds", [0, 1])
+async def test_expiry_rejects_regeneration_and_clears_queued_work(app, seconds):
+    owner = app.trips
+    owner.sources("referee", [fixture()], True)
+    owner.router.fail = True
+    await owner.refresh_routes()
+    match, = owner.status()["matches"]
+    cutoff = KICKOFF + timedelta(hours=3)
+    app.now = lambda: cutoff - timedelta(microseconds=1)
+    owner.match_action(match["id"], "regenerate")
+    assert owner.status()["matches"][0]["queued"]
+    app.now = lambda: cutoff + timedelta(seconds=seconds)
+    await owner.refresh_routes()
+    with pytest.raises(ValueError, match="three hours"):
+        owner.match_action(match["id"], "regenerate")
+    stored = app.store.get("trip_calendar_v1", {})["matches"][match["id"]]
+    assert not stored["regenerate"] and "retry_at" not in stored and stored["failure"] == match["failure"]
+    assert owner.status()["matches"][0]["expired"] and len(owner.router.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["source", "key", "expired", "missing"])
+@pytest.mark.parametrize("fails", [True, False])
+async def test_stale_match_attempt_is_discarded(app, change, fails):
+    owner = app.trips
+    owner.sources("referee", [fixture()], True)
+
+    async def leg(origin, destination, *args, **kwargs):
+        if isinstance(origin, str):
+            if change == "source":
+                owner.sources("referee", [fixture(location="New venue")], True)
+            elif change == "key":
+                owner.maps_key = "replacement"
+                owner.maps_key = ""
+            elif change == "missing":
+                owner.sources("referee", [], True)
+            else:
+                app.now = lambda: KICKOFF + timedelta(hours=3)
+            if fails:
+                raise TimeoutError(PRIVATE)
+        return RouteLeg(10, 1800)
+
+    owner.router.leg = leg
+    await owner.refresh_routes()
+    match, = owner.status()["matches"]
+    assert not {"error", "failure", "retry_at"}.intersection(match)
+    assert not owner.trips.pending() and not owner.data["resolved"]
+    if change == "expired":
+        assert match["expired"] and not match["queued"] and not match["regenerate"]

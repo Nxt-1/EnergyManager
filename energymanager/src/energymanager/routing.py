@@ -52,6 +52,14 @@ class RoutingUnavailable(RuntimeError):
         return f"{message} (HTTP {self.http_status})" if self.http_status is not None else message
 
 
+def maps_error_code(status: int) -> str:
+    if status in (401, 403):
+        return "access_denied"
+    if status == 429:
+        return "quota"
+    return "provider" if status >= 500 else "request_rejected"
+
+
 def waypoint(location: Location) -> dict[str, Any]:
     if isinstance(location, str):
         if not location.strip() or len(location) > 1000:
@@ -168,16 +176,9 @@ class GoogleRoutesClient:
                     ROUTES_URL, json=body, headers=headers, allow_redirects=False
                 ) as response:
                     if response.status != 200:
-                        code = "request_rejected"
-                        if response.status in (401, 403):
-                            code = "access_denied"
-                        elif response.status == 429:
-                            code = "quota"
-                        elif response.status >= 500:
-                            code = "provider"
                         raise RoutingUnavailable(
                             f"Google Routes returned HTTP {response.status}",
-                            code=code,
+                            code=maps_error_code(response.status),
                             http_status=response.status,
                         )
                     result = bytearray()

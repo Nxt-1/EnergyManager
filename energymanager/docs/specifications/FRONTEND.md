@@ -36,7 +36,7 @@ Planning activity shows the stage and elapsed time once started. Omit the config
 
 Show replacement and cancellation separately from failure. Keep the operating plan distinct from a staged candidate, a pending confirmation, an unconfirmed activation and a historical result. Show the applicable [rejection incident](PLANNING.md#rejection-retry-and-escalation), reason, retry or escalation and recovery. If saved instructions cannot be restored, show why and whether fresh acceptance is needed.
 
-The shared [EV trip calendar](EV.md#trip-calendar-and-synchronization) reflows its toolbar and calendar sidebar on narrow displays. Calendar events and issue entries open the same details by pointer or keyboard. Closing details returns focus to the originating event or issue entry when available. The **Issues** controls provide a focus target when the originating item has disappeared.
+The shared [EV trip calendar](EV.md#trip-calendar-and-synchronization) reflows its toolbar and calendar sidebar on narrow displays. Calendar events and issue entries open the same details by pointer or keyboard. Keep time-grid labels inside the colored event, truncating as needed with a visible issue marker. Preserve event position, duration, drag and resize targets. Include the full title, time range and issues in accessible names and details, including on touch screens. Closing details returns focus to the originating event or issue entry when available. The **Issues** controls provide a focus target when the originating item has disappeared.
 
 ### Strategic ESS timeline
 

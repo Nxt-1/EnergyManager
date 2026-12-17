@@ -2511,3 +2511,25 @@ test('Diagnostics never drops a human action while status polling is in flight',
   assert.deepEqual(calls, ['poll', 'human']);
   assert.equal(page.job.state, 'running');
 });
+
+test('match details distinguish legacy, retry, expiry and optional Places results in local time', () => {
+  const page = Object.create(TripCalendarPage.prototype);
+  page.state = {policy: {timezone: 'Europe/Brussels'}};
+  const match = {error: 'unknown', projected_legs: [], retry_at: '2026-12-17T13:05:00Z'};
+  const legacy = page.matchDetails(match, true);
+  assert.match(legacy, /Stage and reason unknown/);
+  assert.match(legacy, /Last attempt unknown/);
+  assert.match(legacy, /No new planning projection/);
+  const retry = new Intl.DateTimeFormat(undefined, {
+    dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Brussels'
+  }).format(new Date(match.retry_at));
+  assert.ok(legacy.includes('Next retry ' + retry));
+  assert.doesNotMatch(page.matchDetails({...match, expired: true}, true), /Next retry/);
+  const warning = page.matchDetails({
+    projected_legs: ['outbound', 'return'], last_attempt: '2026-12-17T13:00:00Z',
+    place_warning: {stage: 'places', leg: 'outbound', code: 'access_denied', http_status: 403}
+  }, true);
+  assert.match(warning, /Places .*HTTP 403.*Access denied/);
+  assert.match(warning, /Both drives have valid planning projections/);
+  assert.match(warning, /No retry scheduled for the optional name lookup/);
+});

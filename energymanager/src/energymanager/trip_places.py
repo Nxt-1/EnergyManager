@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 import aiohttp
 
-from .routing import RoutingUnavailable
+from .routing import RoutingUnavailable, maps_error_code
 
 
 class TripPlaces:
@@ -42,7 +42,7 @@ class TripPlaces:
             if response.status != 200:
                 raise RoutingUnavailable(
                     "Place search failed",
-                    code="access_denied" if response.status in (401, 403) else "provider",
+                    code=maps_error_code(response.status),
                     http_status=response.status,
                 )
             content = bytearray()
@@ -84,17 +84,22 @@ class TripPlaces:
             "id,formattedAddress,displayName,addressComponents",
             params={"sessionToken": token} if token else None,
         )
-        city = next(
-            (
-                part["longText"]
-                for part in result.get("addressComponents", [])
-                if "locality" in part.get("types", [])
-            ),
-            "",
-        )
-        return {
-            "id": result["id"],
-            "address": result["formattedAddress"],
-            "city": city,
-            "label": result.get("displayName", {}).get("text", result["formattedAddress"]),
-        }
+        try:
+            city = next(
+                (part["longText"] for part in result.get("addressComponents", [])
+                 if "locality" in part.get("types", [])),
+                "",
+            )
+            details = {
+                "id": result["id"],
+                "address": result["formattedAddress"],
+                "city": city,
+                "label": result.get("displayName", {}).get("text", result["formattedAddress"]),
+            }
+        except (AttributeError, TypeError, KeyError) as exc:
+            raise RoutingUnavailable("Invalid Places response", code="invalid_response") from exc
+        if not all(isinstance(value, str) for value in details.values()) or not (
+            details["city"] or details["label"]
+        ).strip():
+            raise RoutingUnavailable("Invalid Places response", code="invalid_response")
+        return details

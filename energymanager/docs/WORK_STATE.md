@@ -4,9 +4,11 @@ Scope, owners, authority and next actions only. See [Architecture](ARCHITECTURE.
 
 ## Published baseline
 
-EnergyManager **6.0.6**, `a6bb36f52626e6c5c82005c00be4617cfcbad539`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50016801730). Verified linux/amd64 provenance at GHCR index `sha256:89cba81501c21d69f773d91c7aaac4eb282e67a57dce9d022bd081a81b2ef0f7`.
+EnergyManager **6.0.7**, `187cd14d327906e1b774c63d9273b7001a9f9b59`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50022079591). Verified linux/amd64 provenance at GHCR index `sha256:c4751210878fc5b5f8efe7d43be4765434e79954bcebf8f8581d64e415da8ecd`.
 
 ## Earlier releases
+
+EnergyManager **6.0.6**, `a6bb36f52626e6c5c82005c00be4617cfcbad539`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50016801730). Verified linux/amd64 provenance at GHCR index `sha256:89cba81501c21d69f773d91c7aaac4eb282e67a57dce9d022bd081a81b2ef0f7`.
 
 EnergyManager **6.0.5**, `edac792df86013a3dab6c8ef591b48cb8789eff7`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/49918959772). Verified linux/amd64 provenance at GHCR index `sha256:27d0d0e8fe3ee13994caa7b1bdb8d8a52ae63878f9c20ce0b7eb7a8f6d3fe50c`.
 
@@ -35,7 +37,8 @@ EnergyManager **5.0.7**, `799b775998467141ff68636f633db5cfe1c0274b`, passed the 
 | Topic | Owner and authority | Next action |
 |---|---|---|
 | V6 planner | F5 closed. [F6 approved](research/V6_PACKAGE_4.md) and [F7 closed](research/V6_F7_CASES.md#final-f7-assessment) for representative offline qualification of all 20 cases. Preserve [requirements](research/V6_REQUIREMENTS_GAP_ANALYSIS.md) and [research evidence](research/V6_PLANNER_RESEARCH.md#f5-consolidation-assessment). | [F8](research/V6_F8_WORK_PLAN.md) through 6.0.0 publication. The operator confirmed backup coverage and disabled automatic updates, and declined site rollback rehearsal and a breaking_versions change. The [6.0.2 ESS gap amendment](specifications/ESS.md#planned-dispatch-and-delivery) is published. Commissioning requires separate authorization. |
-| UI overhaul | UI overhaul `01a27fa3-a5d0-77e0-a9be-5cef69788c78`. User authorized 6.0.7 dashboard cleanup and [schedule downloads](specifications/DIAGNOSTICS.md#schedule-downloads) for release. | Verify the integrated revision and publish through main CI. See external `checkpoints/ui-overhaul.md` for results. Installation remains separate. |
+| EV calendar routing | Architecture `01a237f8-d517-7f90-944e-1e7e4485c08e` and implementation `01a28374-411d-7600-b24a-ac483e4fc08c` (local). User authorized implementation and release through main on 17 December 2026. | Verify [calendar routing](specifications/EV.md#trip-calendar-and-synchronization) and 6.0.8 publication. See external `checkpoints/ev-calendar-routing.md`. Installation and live diagnosis remain separate. |
+| UI overhaul | UI overhaul `01a27fa3-a5d0-77e0-a9be-5cef69788c78`. User authorized 6.0.7 dashboard cleanup and [schedule downloads](specifications/DIAGNOSTICS.md#schedule-downloads) for release. | Published in 6.0.7. See external `checkpoints/ui-overhaul.md` for implementation evidence. Installation remains separate. |
 | Documentation restructuring | Docs Review `01a2248f-27a3-72f2-99c1-92f33a1d37d0`. User authorized the docs migration, listed removals and docs validation tooling. Earlier architecture audit chat `01a1ead3-f844-78d1-b2de-16f4d77bbddf` is prior context. | User approved the reviewed documentation changes. Branch codex/docs-restructure is based on published 5.0.0. Preserve the primary draft and external checkpoint for integration. |
 | 5.0.1 planner hotfix | Implementation - EnergyManager 5.0.1 planner hotfix `01a2299a-e888-76a0-9254-05ff0e6e2d08` (local). Planning architecture `01a1cc3a-ed08-7f50-9aba-20552446bce1`. User authorized the hotfix after the live cold-start timeout reproduced offline. | Published in 5.0.1 (`cd6450f`). The original commissioning snapshot passed offline plan admission. See external `checkpoints/v5-0-1-planner-hotfix.md`. |
 | Planning, data and reporting | Planning review `01a1cc3a-ed08-7f50-9aba-20552446bce1`. Published V5 delivery is complete. Additional solver research, policy or implementation needs its own scope. | Use the [V5 acceptance and retained research](VERIFICATION.md) for future questions. Preserve retained original datasets. |

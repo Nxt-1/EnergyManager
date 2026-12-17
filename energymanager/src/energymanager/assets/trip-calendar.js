@@ -28,6 +28,32 @@ function syncLabel(info) {
   return `${labels[info.sync] || info.sync} · ${info.pending} pending ${info.pending === 1 ? 'change' : 'changes'}${referee}`;
 }
 
+function routeDiagnosis(issue) {
+  if (!issue) return 'Stage and reason unknown. A fresh attempt is needed to diagnose this match.';
+  const stage = {home: 'Home Assistant', venue: 'Venue', routes: 'Routes', places: 'Places', timing: 'Timing'};
+  const leg = issue.leg === 'return' ? 'Return' : 'Outbound';
+  const status = issue.http_status ? ' (HTTP ' + issue.http_status + ')' : '';
+  const reason = {
+    home_location: 'Home coordinates unavailable. Check zone.home in Home Assistant.',
+    credentials: 'Missing credentials. Check the Google Maps key in Settings.',
+    destination: 'Missing venue. Check the source calendar location.',
+    no_route: 'No driving route. Check the source calendar location.',
+    access_denied: 'Access denied. Check the key restrictions, API access and billing.',
+    quota: 'Rate or quota limit reached. Check the Google Maps quota.',
+    request_rejected: 'Request rejected. Check the source location, times and Maps settings.',
+    timeout: 'Request timed out. Try again later.',
+    connection: 'Connection failed. Check connectivity.',
+    provider: 'Service unavailable. Try again later.',
+    invalid_response: 'Invalid response. Try again later.',
+    invalid_journey: 'Invalid journey. Check the fixture times and venue.',
+    traffic_timing: 'Traffic estimates could not confirm on-time arrival. Try again later.',
+    past_arrival: 'Required arrival has passed. Check the fixture time.',
+    past_departure: 'Required departure has passed. Check the fixture time.'
+  };
+  return leg + ' · ' + stage[issue.stage] + status + ' · ' +
+    (reason[issue.code] || 'Unknown failure. Check the venue and Maps settings.');
+}
+
 function loadCalendar() {
   if (!library) library = (async () => {
     for (const name of ['fullcalendar.global.min.js', 'luxon.min.js', 'fullcalendar-luxon.global.min.js']) {
@@ -80,13 +106,36 @@ export class TripCalendarPage {
       .trip-issues-list button{display:grid;gap:3px;text-align:left;overflow-wrap:anywhere}
       .trip-review [data-event-detail]{margin-top:12px;overflow-wrap:anywhere}
       .trip-review [data-event-detail] h4{margin:0}
-      .trip-event-status{font-weight:700}
+      .trip-event-status{font-weight:700;flex:none}
+      .trip-calendar-workspace .fc-timegrid-event .fc-event-main{container:trip-slot / size;padding:0 1px;overflow:hidden}
+      .trip-event-label{display:flex;align-items:center;gap:3px;overflow:hidden;white-space:nowrap;line-height:1.15}
+      .trip-event-title,.trip-event-time{min-width:0;overflow:hidden;text-overflow:ellipsis}
+      .trip-event-status::before{content:"!";margin-right:2px}
+      .trip-event-status span{display:none}
+      .fc-timegrid-event .trip-event-time{display:none}
+      .fc-timegrid-event .trip-event-label{font-size:10px;line-height:14px}
+      @container trip-slot (max-height:13px){
+        .fc-timegrid-event .trip-event-label{font-size:9px;line-height:10px}
+      }
+      /* FullCalendar can layer the next event over half of a minimum-height slot. */
+      @container trip-slot (max-height:12px){
+        .trip-event-label{max-width:50%}
+      }
+      @container trip-slot (min-height:28px){
+        .trip-event-label{display:block}
+        .trip-event-title,.fc-timegrid-event .trip-event-time{display:block}
+        .trip-event-status{float:left}
+      }
+      @container trip-slot (min-height:42px){
+        .trip-event-status{display:block;float:none;overflow:hidden;text-overflow:ellipsis}
+        .trip-event-status::before{float:left}
+        .trip-event-status span{display:block;overflow:hidden;text-overflow:ellipsis}
+      }
       .trip-review .trip-problem-sync{color:inherit;text-decoration:underline double}
       .trip-review .trip-problem-route{color:inherit;text-decoration:underline dashed}
       .trip-calendar-workspace .fc-event.trip-problem-sync{border-inline-start:4px double currentColor}
       .trip-calendar-workspace .fc-event.trip-problem-route{border-block-end:3px dashed currentColor}
       .trip-calendar-workspace .fc-event:focus-visible{outline:2px solid var(--accent,#167b76);outline-offset:2px}
-      .trip-event-title{overflow-wrap:anywhere}
       @container(max-width:680px){
         .trip-layout{grid-template-columns:minmax(0,1fr)}
         .trip-calendar-rows{grid-template-columns:repeat(auto-fit,minmax(min(150px,100%),1fr))}
@@ -299,15 +348,17 @@ export class TripCalendarPage {
           this.root.querySelector('[data-review-status]').textContent = 'Retry queued.';
         }
         if (button.dataset.match) {
-          await this.api('ev/calendar', 'POST', {
+          const result = await this.api('ev/calendar', 'POST', {
             action: 'match',
             id: button.dataset.match,
             operation: button.dataset.operation
           });
-          await this.reload();
-          this.root.querySelector('[data-review-status]').textContent =
-            button.dataset.operation === 'regenerate' ? 'Regeneration queued.' :
+          this.info = result;
+          this.renderEvents();
+          if (button.dataset.operation !== 'regenerate') {
+            this.root.querySelector('[data-review-status]').textContent =
               button.dataset.operation === 'retain' ? 'Drives kept.' : 'Drives removed.';
+          }
         }
         if (button.dataset.dismiss) {
           await this.api('ev/calendar', 'POST', {
@@ -395,16 +446,18 @@ export class TripCalendarPage {
           eventClassNames: ({event}) => this.events.get(event.id)?.issues.map(issue => 'trip-problem-' + issue.kind) || [],
           eventContent: ({event, timeText}) => {
             const status = this.events.get(event.id)?.issues.map(issue => issue.label).join(' · ');
-            return {html: [
-              status ? '<span class="trip-event-status">' + esc(status) + '</span>' : '',
-              esc(timeText),
-              '<span class="trip-event-title">' + esc(event.title) + '</span>'
-            ].filter(Boolean).join(' · ')};
+            return {html: `<div class="trip-event-label" aria-hidden="true">
+              ${status ? '<span class="trip-event-status"><span>' + esc(status) + '</span></span>' : ''}
+              <span class="trip-event-time">${esc(timeText)}</span>
+              <span class="trip-event-title">${esc(event.title)}</span>
+            </div>`};
           },
-          eventDidMount: ({event, el, timeText}) => {
+          eventDidMount: ({event, el}) => {
             el.dataset.calendarEvent = event.id;
-            const labels = this.events.get(event.id)?.issues.map(issue => issue.label) || [];
-            const name = [event.title, timeText, ...labels].filter(Boolean).join(', ');
+            const item = this.events.get(event.id);
+            const labels = item?.issues.map(issue => issue.label + '. ' + issue.detail) || [];
+            const name = [event.title, this.eventTime(item?.start), this.eventTime(item?.end), ...labels]
+              .filter(Boolean).join(', ');
             el.setAttribute('aria-label', name);
             el.title = name;
           },
@@ -490,13 +543,11 @@ export class TripCalendarPage {
         .sort((left, right) => right.length - left.length)[0];
       if (sourceCalendars.includes(id)) events.set(source.id, {...source, calendarId: id, issues: []});
     }
-    const lastGoodMatches = new Set();
     for (const drive of info.trips) {
       const match = matches.get(drive.source);
       const route = info.resolved[drive.id];
       const issues = [];
       const lastGood = !drive.deleted && route?.distance_km != null;
-      if (lastGood && match) lastGoodMatches.add(match.id);
       if (exports.has(drive.id)) issues.push({
         kind: 'sync', label: 'Sync failed',
         detail: 'The change is saved locally and its Google export is pending.' +
@@ -538,8 +589,9 @@ export class TripCalendarPage {
       if (match.missing) issues.push({kind: 'source', label: 'Source match missing',
         detail: 'Keep its drives or remove them.'});
       else if (match.error) issues.push({kind: 'route', label: 'Route unresolved',
-        detail: lastGoodMatches.has(match.id) ? 'Last valid drives are retained.' :
-          'Routes are unavailable. No new planning projection is available.'});
+        detail: routeDiagnosis(match.failure)});
+      else if (match.place_warning) issues.push({kind: 'route', label: 'Place name unavailable',
+        detail: routeDiagnosis(match.place_warning) + ' Using the saved city or venue label.'});
       if (update) issues.push({kind: 'source', label: 'Match updated',
         detail: 'Match time or location changed. Both drives were regenerated.', notice: update.key});
       const {event} = match;
@@ -657,6 +709,8 @@ export class TripCalendarPage {
       `<button type="button" data-open-issue="${esc(item.id)}" aria-pressed="${this.detailId === item.id}">
         <strong>${esc(item.title)}</strong>
         <span>${[...item.issues.map(issue => esc(issue.label)), esc(this.eventTime(item.start))].filter(Boolean).join(' · ')}</span>
+        ${item.match && !item.drive ? item.issues.filter(issue => issue.kind === 'route')
+          .map(issue => '<span>' + esc(issue.detail) + '</span>').join('') : ''}
       </button>`).join('') || '<p>No outstanding issues.</p>' : '';
 
     let current = this.events?.get(this.detailId);
@@ -664,6 +718,15 @@ export class TripCalendarPage {
       const previous = this.detailSnapshot;
       const match = previous.match && this.info.matches.find(item => item.id === previous.match.id);
       current = {...previous, match, issues: [], drive: null};
+    }
+    const match = current?.match;
+    const reviewStatus = this.root.querySelector('[data-review-status]');
+    if (match?.missing) reviewStatus.textContent = '';
+    if (match && !match.removed && !match.missing) {
+      const message = match.queued ? 'Regeneration queued.' :
+        match.expired ? 'Regeneration ends three hours after kickoff.' :
+        match.error ? 'Route unresolved.' : match.last_attempt ? 'Both drives regenerated.' : '';
+      if (reviewStatus.textContent !== message) reviewStatus.textContent = message;
     }
     detail.hidden = !current;
     detail.innerHTML = current ? `<h4 tabindex="-1">${esc(current.title)}</h4>
@@ -673,11 +736,13 @@ export class TripCalendarPage {
         `<p><strong class="trip-problem-${issue.kind}">${esc(issue.label)}</strong> · ${esc(issue.detail)}
         ${issue.notice ? `<button type="button" data-dismiss="${esc(issue.notice)}">Dismiss</button>` : ''}</p>`
       ).join('')}
+      ${match && !match.missing && !match.removed ? this.matchDetails(match, current.drive) : ''}
       <div class="trip-actions">
         ${current.drive ? '<button type="button" data-edit-drive>Edit drive</button>' : ''}
         ${current.issues.some(issue => issue.retry) ? '<button type="button" data-retry-sync>Retry</button>' : ''}
-        ${current.match && !current.match.missing && !current.match.removed ?
-          `<button type="button" data-match="${esc(current.match.id)}" data-operation="regenerate">Regenerate drives</button>` : ''}
+        ${match && !match.missing && !match.removed && !match.expired ?
+          `<button type="button" data-match="${esc(match.id)}" data-operation="regenerate"
+            ${match.queued ? 'disabled' : ''}>Regenerate drives</button>` : ''}
         ${current.match?.missing && !current.match.removed ?
           `<button type="button" data-match="${esc(current.match.id)}" data-operation="retain">Keep drives</button>
           <button type="button" data-match="${esc(current.match.id)}" data-operation="remove">Remove drives</button>` : ''}
@@ -687,8 +752,26 @@ export class TripCalendarPage {
       (button || panel.querySelector('h3')).focus({preventScroll: true});
     } else if (detailFocused && !active.isConnected && this.detailId) {
       const button = [...detail.querySelectorAll('button')].find(node => node.textContent === active.textContent);
-      (button || detail.querySelector('h4'))?.focus({preventScroll: true});
+      (button && !button.disabled ? button : detail.querySelector('h4'))?.focus({preventScroll: true});
     }
+  }
+
+  matchDetails(match, drive) {
+    const legs = match.projected_legs || [];
+    const projection = legs.length === 2 ? 'Both drives have valid planning projections.' :
+      legs.length ? 'Only the ' + legs[0] + ' drive has a planning projection.' :
+      match.legacy_projection ? 'The previous planning projection is retained.' :
+        'No new planning projection is available.';
+    const retry = match.expired ? 'No retry. The regeneration window has closed.' :
+      match.queued ? 'Awaiting the worker result.' :
+      match.retry_at ? 'Next retry ' + this.eventTime(match.retry_at) + '.' :
+      match.error ? 'No retry scheduled before the three-hour cutoff.' :
+      match.place_warning ? 'No retry scheduled for the optional name lookup.' :
+        'No retry needed. Routing succeeded.';
+    const diagnosis = drive && (match.error || match.place_warning) ?
+      '<p>' + esc(routeDiagnosis(match.failure || match.place_warning)) + '</p>' : '';
+    return diagnosis + '<p>' + esc(projection) + '</p><p>Last attempt ' +
+      esc(this.eventTime(match.last_attempt) || 'unknown') + '. ' + esc(retry) + '</p>';
   }
 
   open(drive = null, start = null, end = null) {

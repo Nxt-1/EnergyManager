@@ -1,3 +1,9 @@
+## 6.0.8 - EV calendar labels and match routing
+
+- Compact events keep their labels and issue markers inside the slot. Open an event for its full time, title and issue.
+- Issues and match details identify which route failed, what to check, when it will retry and which drives still contribute to planning. Regeneration shows the worker result and closes three hours after kickoff.
+- A failed Places name lookup keeps the city or venue label. Both routes must succeed before either drive is replaced.
+
 ## 6.0.7 - Schedule downloads in Diagnostics
 
 - Overview and Planning no longer show the generic plan explanation, session list or decision history. Select EV and ESS segments directly in Scheduled sessions. EV fault history remains on the EV page.
