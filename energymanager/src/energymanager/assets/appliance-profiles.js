@@ -205,7 +205,7 @@ export class ApplianceProfilesPage {
       <h3>Programs and recordings</h3><div data-profile-recordings="${machine}"></div>
       </div></article>`;
     }).join('');
-    this.root.innerHTML = `<div class="page-heading"><div><h1>Appliances</h1>
+    this.root.innerHTML = `<div class="page-heading"><div>
       <p class="muted">Choose an appliance to inspect its recordings, profiles and settings.</p></div>
       <button type="button" data-profile-command="entities">Load HA entities</button></div>
       <p data-profile-message role="status"></p>

@@ -13,8 +13,8 @@ import {evControlActivityModel, evMeasuredPower, evStatusModel, evStatusMarkup, 
 import {PlanningActivity, planningActivityModel} from '../src/energymanager/assets/planning-activity.js';
 
 test('planning activity reports real stages and elapsed time without a fabricated percentage', () => {
-  assert.equal(planningActivityModel().visible, false);
-  const model = planningActivityModel({state: 'calculating', stage: 'ev_continuity', elapsed_seconds: 74});
+  assert.equal(planningActivityModel().tone, 'waiting');
+  const model = planningActivityModel({state: 'calculating', stage: 'ev_continuity', started_at: '2026-10-27T12:00Z', elapsed_seconds: 74});
   assert.equal(model.busy, true);
   assert.equal(model.label, 'Smoothing charging');
   assert.equal(planningActivityModel({state: 'calculating', stage: 'coherent_grid_reference'}).label, 'Smoothing charging');
@@ -25,11 +25,27 @@ test('planning activity reports real stages and elapsed time without a fabricate
   assert.equal(planningActivityModel({state: 'calculating', stage: 'solar_capture_single_session_allowance'}).label, 'Smoothing charging');
   assert.equal(planningActivityModel({state: 'restarting'}).label, 'Restarting');
   assert.equal(planningActivityModel({state: 'waiting'}).label, 'Waiting for inputs');
-  assert.equal(planningActivityModel({state: 'error'}).visible, true);
-  assert.equal(planningActivityModel({state: 'unresolved'}).label, 'Planning time limit reached');
-  const finished_at = '2026-10-27T12:00Z';
-  assert.equal(planningActivityModel({state: 'ready', finished_at}, Date.parse(finished_at) + 2000).visible, true);
-  assert.equal(planningActivityModel({state: 'ready', finished_at}, Date.parse(finished_at) + 7000).visible, false);
+  assert.equal(planningActivityModel({state: 'error'}).tone, 'error');
+  assert.equal(planningActivityModel({state: 'unresolved'}, {status: 'planning_overrun'}).label, 'Planning time limit reached');
+  assert.equal(planningActivityModel({state: 'unresolved'}).label, 'No verified plan found');
+});
+
+test('plan status stays visible and reports actual acceptance across later requests', () => {
+  const state = {accepted: {id: 'p', seconds: 7.57}, plan_accepted_at: '2026-10-25T01:32:18Z',
+    policy: {timezone: 'Europe/Brussels'}, plan_authority: {ev: false, ess: true}, status: 'ready'};
+  const model = planningActivityModel({state: 'ready', finished_at: '2026-10-25T01:32:19Z'}, state);
+  assert.equal(model.tone, 'ready');
+  assert.match(model.detail, /02:32:18 GMT\+1 · Calculation took 7.6 s/);
+  const next = planningActivityModel({state: 'checking'}, state);
+  assert.equal(next.tone, 'busy');
+  assert.match(next.detail, /Previous plan accepted at .*02:32:18/);
+  assert.equal(planningActivityModel({state: 'error'}, state).tone, 'error');
+  assert.equal(planningActivityModel({}, {...state, accepted: null}).tone, 'error');
+  assert.equal(planningActivityModel({}, {...state, plan_authority: {ev: false, ess: false}}).tone, 'error');
+  assert.equal(planningActivityModel({}, {...state, plan_recovery: {state: 'waiting'}}).tone, 'waiting');
+  const saved = planningActivityModel({}, {...state, plan_recovery: {state: 'restored'}, plan_accepted_at: null});
+  assert.equal(saved.label, 'Saved plan restored');
+  assert.equal(saved.detail, 'Calculation took 7.6 s');
 });
 
 function activityElement() {
@@ -46,18 +62,17 @@ function activityElement() {
 }
 
 test('manual recalculation gives immediate feedback, permits restart and ignores stale state', async () => {
-  const root = activityElement(), button = activityElement(), evButton = activityElement();
+  const root = activityElement(), button = activityElement();
   let resolve, requests = 0, locked = false;
   const view = new PlanningActivity(root, button, () => {
     requests++;
     return new Promise(done => { resolve = done; });
-  }, () => locked, () => [evButton]);
+  }, () => locked);
   try {
     const request = view.recalculate();
     assert.equal(root.hidden, false);
     assert.equal(root.querySelector('[data-planning-label]').textContent, 'Starting');
     assert.equal(button.disabled, true);
-    assert.equal(evButton.disabled, true);
     assert.equal(await view.recalculate(), null);
     assert.equal(requests, 1); // No duplicate POST while acknowledgement is pending.
     const activity = {request_id: 'newest', state: 'requested', requested_at: '2026-10-27T12:00Z', budget_seconds: 600};
@@ -65,8 +80,8 @@ test('manual recalculation gives immediate feedback, permits restart and ignores
     await request;
     assert.equal(button.disabled, false);
     assert.equal(root.querySelector('[data-planning-time]').textContent, '');
-    assert.equal(button.querySelector('[data-recalculate-label]').textContent, 'Restart calculation');
-    assert.equal(evButton.querySelector('[data-recalculate-label]').textContent, 'Restart calculation');
+    assert.equal(button.querySelector('[data-recalculate-label]').textContent, 'Restart');
+    assert.match(button.title, /Cancel the current calculation/);
     view.update({planning_activity: {...activity, state: 'calculating', started_at: activity.requested_at,
       elapsed_seconds: 12, stage: 'required_reference'}});
     assert.equal(root.querySelector('[data-planning-label]').textContent, 'Finding a plan');
@@ -85,7 +100,7 @@ test('manual recalculation gives immediate feedback, permits restart and ignores
     resolve({requested: true, planning_activity: {...activity, request_id: 'replacement', state: 'restarting'}});
     await restart;
     assert.equal(requests, 2);
-    assert.equal(root.querySelector('[role="progressbar"]').getAttribute('aria-valuenow'), undefined);
+    assert.equal(root.querySelector('#plan-icon').getAttribute('aria-label'), 'Restarting');
     const text = root.querySelector('[data-planning-label]').textContent;
     view.dispose();
     view.update({planning_activity: {...activity, state: 'error'}});
@@ -107,7 +122,7 @@ test('a failed recalculation request stays visible and never retries the mutatio
     assert.equal(root.dataset.state, 'error');
     assert.equal(button.disabled, false);
     assert.equal(requests, 1);
-    assert.match(root.title, /SYNTHETIC request timeout/);
+    assert.match(root.querySelector('[data-planning-detail]').textContent, /SYNTHETIC request timeout/);
   } finally { view.dispose(); }
 });
 

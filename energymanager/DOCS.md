@@ -16,7 +16,7 @@ The app edits the selected JSON file, by default `/config/energymanager.json` in
 
 In **Measurements**, map the P1 import, export, and current-quarter demand sensors. Keep custom mappings where applicable. House demand is calculated from measured powers. In **Actuators**, map the go-e fixed-phase selector once. Use **EV and charger** for readiness settings, the cumulative go-e Total energy (`eto`) sensor for delivery, and the fault-recovery fields for raw status and optional recovery. Follow the [installation checklist](docs/RUNBOOK.md#configure-the-installation) for entity roles and units.
 
-The Overview hardware switch applies immediately. The EV tab has its own hands-off switch. Confirm exclusive controller ownership, valid measurements and actual stopped/idle state before enabling hardware control during authorized commissioning. EV hands-off allows external charger control while ESS remains independent. See [hardware authority](docs/specifications/LIVE_CONTROL.md#hardware-authority).
+The shared banner’s hardware switch applies immediately. The EV tab has its own hands-off switch. Confirm exclusive controller ownership, valid measurements and actual stopped/idle state before enabling hardware control during authorized commissioning. EV hands-off allows external charger control while ESS remains independent. See [hardware authority](docs/specifications/LIVE_CONTROL.md#hardware-authority).
 
 ## Calendar and history
 

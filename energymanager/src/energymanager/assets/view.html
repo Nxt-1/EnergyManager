@@ -1,14 +1,51 @@
 <header><div><span class="brand">◉</span> <strong>EnergyManager</strong><span class="muted" id="app-version"> 4</span></div>
 <nav aria-label="Main navigation"><button id="overview" aria-selected="true">Overview</button><button id="planning" aria-selected="false">Planning</button><button id="ev" aria-selected="false">EV</button><button id="profiles" aria-selected="false">Appliances</button><button id="diagnostics-tab" aria-selected="false">Diagnostics</button><button id="settings" aria-selected="false">Settings</button></nav>
 <div id="connection" role="status">Connecting…</div></header>
-<main><section id="connection-error" class="connection-error" role="alert" hidden><span id="connection-error-message"></span><button id="copy-connection-error" type="button">Copy error</button><textarea id="connection-error-copy" aria-label="Error text to copy" readonly hidden></textarea></section><p id="charger-status" class="status-line" role="status" hidden></p><section id="ev-fault-banner" class="notice ev-fault-banner" role="alert" hidden></section>
-<section id="planning-activity" class="planning-activity" role="status" hidden><span class="planning-symbol" aria-hidden="true"></span><strong data-planning-label></strong><div class="planning-track" role="progressbar" aria-label="Planning activity"><i></i></div><span data-planning-time></span></section><div id="dashboard">
-<section class="page-heading"><div><h1 id="page-title">Overview</h1><p id="period" class="muted"></p></div>
-<div class="actions"><div id="hardware-controls"><label class="hardware-switch"><span>Hardware control</span><input id="hardware-toggle" type="checkbox" disabled role="switch" aria-label="Hardware control"><span class="switch-track" aria-hidden="true"></span></label><small id="hardware-status" role="status"></small></div><button id="refresh" class="recalculate-button"><span class="recalculate-symbol" aria-hidden="true">↻</span> <span data-recalculate-label>Recalculate</span></button><button class="primary" id="new-goal">＋ Add goal</button></div></section>
+<main><section id="connection-error" class="connection-error" role="alert" hidden><span id="connection-error-message"></span><button id="copy-connection-error" type="button">Copy error</button><textarea id="connection-error-copy" aria-label="Error text to copy" readonly hidden></textarea></section>
+<div class="banner-wrap">
+  <section class="plan-banner" aria-label="EnergyManager">
+    <div id="planning-activity" data-state="waiting">
+      <button type="button" id="plan-icon" aria-label="Waiting for data" aria-describedby="plan-info">
+        <svg viewBox="0 0 28 28" aria-hidden="true">
+          <circle cx="14" cy="14" r="12"/>
+          <path class="plan-ready" d="m8.6 14.2 3.6 3.6 7.4-7.6"/>
+          <path class="plan-busy" d="M19.2 12a5.6 5.6 0 1 0 .1 3.7M19.2 8.5V12h-3.5"/>
+          <path class="plan-error" d="M14 8.1v7.1M14 19.5v.1"/>
+          <path class="plan-waiting" d="M8.8 14h.1M14 14h.1M19.2 14h.1"/>
+        </svg>
+      </button>
+      <div id="plan-info" role="tooltip" hidden>
+        <strong data-planning-label>Waiting for data</strong>
+        <span data-planning-time></span><small data-planning-detail></small>
+      </div>
+    </div>
+    <h1 id="page-title"></h1>
+    <div id="charger-status" role="status" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v4"/></svg>
+      <span></span>
+    </div>
+    <div class="banner-actions">
+      <label class="hardware-switch"><span>Hardware control</span>
+        <input id="hardware-toggle" type="checkbox" disabled role="switch" aria-label="Hardware control" aria-describedby="hardware-status">
+        <span class="switch-track" aria-hidden="true"></span>
+      </label>
+      <button id="refresh" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 9a8 8 0 1 0 0 6M20 4v5h-5"/></svg>
+        <span data-recalculate-label>Recalculate</span>
+      </button>
+      <button class="primary" id="new-goal" disabled>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>Add goal
+      </button>
+    </div>
+  </section>
+  <small id="hardware-status" role="status"></small>
+</div>
+<section id="ev-fault-banner" class="notice ev-fault-banner" role="alert" hidden></section>
+<div id="dashboard">
 <div id="live" class="live"></div>
 <div id="status" role="status"></div>
 <div class="layout"><section class="charts">
-<article class="card"><div class="card-heading history-heading"><h2 id="power-title">Power viewer</h2><div id="navigation"><button id="back" aria-label="Previous 6 hours">←</button><button id="now">Now</button><button id="forward" aria-label="Next 6 hours">→</button></div></div>
+<article class="card"><div class="card-heading history-heading"><div><h2 id="power-title">Power viewer</h2><p id="period" class="muted"></p></div><div id="navigation"><button id="back" aria-label="Previous 6 hours">←</button><button id="now">Now</button><button id="forward" aria-label="Next 6 hours">→</button></div></div>
 <p id="graph-history-status" class="muted" role="status"></p>
 <div id="power" class="plot"></div><div class="legend"><span style="--series:#dc2626">Grid</span><span style="--series:#007ac2" title="ESS AC power: positive charging, negative discharging. Direct DC solar charging is separate.">ESS</span><span style="--series:#e4ac19">Solar</span><span style="--series:#8c65c8">House estimate</span><span style="--series:#16a34a">EV</span><small id="peak-forecast-warning" hidden>Peak forecast unavailable</small></div></article>
 <article class="card"><h2>Scheduled sessions</h2><div id="timeline"></div></article>

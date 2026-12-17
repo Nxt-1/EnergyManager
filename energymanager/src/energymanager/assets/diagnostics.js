@@ -23,8 +23,7 @@ export class DiagnosticsPage {
     this.visible = false;
     this.busy = false;
     this.initialized = false;
-    root.innerHTML = `<h1>Diagnostics</h1>
-      <article class="card">
+    root.innerHTML = `<article class="card">
       <section data-quick>
         <div class="diagnostic-row"><div><h2>Current schedule</h2><small data-plan-time></small></div>
           <a data-schedule class="decision-file primary" download hidden>Download schedule JSON</a></div>

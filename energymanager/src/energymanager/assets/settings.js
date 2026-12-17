@@ -218,7 +218,7 @@ export class SettingsPage {
     this.container.replaceChildren();
     const heading = element('div', 'page-heading');
     const title = element('div');
-    title.append(element('h1', '', 'Settings'), element('p', 'muted',
+    title.append(element('p', 'muted',
       'Choose your entities and installation settings. Your configuration stays with the app across updates.'));
     heading.append(title);
     this.container.append(heading);

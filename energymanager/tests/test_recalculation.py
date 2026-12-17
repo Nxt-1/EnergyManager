@@ -120,6 +120,7 @@ async def test_one_request_budget_controls_admission_and_reporting(tmp_path, mon
         assert events["planning_requested"]["budget_seconds"] == budget
         if expiry:
             assert app.status == "planning_overrun"
+            assert app.state()["plan_accepted_at"] is None
             assert app.accepted == store.get("accepted") == previous
             assert store.decision("synthetic-new") is None
             assert events["planning_overrun"]["request_id"] == request_id
@@ -127,6 +128,10 @@ async def test_one_request_budget_controls_admission_and_reporting(tmp_path, mon
         else:
             assert app.status == "ready"
             assert app.accepted == store.get("accepted")
+            accepted_at = app.state()["plan_accepted_at"]
+            assert accepted_at and accepted_at <= app.planning_activity["finished_at"].isoformat()
+            app.request_plan("synthetic_next")
+            assert app.state()["plan_accepted_at"] == accepted_at
             saved = store.decision("synthetic-new")
             assert saved["result"]["planning_request"] == {"request_id": request_id, "budget_seconds": budget}
             assert saved["snapshot"]["policy"]["planning_budget_seconds"] == budget

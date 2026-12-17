@@ -32,7 +32,15 @@ Keep explanations with the relevant task or session. Omit the generic plan expla
 
 Show forecast cash, stock-adjusted comparison and preferences separately. A task reason identifies its origin and goal. Timing/source/permission explanations describe the accepted evidence. Coincident traces alone do not establish causality. EV task details show planned power over actual intervals, with measured and planned series differentiated. Preserve EV/ESS charge contributions with quantities, uncertainty and provenance: direct measurement, allocated source, estimate or unknown. Keep valid capacity-version provenance when converting old kWh to SoC.
 
-Planning activity shows the stage and elapsed time once started. Omit the configured limit from the timer. Keep cancel/recalculate available. Show when a request reaches its time limit. Preserve usable accepted progress during calculation. Distinguish a checked time-limited result, planned service, approval and measured delivery. See the [EV page contract](EV.md#ev-page-and-manual-soc-presentation) for device-specific controls.
+### Shared planning banner
+
+On all six tabs of both dashboards, show the planning icon at the far left before the page title and any EV status. Keep the master hardware switch, Recalculate and Add goal in the same positions. On narrow screens the actions share a second row. Keep the separate EV hardware switch on the EV tab. Show the selected date range under the Power viewer title. Preserve hardware readiness, error and incident messages.
+
+Use an outlined circle with a green check for an accepted usable plan, a rotating orange arrow during calculation or replacement, a red exclamation mark for failure or no usable plan and grey dots while waiting for initial data or startup checks. Respect reduced motion. Changes to planning activity and the icon details must not move page content. The icon reports planning status independently of the hardware switch.
+
+Hover, keyboard focus or tap reveals details. Show the current stage and elapsed time once started. Omit the configured limit. Show local acceptance time and calculation duration when available, including the previous acceptance time during calculation. Set `plan_accepted_at` on successful runtime handover. Never infer it from the schedule start, archive write or restoration time. Label a restored plan separately. Distinguish an actual planning timeout from an unresolved result.
+
+Keep the [manual replacement action](PLANNING.md#requests-and-prior-authority) available as Restart during calculation. Preserve usable accepted progress during calculation. Distinguish a checked time-limited result, planned service, approval and measured delivery. See the [EV page contract](EV.md#ev-page-and-manual-soc-presentation) for device-specific controls.
 
 Show replacement and cancellation separately from failure. Keep the operating plan distinct from a staged candidate, a pending confirmation, an unconfirmed activation and a historical result. Show the applicable [rejection incident](PLANNING.md#rejection-retry-and-escalation), reason, retry or escalation and recovery. If saved instructions cannot be restored, show why and whether fresh acceptance is needed.
 

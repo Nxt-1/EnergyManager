@@ -60,7 +60,7 @@ export async function mountApplication(root, options = {}) {
   let connectionError = null;
   const statePoller = new StatePoller(api, options.cache);
   const planningActivity = new PlanningActivity($('planning-activity'), $('refresh'),
-    () => api('replan', 'POST', {}), () => viewLocked(), () => root.querySelectorAll('[data-ev-replan]'));
+    () => api('replan', 'POST', {}), () => viewLocked());
   let batterySegments = [];
   const graphHistory = new GraphHistory(api, () => {
     if (state && !viewLocked() && ['overview', 'planning'].includes(page)) renderTimeRange(false);
@@ -149,12 +149,7 @@ export async function mountApplication(root, options = {}) {
       await api('ev/control/phase', 'POST', {option});
       await refresh(true);
     },
-    entities: options.native ? options.entities : null,
-    replan: async () => {
-      await planningActivity.recalculate();
-      pointerUntil = 0;
-      await refresh(true);
-    }
+    entities: options.native ? options.entities : null
   });
   dateTimePicker.bind($('goal-form').elements.deadline, 'Deadline', true);
   const graphCursor = new GraphCursor(root, at => new Date(at).toLocaleString('en-GB', {
@@ -393,7 +388,7 @@ export async function mountApplication(root, options = {}) {
     const spanLabel = minutes % 60 ? `${minutes} minutes` : `${minutes/60} ${minutes === 60 ? 'hour' : 'hours'}`;
     $('back').setAttribute('aria-label', `Previous ${spanLabel}`);
     $('forward').setAttribute('aria-label', `Next ${spanLabel}`);
-    $('period').textContent = `${time(start)} — ${time(end)}${plan ? ` · Plan ${time(plan.intervals[0].start,false)}` : ''}`;
+    $('period').textContent = `${time(start)} — ${time(end)}`;
     $('period').title = `${state.policy.timezone}${plan ? ` · ${plan.summary.intervals} intervals · ${num(plan.seconds,1)} s calculation` : ''}`;
     if (loadHistory) graphHistory.load(start, end, Date.parse(state.now), `${state.demo}/${state.policy.timezone}`);
     renderCharts();
@@ -419,12 +414,13 @@ export async function mountApplication(root, options = {}) {
   }
 
   function renderHardware() {
-    $('hardware-controls').hidden = page !== 'overview';
     const hardware = state.hardware_control;
     $('hardware-toggle').checked = hardwareChanging ? hardwareIntent : !!hardware?.requested;
     $('hardware-toggle').disabled = hardwareChanging || (!hardware?.requested && !hardware?.can_enable);
-    $('hardware-status').textContent = hardwareChanging ? 'Applying…' : hardwareError || hardware?.reason ||
-      (hardware?.enabled ? 'On' : 'Off');
+    const reason = hardwareError || hardware?.reason;
+    $('hardware-status').textContent = hardwareChanging ? 'Applying…' : reason ||
+      (hardware?.requested && !hardware.enabled ? 'Hardware control requested, waiting for activation.' : '');
+    $('hardware-toggle').title = $('hardware-status').textContent || (hardware?.enabled ? 'On' : 'Off');
   }
 
   function render() {
@@ -436,10 +432,12 @@ export async function mountApplication(root, options = {}) {
     const chargerMessage = charger?.issue || (state.control_enabled &&
       !['EV stopped', 'Charging command confirmed'].includes(charger?.control) ? charger?.control : '');
     $('charger-status').hidden = !chargerMessage || Boolean(evFaultText(fault, state.policy.timezone));
-    $('charger-status').textContent = chargerMessage ? `EV · ${chargerMessage}` : '';
+    $('charger-status').title = chargerMessage ? `EV · ${chargerMessage}` : '';
+    $('charger-status').querySelector('span').textContent = $('charger-status').title;
     const faultText = evFaultText(fault, state.policy.timezone);
     $('ev-fault-banner').hidden = !faultText;
     $('ev-fault-banner').innerHTML = faultText ? `<strong>${['pending','rebooting','verifying'].includes(fault.status) ? 'EV recovery in progress' : 'EV charging needs attention'}</strong><button data-incident="${esc(fault.id)}">Incident details & logs</button>${fault.status === 'unresolved' ? ` <button data-ack-incident="${esc(fault.id)}">Acknowledge after diagnosis</button>` : ''}` : '';
+    $('new-goal').disabled = false;
     $('app-version').textContent = ` ${state.version}`;
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
     $('dashboard').hidden = ['settings', 'ev', 'profiles', 'diagnostics'].includes(page);
@@ -454,8 +452,7 @@ export async function mountApplication(root, options = {}) {
     for (const name of ['overview', 'planning', 'ev', 'profiles', 'settings', 'diagnostics']) {
       $(name === 'diagnostics' ? 'diagnostics-tab' : name).setAttribute('aria-selected', String(page === name));
     }
-    $('connection').textContent = (state.provenance.startsWith('SYNTHETIC') ? 'SYNTHETIC · ' : '') + (state.status === 'planning' ? '● Calculating · control responsive' : state
-      .status === 'ready' ? '● Plan ready' : '● ' + state.status);
+    $('connection').textContent = state.provenance.startsWith('SYNTHETIC') ? 'SYNTHETIC · Connected' : 'Connected';
     root.querySelector('footer').textContent =
       `${state.control_enabled ? 'Hardware control enabled' : 'Hardware control disabled'} / Forecasts and planned costs are estimates.`;
     (options.native ? root.host : document.body).classList.toggle('planning', page === 'planning');
@@ -469,18 +466,15 @@ export async function mountApplication(root, options = {}) {
         const drive = state.trip_calendar?.trips.find(item => item.id === intent.id && !item.deleted);
         if (!intent.id || drive) evPage.tripCalendar.open(drive || null);
       }
-      planningActivity.render();
       return;
     }
     const o = state.observation,
       c = state.capabilities,
       plan = state.accepted;
-    $('page-title').textContent = page === 'overview' ? 'Overview' : 'Planning';
     $('power-title').textContent = page === 'planning' ? '7 days · Power viewer' : 'Power viewer';
     $('navigation').hidden = page === 'planning';
     renderLive();
-    $('status').innerHTML =
-      `${!plan ? '<p class="status-line">Waiting for a validated plan.</p>' : ''}${state.error ? `<p class="error">${esc(powerText(state.error))}</p>` : ''}`;
+    $('status').innerHTML = state.error ? `<p class="error">${esc(powerText(state.error))}</p>` : '';
     renderTimeRange();
     const goals = [...state.goals.map(g => ({
       ...((plan?.goals || []).find(p => p.id === g.id && p.revision === g.revision) || {}),
@@ -739,11 +733,29 @@ export async function mountApplication(root, options = {}) {
     signal: lifecycle.signal
   });
   const documentRoot = root.ownerDocument || root;
+  const icon = $('plan-icon'), tooltip = $('plan-info');
+  icon.onpointerenter = event => {
+    if (event.pointerType === 'mouse') tooltip.hidden = false;
+  };
+  icon.onpointerleave = event => {
+    if (event.pointerType === 'mouse') tooltip.hidden = true;
+  };
+  icon.onfocus = () => {
+    if (icon.matches(':focus-visible')) tooltip.hidden = false;
+  };
+  icon.onblur = () => { tooltip.hidden = true; };
+  icon.onclick = event => {
+    tooltip.hidden = event.pointerType === 'touch' ? !tooltip.hidden : false;
+  };
+  documentRoot.addEventListener('keydown', event => {
+    if (event.key === 'Escape') tooltip.hidden = true;
+  }, {signal: lifecycle.signal});
   root.addEventListener('click', event => {
     if (event.target.closest('button,input,select,a') && hasTextSelection(root)) clearTextSelection(root);
   }, {capture: true, signal: lifecycle.signal});
   documentRoot.addEventListener('pointerdown', event => {
     const target = event.composedPath()[0];
+    if (!icon.contains(target)) tooltip.hidden = true;
     if (hasTextSelection(root) && (!root.contains(target) || target.closest('button,input,select,a')))
       clearTextSelection(root);
   }, {signal: lifecycle.signal});
@@ -754,6 +766,12 @@ export async function mountApplication(root, options = {}) {
     }, 350);
   }, {signal: lifecycle.signal});
 
+  function bannerTitle() {
+    $('page-title').textContent = {overview: 'Overview', planning: 'Planning', ev: 'EV',
+      profiles: 'Appliances', diagnostics: 'Diagnostics', settings: 'Settings'}[page];
+    tooltip.hidden = true;
+  }
+
   function showPage(name) {
     graphCursor.cancelNavigation();
     pointerHeld = false;
@@ -763,6 +781,7 @@ export async function mountApplication(root, options = {}) {
     }
     pointerUntil = 0;
     page = name;
+    bannerTitle();
     if (!options.native) history.replaceState(null, '', `#${name}`);
     render();
     if (name === 'settings') settingsPage.show();
@@ -828,6 +847,7 @@ export async function mountApplication(root, options = {}) {
       hardwareError = error.message;
     } finally {
       hardwareChanging = false;
+      pointerUntil = 0;
       await refresh(true);
     }
   };
@@ -891,6 +911,7 @@ export async function mountApplication(root, options = {}) {
     signal: lifecycle.signal
   });
   if (!options.native) page = ['#planning', '#ev', '#profiles', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
+  bannerTitle();
   const recent = statePoller.recent;
   if (recent) {
     graphState = options.cache.graph;

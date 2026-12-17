@@ -6,7 +6,7 @@ This specification owns cross-device authority and protection. Refer to [Inputs]
 
 ## Hardware authority
 
-Demo mode cannot actuate. The Overview master switch defaults off and persists its requested state in the selected store. Enabling requires configured mode, compatible loaded/saved settings, required mapped entities and usable current evidence. Saved-on restart waits for the same runtime checks. Legacy JSON flags, an available UI toggle or an old accepted plan cannot confer authority. Saving ordinary Settings requires an explicit restart. Treat device-specific readiness independently where shared critical inputs still support some actions.
+Demo mode cannot actuate. The shared dashboard master switch defaults off and persists its requested state in the selected store. Enabling requires configured mode, compatible loaded/saved settings, required mapped entities and usable current evidence. Saved-on restart waits for the same runtime checks. Legacy JSON flags, an available UI toggle or an old accepted plan cannot confer authority. Saving ordinary Settings requires an explicit restart. Treat device-specific readiness independently where shared critical inputs still support some actions.
 
 Master off revokes ordinary authority immediately and independently requests permitted EV stop and ESS clearing. The EV hands-off veto defined in [EV](EV.md#ev-specific-hands-off-control) applies to master-off and shutdown as well. A failed write does not establish a physical stop. Persistence failure must be reported and never re-enable runtime authority. User device state and acknowledgement of storage are separate facts.
 

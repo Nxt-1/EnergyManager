@@ -89,6 +89,7 @@ class Application:
         if self.pending_decision:
             self.pending_decision=dict(self.pending_decision,withdrawn=True,prior=None)  # await fresh restart evidence
         self.accepted: dict[str, Any] | None = store.get("accepted")
+        self.plan_accepted_at: str | None = None
         if self.accepted and self.accepted.get("format")!=6:
             self.accepted=None
         self.ev_valid = False  # Restart must reconcile measured state before using recorded commands.
@@ -749,6 +750,7 @@ class Application:
                 continue
             self.plan_recovery.accepted(result)
             self.accepted, self.snapshot = result, snapshot
+            self.plan_accepted_at = self.now().isoformat()
             self.dispatch_pending.pop("ess", None)
             # Acceptance transfers target ownership, even within the same revision.
             # Preserve acknowledgement/transition clocks; the next control event
@@ -1800,6 +1802,7 @@ class Application:
             "daily_estimate": self.daily_estimates.view(now),
             "status": self.status,
             "planning_activity": json_data(activity),
+            "plan_accepted_at": self.plan_accepted_at,
             "error": self.error or self.store.archive_error,
             "revision": self.revision,
             "now": now.isoformat(),

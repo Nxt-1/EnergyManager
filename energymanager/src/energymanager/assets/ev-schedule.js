@@ -213,7 +213,6 @@ export class EVSchedulePage {
         if (button.dataset.evEdit) actions.edit(button.dataset.evEdit);
         if (button.dataset.evRemove) await actions.remove(button.dataset.evRemove);
         if (button.dataset.evSettings) actions.settings();
-        if (button.dataset.evReplan) await actions.replan();
         if (button.dataset.evToday) {
           this.selectedDate = null;
           this.render(this.state);
@@ -326,15 +325,15 @@ export class EVSchedulePage {
       ${event.goal && ['trip', 'manual', 'daily'].includes(event.type) ? `<p>${event.goal.planned_kwh === undefined || event.goal.planned_kwh === null ? '' : `${number(event.goal.planned_kwh / state.capabilities.ev_capacity_kwh * 100)}% planned at deadline · `}${event.type === 'trip' ? `${number(event.goal.distance_km)} km total · ${number(journeyEnergyKwh(event.goal, state.policy))} kWh driving · ${state.policy.arrival_reserve_km} km arrival reserve` : 'No journey or battery withdrawal assumed'}</p>${event.goal.external_charging_required ? '<p class="error">Charging away must be arranged. Return SoC is unknown.</p>' : ''}${event.type === 'daily' ? '<button data-ev-settings="true">Daily readiness settings</button>' : ''}` : ''}${editActions(event)}
     </section>`).join('');
     this.root.innerHTML = `
-      <section class="page-heading"><div><h1>EV schedule</h1><p class="muted">${stamp(schedule.start)} — ${stamp(schedule.end)} · ${esc(zone)}</p></div>
+      <section class="page-heading"><div><p class="muted">${stamp(schedule.start)} — ${stamp(schedule.end)} · ${esc(zone)}</p></div>
       <div class="actions"><button data-fault-history="true">EV fault history</button></div></section>
       <article class="card ev-status" id="ev-live-status">${evStatusMarkup(state, this)}</article>
       <p class="ev-message error" role="alert">${esc(this.error || '')}</p>
-      <p class="status-line" role="status">${schedule.current ? 'Charging and deadline outcomes are forecasts from the accepted plan.' : 'Charging and deadline outcomes will appear after a current plan is accepted. Drives and requirements remain visible.'}${state.status === 'planning' ? ' Recalculating…' : ''}${state.error ? ` <span class="error">${esc(powerText(state.error))}</span>` : ''}</p>
+      <p class="status-line" role="status">${schedule.current ? 'Charging and deadline outcomes are forecasts from the accepted plan.' : 'Charging and deadline outcomes will appear after a current plan is accepted. Drives and requirements remain visible.'}${state.error ? ` <span class="error">${esc(powerText(state.error))}</span>` : ''}</p>
       <div class="ev-layout"><article class="card ev-calendar"><div class="card-heading"><div><h2>Seven-day calendar</h2><p class="subtle">Expected away · planned charging · minimum SoC / ↗ departure</p></div><button data-ev-today="true">Today</button></div>
       <div class="ev-calendar-scroll" tabindex="0" aria-label="Seven-day EV calendar; scroll horizontally for all hours"><div class="ev-calendar-days">${calendar}</div></div>
       <p class="subtle">Only the next 168 hours are shown. Away periods come from scheduled drives. An unknown return stays away; no routine driving or charging away is assumed.</p></article>
-      <aside class="card ev-agenda"><h2>${dateLabel(selectedDay.date)}</h2>${agenda || '<p class="empty">No drives, requirements or planned charging in this part of the day.</p>'}<div class="actions"><button class="recalculate-button" data-ev-replan="true"><span class="recalculate-symbol" aria-hidden="true">↻</span> <span data-recalculate-label>Recalculate</span></button></div><p class="subtle">Charging uses the shared EV/ESS plan. Open an item for details.</p></aside></div>`;
+      <aside class="card ev-agenda"><h2>${dateLabel(selectedDay.date)}</h2>${agenda || '<p class="empty">No drives, requirements or planned charging in this part of the day.</p>'}<p class="subtle">Charging uses the shared EV/ESS plan. Open an item for details.</p></aside></div>`;
     this.root.querySelector('.ev-status').after(this.tripCalendar.root);
     this.tripCalendar.update(state);
     if (calendarScroll.length) requestAnimationFrame(() => calendarScroll.forEach(({element,top,left}) => {

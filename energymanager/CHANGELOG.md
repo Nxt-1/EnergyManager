@@ -1,3 +1,8 @@
+## 6.0.9 - Shared dashboard banner
+
+- All six tabs share a left-aligned planning icon, page title, EV status, hardware switch, Recalculate and Add goal. The EV tab keeps its separate EV hardware switch. The graph date range now sits under Power viewer.
+- Planning no longer adds a progress row. Hover, focus or tap the icon for the stage, elapsed time, acceptance time when known and failure details. During calculation, Restart replaces the current calculation.
+
 ## 6.0.8 - EV calendar labels and match routing
 
 - Compact events keep their labels and issue markers inside the slot. Open an event for its full time, title and issue.
