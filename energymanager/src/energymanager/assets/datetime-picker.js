@@ -1,4 +1,4 @@
-import {clockValue, localDateTime, localInstants, monthDays, validLocal} from './date-time.js';
+import {clockValue, localDateTime, localInstant, monthDays, validLocal} from './date-time.js';
 
 const pad = value => String(value).padStart(2, '0');
 const dateLabel = (value, options) => new Date(value + 'T12:00Z').toLocaleDateString('en-GB', {
@@ -18,9 +18,8 @@ export class DateTimePicker {
       <div class="picker-heading"><small>SELECT DATE & TIME</small><h2 id="picker-title"></h2>
         <div class="picker-tabs"><button type="button" data-view="date" id="picker-date"></button>
         <button type="button" data-view="time" id="picker-time"></button></div>
-        <small id="picker-zone"></small></div>
+      </div>
       <div id="picker-body"></div>
-      <label id="picker-occurrence" hidden>Clock-change occurrence<select id="picker-instant"></select></label>
       <p id="picker-error" class="error" role="alert"></p>
       <div class="picker-actions"><button type="button" id="picker-keyboard">Type date & time</button>
         <button type="button" id="picker-clear">Clear</button><span></span>
@@ -45,9 +44,6 @@ export class DateTimePicker {
       if (this.view === 'keyboard' && !this.readKeyboard()) return;
       this.view = button.dataset.view;
       this.render();
-    };
-    this.dialog.querySelector('#picker-instant').onchange = event => {
-      this.selectedInstant = event.target.value;
     };
     this.body.addEventListener('click', event => this.click(event));
     this.body.addEventListener('keydown', event => this.keydown(event));
@@ -89,12 +85,11 @@ export class DateTimePicker {
   instant(input) {
     const {label, required, button} = this.fields.get(input);
     if (!input.value && !required) return null;
-    const candidates = localInstants(input.value, this.zone());
-    const selected = candidates.includes(input.dataset.instant) ? input.dataset.instant : candidates[0];
+    const selected = localInstant(input.value, this.zone(), input.dataset.instant);
     if (!selected) {
       button.setAttribute('aria-invalid', 'true');
       button.focus();
-      throw new Error(`Choose a valid ${label.toLowerCase()} in ${this.zone()}.`);
+      throw new Error(`Choose a valid ${label.toLowerCase()}.`);
     }
     return selected;
   }
@@ -103,7 +98,6 @@ export class DateTimePicker {
     this.input = input;
     const departure = [...this.fields].find(([field, metadata]) => metadata.required && field.form === input.form)?.[0].value;
     this.draft = input.value || departure || localDateTime(this.now(), this.zone());
-    this.selectedInstant = input.dataset.instant;
     this.month = this.draft.slice(0, 7);
     this.view = 'date';
     this.part = 'hour';
@@ -123,7 +117,6 @@ export class DateTimePicker {
     timeButton.textContent = this.draft.slice(11);
     dateButton.setAttribute('aria-pressed', String(this.view === 'date'));
     timeButton.setAttribute('aria-pressed', String(this.view === 'time'));
-    this.dialog.querySelector('#picker-zone').textContent = this.zone();
     this.dialog.querySelector('#picker-keyboard').textContent = this.view === 'keyboard' ?
       'Calendar & clock' : 'Type date & time';
     if (this.view === 'date') this.renderCalendar();
@@ -132,24 +125,6 @@ export class DateTimePicker {
       <label>Date<input id="picker-date-input" type="date" min="1900-01-01" max="9999-12-31" value="${date}"></label>
       <label>Time · 24-hour<input id="picker-time-input" type="time" step="60" value="${this.draft.slice(11)}"></label>
       </div>`;
-    this.renderOccurrences();
-  }
-
-  renderOccurrences() {
-    const candidates = localInstants(this.draft, this.zone());
-    if (!candidates.includes(this.selectedInstant)) this.selectedInstant = candidates[0];
-    const select = this.dialog.querySelector('#picker-instant');
-    select.replaceChildren();
-    for (const [index, instant] of candidates.entries()) {
-      const option = document.createElement('option');
-      option.value = instant;
-      const offset = new Intl.DateTimeFormat('en-GB', {timeZone: this.zone(), timeZoneName: 'shortOffset'})
-        .formatToParts(new Date(instant)).find(part => part.type === 'timeZoneName').value;
-      option.textContent = `${index === 0 ? 'First' : 'Second'} · ${offset}`;
-      select.append(option);
-    }
-    select.value = this.selectedInstant || '';
-    this.dialog.querySelector('#picker-occurrence').hidden = candidates.length < 2;
   }
 
   renderCalendar() {
@@ -262,17 +237,17 @@ export class DateTimePicker {
     }
     this.draft = `${date}T${time}`;
     this.month = date.slice(0, 7);
-    this.renderOccurrences();
     return true;
   }
 
   apply() {
     if (this.view === 'keyboard' && !this.readKeyboard()) return;
-    if (!this.selectedInstant) {
-      this.error.textContent = `This local time does not exist in ${this.zone()}. Choose another time.`;
+    const selected = localInstant(this.draft, this.zone(), this.input.dataset.instant);
+    if (!selected) {
+      this.error.textContent = `This local time does not exist. Choose another time.`;
       return;
     }
-    this.setValue(this.input, this.selectedInstant);
+    this.setValue(this.input, selected);
     this.input.dispatchEvent(new Event('change', {bubbles: true}));
     this.dialog.close();
   }

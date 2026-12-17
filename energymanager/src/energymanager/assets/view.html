@@ -41,9 +41,9 @@
   <small id="hardware-status" role="status"></small>
 </div>
 <section id="ev-fault-banner" class="notice ev-fault-banner" role="alert" hidden></section>
+<div id="status" role="status"></div>
 <div id="dashboard">
 <div id="live" class="live"></div>
-<div id="status" role="status"></div>
 <div class="layout"><section class="charts">
 <article class="card"><div class="card-heading history-heading"><div><h2 id="power-title">Power viewer</h2><p id="period" class="muted"></p></div><div id="navigation"><button id="back" aria-label="Previous 6 hours">←</button><button id="now">Now</button><button id="forward" aria-label="Next 6 hours">→</button></div></div>
 <p id="graph-history-status" class="muted" role="status"></p>
@@ -51,7 +51,6 @@
 <article class="card"><h2>Scheduled sessions</h2><div id="timeline"></div></article>
 <article class="card"><h2>Battery state of charge · %</h2><div id="soc" class="plot"></div><div class="legend"><span style="--series:#007ac2">ESS</span><span style="--series:#16a34a">EV</span></div></article>
 </section><aside><article class="card" id="goal-card" hidden><h2>Goals & progress</h2><div id="goals"></div></article>
-<article class="card" id="approval-card"><h2>Decisions needing attention</h2><div id="approvals"></div></article>
 <article class="card" id="cost-card" hidden><h2>Forecast costs & energy assets</h2><div id="costs"></div></article>
 </aside></div>
 </div><section id="ev-panel" hidden aria-label="EV schedule"></section><section id="profiles-panel" hidden aria-label="Appliance power profiles"></section><section id="diagnostics-panel" hidden aria-label="Diagnostics"></section><section id="settings-panel" hidden aria-label="EnergyManager settings"></section>

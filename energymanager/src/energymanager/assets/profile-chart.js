@@ -126,7 +126,7 @@ export class ProfileChart {
       const elapsed = (at-this.origin)/1000;
       const timestamp = recording.started_at ? new Date(at).toLocaleString('en-GB', {
         timeZone:recording.timezone || 'Europe/Brussels',day:'2-digit',month:'short',
-        hour:'2-digit',minute:'2-digit',second:'2-digit',timeZoneName:'shortOffset'}) : 'Average profile';
+        hour:'2-digit',minute:'2-digit',second:'2-digit'}) : 'Average profile';
       return timestamp + ' · ' + elapsed.toFixed(1) + ' s';
     }, {power:'#007ac2'},localSignal,{
       enabled:() => true,

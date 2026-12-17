@@ -1,3 +1,9 @@
+## 6.0.11 - Diagnostics and local clock display
+
+- Review decisions and errors in Diagnostics. The Diagnostics tab turns orange for a pending choice and slowly pulses red for an active error. Reduced motion keeps the red steady.
+- Times use the installation clock without timezone labels. Newly entered times during the repeated autumn hour use the earlier match. Existing saved times retain their exact instant. The timezone stays in installation configuration and is hidden in Settings.
+- Removed the duplicate EV date range and moved EV fault history beside the charger controls.
+
 ## 6.0.10 - Car calendar issue history
 
 - Three hours after kickoff, a referee match routing failure leaves the Issues list and count. Event details keep the diagnosis and explain why regeneration is closed. Separate problems such as failed exports and missing matches remain visible.

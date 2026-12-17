@@ -358,7 +358,7 @@ export class ApplianceProfilesPage {
     if(this.managedMarkup!==markup){panel.innerHTML=markup;this.managedMarkup=markup;}
   }
 
-  managedTime(value){return value?escapeHTML(new Date(value).toLocaleString('en-GB',{timeZone:this.library.timezone || this.timezone || 'Europe/Brussels',timeZoneName:'shortOffset'})):'—';}
+  managedTime(value){return value?escapeHTML(new Date(value).toLocaleString('en-GB',{timeZone:this.library.timezone || this.timezone || 'Europe/Brussels'})):'—';}
 
   renderRecorderStatus() {
     if (!this.library) return;

@@ -1,4 +1,4 @@
-import {localDateTime,localInstants} from './date-time.js';
+import {localDateTime,localInstant} from './date-time.js';
 
 export function rollingDates(now,zone) {
   const first = localDateTime(now,zone).slice(0,10);
@@ -8,7 +8,7 @@ export function rollingDates(now,zone) {
 
 export function tomorrowFinish(now,zone,hour) {
   const date = rollingDates(now,zone)[1];
-  return localInstants(`${date}T${String(hour).padStart(2,'0')}:00`,zone)[0] || null;
+  return localInstant(`${date}T${String(hour).padStart(2,'0')}:00`,zone) || null;
 }
 
 export class ApplianceDeadline {
@@ -25,9 +25,7 @@ export class ApplianceDeadline {
       const day=event.target.closest('[data-finish-date]');
       if(day){this.draftDate=day.dataset.finishDate;this.selection();}
       if(event.target.closest('[data-apply-finish]')){
-        const choices=localInstants(`${this.draftDate}T${this.hour}:${this.minute}`,this.zone);
-        const offset=root.querySelector('[data-finish-offset]')?.value;
-        const at=choices.length===1?choices[0]:offset;
+        const at=this.finish();
         if(at){this.setValue(at,true);root.querySelector('[data-finish-popup]').hidden=true;}
       }
     },{signal});
@@ -37,13 +35,12 @@ export class ApplianceDeadline {
         event.target.closest('label').scrollIntoView({block:'center'});
         this.selection();
       }
-      if(event.target.matches('[data-finish-offset]')) root.querySelector('[data-apply-finish]').disabled=!event.target.value;
     },{signal});
   }
   setContext(now,zone){this.now=Date.parse(now);this.zone=zone;}
   setValue(value,notify=false){
     this.value=value;
-    this.root.querySelector('[data-finish-summary]').textContent=value?new Date(value).toLocaleString('en-GB',{timeZone:this.zone,timeZoneName:'shortOffset'}):'Choose latest finish';
+    this.root.querySelector('[data-finish-summary]').textContent=value?new Date(value).toLocaleString('en-GB',{timeZone:this.zone}):'Choose latest finish';
     for(const button of this.root.querySelectorAll('[data-finish]'))button.setAttribute('aria-pressed',String(value===tomorrowFinish(this.now,this.zone,Number(button.dataset.finish))));
     if(notify)this.changed(value);
   }
@@ -68,18 +65,15 @@ export class ApplianceDeadline {
         wheel.querySelector(`input[value="${this[part]}"]`).checked=true;this.selection();
       },{passive:true});
     }
-    this.choiceSignature=null;this.selection();
+    this.selection();
+  }
+  finish(){
+    return localInstant(`${this.draftDate}T${this.hour}:${this.minute}`,this.zone,this.value);
   }
   selection(){
     for(const day of this.root.querySelectorAll('[data-finish-date]'))day.setAttribute('aria-pressed',String(day.dataset.finishDate===this.draftDate));
-    const choices=localInstants(`${this.draftDate}T${this.hour}:${this.minute}`,this.zone);
-    const validation=this.root.querySelector('[data-finish-validation]');
-    const signature=JSON.stringify(choices);
-    if(signature!==this.choiceSignature){
-      this.choiceSignature=signature;
-      validation.innerHTML=choices.length===0?'This local time does not exist because the clock changes.':choices.length===2?
-        `<label>Repeated local time<select data-finish-offset><option value="">Choose occurrence</option>${choices.map((at,index)=>`<option value="${at}">${index===0?'First':'Second'} · ${new Date(at).toLocaleTimeString('en-GB',{timeZone:this.zone,timeZoneName:'shortOffset'})}</option>`).join('')}</select></label>`:'';
-    }
-    this.root.querySelector('[data-apply-finish]').disabled=choices.length!==1 && !this.root.querySelector('[data-finish-offset]')?.value;
+    const at=this.finish();
+    this.root.querySelector('[data-finish-validation]').textContent=at?'':'This local time does not exist because the clock changes.';
+    this.root.querySelector('[data-apply-finish]').disabled=!at;
   }
 }

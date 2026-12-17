@@ -149,7 +149,7 @@ export function essSegments(state, history, start, end) {
 
 function localClock(zone, seconds = true) {
   return new Intl.DateTimeFormat('en-GB', {timeZone: zone, day: '2-digit', month: 'short',
-    hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined, timeZoneName: 'shortOffset'});
+    hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined});
 }
 
 export function essLane(segments, zone, time) {
@@ -189,10 +189,7 @@ function strategyList(items) {
 export function essDetail(state, archive, segment) {
   const {key, source, start, end, evidence, keys, rows} = segment;
   const clock = localClock(state.policy.timezone, Boolean(start % 60000 || end % 60000));
-  // A compact range can hide a clock change, including the repeated autumn hour.
-  const offset = at => clock.formatToParts(at).find(part => part.type === 'timeZoneName').value;
-  const when = offset(start) === offset(end) ? clock.formatRange(start, end) :
-    `${clock.format(start)} – ${clock.format(end)}`;
+  const when = `${clock.format(start)} – ${clock.format(end)}`;
   const planned = source === 'plan';
   const prefix = planned ? 'Planned · ' : source === 'history' ? 'History · ' : '';
   let body = `<p class="ess-period muted">${prefix}${when}</p>`;

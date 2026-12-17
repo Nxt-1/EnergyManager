@@ -1,5 +1,5 @@
-import {localDateTime, localInstants} from './date-time.js';
-import {evIncidentTime, powerText} from './display.js';
+import {localDateTime, localInstant} from './date-time.js';
+import {evIncidentTime, notificationStatus, powerText} from './display.js';
 
 const duration = seconds => Number.isFinite(seconds) ? ` · ${seconds.toFixed(1)} s` : '';
 
@@ -15,6 +15,19 @@ export function calculationLabel(row, currentId) {
   }
 }
 
+export function diagnosticsAttention(state) {
+  if (state.error || state.ev_incident?.status === 'unresolved') return 'error';
+  let tone = '';
+  for (const issue of state.display_issues ?? state.issues) {
+    if (['collective', 'conflict'].includes(issue.kind)) {
+      if (issue.state === 'pending') tone = 'pending';
+    } else if (issue.state === 'pending' && issue.proposed_peak_kw) {
+      tone = 'pending';
+    } else return 'error';
+  }
+  return tone;
+}
+
 export class DiagnosticsPage {
   constructor(root, api, signal, downloadUrl = path => `./api/${path}`) {
     this.root = root;
@@ -23,7 +36,10 @@ export class DiagnosticsPage {
     this.visible = false;
     this.busy = false;
     this.initialized = false;
-    root.innerHTML = `<article class="card">
+    root.innerHTML = `<article class="card" id="approval-card" hidden>
+      <h2>Needs attention</h2><div id="approvals"></div>
+    </article>
+    <article class="card">
       <section data-quick>
         <div class="diagnostic-row"><div><h2>Current schedule</h2><small data-plan-time></small></div>
           <a data-schedule class="decision-file primary" download hidden>Download schedule JSON</a></div>
@@ -49,10 +65,10 @@ export class DiagnosticsPage {
       <a data-coverage hidden>Download coverage</a>
       <p data-status role="status"></p><p data-included></p><p data-error class="error" role="alert"></p>
       <div data-inventory></div><form data-form hidden>
-      <p>Installation timezone: <strong data-zone></strong>. End is exclusive. Counts do not prove continuous coverage.</p>
+      <p>End is exclusive. Counts do not prove continuous coverage.</p>
       <p>Completed files remain available for 24 hours or until you remove them.</p>
-      <label>Start<input data-start type="datetime-local" required></label><select data-start-fold aria-label="Start clock occurrence" hidden></select>
-      <label>End<input data-end type="datetime-local" required></label><select data-end-fold aria-label="End clock occurrence" hidden></select>
+      <label>Start<input data-start type="datetime-local" required></label>
+      <label>End<input data-end type="datetime-local" required></label>
       <button type="button" data-all>All available history</button><p data-range></p>
       <button class="primary" data-prepare>Prepare dataset</button></form>
       <p><button data-cancel hidden>Cancel</button> <a data-download hidden>Download dataset</a>
@@ -75,8 +91,7 @@ export class DiagnosticsPage {
     };
     this.$('all').onclick = () => this.setRange(true);
     for (const name of ['start', 'end']) {
-      this.$(name).oninput = () => { this.exactRange = null; this.resolve(); };
-      this.$(`${name}-fold`).onchange = () => this.resolve();
+      this.$(name).oninput = () => { if (this.exactRange) delete this.exactRange[name]; this.resolve(); };
     }
     this.$('cancel').onclick = () => this.perform(() => api(`diagnostics/${this.job.id}/cancel`, 'POST', {}));
     this.$('delete').onclick = () => this.perform(() => api(`diagnostics/${this.job.id}/delete`, 'POST', {}));
@@ -105,7 +120,9 @@ export class DiagnosticsPage {
     this.$('failure').hidden = !issue;
     if (issue) {
       this.$('failed-at').textContent = evIncidentTime(issue.last_at || issue.first_at, this.timezone) + ' · Update failed';
-      this.$('reason').textContent = powerText(issue.reason);
+      this.$('reason').textContent = powerText(issue.text || issue.reason) +
+        (issue.first_at && issue.first_at !== issue.last_at ? ' · Since ' + evIncidentTime(issue.first_at, this.timezone) : '') +
+        (issue.notification ? ' · ' + notificationStatus(issue.notification) : '');
       this.$('attempt').href = this.decisionUrl(issue.decision_id);
     }
     // Keep an open history snapshot stable while the accepted schedule changes.
@@ -209,35 +226,25 @@ export class DiagnosticsPage {
   }
 
   range() {
-    if (this.exactRange) return this.exactRange;
+    if (this.exactRange?.start && this.exactRange.end) return this.exactRange;
     const range = {};
     for (const name of ['start', 'end']) {
-      const options = localInstants(this.$(name).value, this.zone);
-      if (!options.length) return null;
-      range[name] = options.length === 1 ? options[0] : this.$(`${name}-fold`).value;
+      range[name] = this.exactRange?.[name] || localInstant(this.$(name).value, this.zone);
       if (!range[name]) return null;
     }
     return Date.parse(range.start) < Date.parse(range.end) ? range : null;
   }
 
+  stamp(value) {
+    return new Date(value).toLocaleString('en-GB', {timeZone: this.zone, hourCycle: 'h23'});
+  }
+
   resolve() {
-    for (const name of ['start', 'end']) {
-      const options = localInstants(this.$(name).value, this.zone);
-      const select = this.$(`${name}-fold`), previous = select.value;
-      select.hidden = options.length < 2;
-      select.replaceChildren();
-      if (options.length > 1) {
-        select.add(new Option('Choose clock occurrence (DST)', ''));
-        for (const value of options) select.add(new Option(new Date(value).toLocaleString('en-GB', {
-          timeZone: this.zone, timeZoneName: 'longOffset'}), value));
-        if (options.includes(previous)) select.value = previous;
-      }
-    }
     const range = this.range();
     this.$('prepare').disabled = !range || this.job?.state === 'running';
     this.$('range').textContent = range ?
-      `${range.start} → ${range.end} · ${((Date.parse(range.end)-Date.parse(range.start))/3600000).toFixed(3)} hours` :
-      'Select a start before end. Nonexistent local times are invalid; choose an occurrence for repeated DST times.';
+      `${this.stamp(range.start)} → ${this.stamp(range.end)} · ${((Date.parse(range.end)-Date.parse(range.start))/3600000).toFixed(3)} hours` :
+      'Select a start before end. Nonexistent local times are invalid.';
   }
 
   link(name, member) {
@@ -249,14 +256,14 @@ export class DiagnosticsPage {
   render() {
     const job = this.job;
     const running = job?.state === 'running', ready = job?.state === 'ready';
-    this.$('status').textContent = job ? `${job.stage}${running ? ` · ${job.records || 0} records scanned` : ''}${ready ? ` · ${job.bytes.toLocaleString()} bytes · expires ${job.expires_at}` : ''}` : '';
+    this.$('status').textContent = job ? `${job.stage}${running ? ` · ${job.records || 0} records scanned` : ''}${ready ? ` · ${job.bytes.toLocaleString()} bytes · expires ${this.stamp(job.expires_at)}` : ''}` : '';
     this.$('check').disabled = !!running;
     this.$('cancel').hidden = !running;
     this.$('delete').hidden = !ready;
     this.$('coverage').hidden = !ready;
     this.$('download').hidden = !(ready && job.kind === 'dataset');
     this.$('included').textContent = ready && job.kind === 'dataset' ?
-      `Dataset interval: ${job.start} → ${job.end}. ${Object.values(job.coverage?.omissions || {}).reduce((a,b) => a+b,0)} omissions/validation findings; review completeness details below.` : '';
+      `Dataset interval: ${this.stamp(job.start)} → ${this.stamp(job.end)}. ${Object.values(job.coverage?.omissions || {}).reduce((a,b) => a+b,0)} omissions/validation findings; review completeness details below.` : '';
     if (ready) {
       this.link('coverage', 'coverage');
       if (job.kind === 'dataset') this.link('download', 'dataset');
@@ -264,16 +271,17 @@ export class DiagnosticsPage {
     if (ready && job.coverage) {
       const changed = this.coverage?.capture.id !== job.coverage.capture.id;
       this.coverage = job.coverage;
-      this.$('zone').textContent = this.zone;
       this.$('form').hidden = !this.coverage.first;
       this.$('inventory').textContent = this.coverage.first ?
-        `Available: ${this.coverage.first} → ${this.coverage.last}. Database: ${this.coverage.database_bytes.toLocaleString()} bytes. Capture: ${this.coverage.capture.backup_completed_at}.` : 'No dated history is available.';
+        `Available: ${this.stamp(this.coverage.first)} → ${this.stamp(this.coverage.last)}. Database: ${this.coverage.database_bytes.toLocaleString()} bytes. Capture: ${this.stamp(this.coverage.capture.backup_completed_at)}.` : 'No dated history is available.';
       if (changed) {
         const details = document.createElement('details'), summary = document.createElement('summary'), pre = document.createElement('pre');
         summary.textContent = 'Counts, daily coverage, observed gaps and omissions';
         pre.textContent = JSON.stringify({event_kinds: this.coverage.event_kinds,
           decision_dispositions: this.coverage.decision_dispositions, series: this.coverage.series,
-          omissions: this.coverage.omissions, excluded_tables: this.coverage.excluded_tables}, null, 2);
+          omissions: this.coverage.omissions, excluded_tables: this.coverage.excluded_tables},
+          (_, value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d.*(Z|[+-]\d\d:\d\d)$/.test(value)
+            ? this.stamp(value) : value, 2);
         pre.style.whiteSpace = 'pre-wrap';
         details.append(summary, pre);
         this.$('warnings').replaceChildren(details);
@@ -296,7 +304,7 @@ export class DiagnosticsPage {
       const row = document.createElement('p'), link = document.createElement('a'), remove = document.createElement('button');
       const member = artifact.kind === 'dataset' ? 'dataset' : 'coverage';
       link.href = this.downloadUrl(`diagnostics/${artifact.id}/download/${member}`);
-      link.textContent = `Earlier ${member} · ${artifact.bytes.toLocaleString()} bytes · expires ${artifact.expires_at}`;
+      link.textContent = `Earlier ${member} · ${artifact.bytes.toLocaleString()} bytes · expires ${this.stamp(artifact.expires_at)}`;
       link.download = `energymanager-${member}.${member === 'dataset' ? 'zip' : 'json'}`;
       remove.textContent = 'Remove';
       remove.onclick = () => this.perform(() => this.api(`diagnostics/${artifact.id}/delete`, 'POST', {}));

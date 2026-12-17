@@ -247,17 +247,9 @@ export class EVSchedulePage {
     this.manual.update(state);
     const schedule = evSchedule(state);
     const zone = state.policy.timezone;
-    const clock = instant => {
-      const repeated = localInstants(localDateTime(instant, zone), zone).length > 1;
-      return new Date(instant).toLocaleTimeString('en-GB', {
-        timeZone: zone,
-        hour: '2-digit',
-        minute: '2-digit',
-        ...(repeated ? {
-          timeZoneName: 'shortOffset'
-        } : {})
-      });
-    };
+    const clock = instant => new Date(instant).toLocaleTimeString('en-GB', {
+      timeZone: zone, hour: '2-digit', minute: '2-digit'
+    });
     const dateLabel = date => new Date(date + 'T12:00:00Z').toLocaleDateString('en-GB', {
       timeZone: 'UTC',
       weekday: 'short',
@@ -325,8 +317,6 @@ export class EVSchedulePage {
       ${event.goal && ['trip', 'manual', 'daily'].includes(event.type) ? `<p>${event.goal.planned_kwh === undefined || event.goal.planned_kwh === null ? '' : `${number(event.goal.planned_kwh / state.capabilities.ev_capacity_kwh * 100)}% planned at deadline · `}${event.type === 'trip' ? `${number(event.goal.distance_km)} km total · ${number(journeyEnergyKwh(event.goal, state.policy))} kWh driving · ${state.policy.arrival_reserve_km} km arrival reserve` : 'No journey or battery withdrawal assumed'}</p>${event.goal.external_charging_required ? '<p class="error">Charging away must be arranged. Return SoC is unknown.</p>' : ''}${event.type === 'daily' ? '<button data-ev-settings="true">Daily readiness settings</button>' : ''}` : ''}${editActions(event)}
     </section>`).join('');
     this.root.innerHTML = `
-      <section class="page-heading"><div><p class="muted">${stamp(schedule.start)} — ${stamp(schedule.end)} · ${esc(zone)}</p></div>
-      <div class="actions"><button data-fault-history="true">EV fault history</button></div></section>
       <article class="card ev-status" id="ev-live-status">${evStatusMarkup(state, this)}</article>
       <p class="ev-message error" role="alert">${esc(this.error || '')}</p>
       <p class="status-line" role="status">${schedule.current ? 'Charging and deadline outcomes are forecasts from the accepted plan.' : 'Charging and deadline outcomes will appear after a current plan is accepted. Drives and requirements remain visible.'}${state.error ? ` <span class="error">${esc(powerText(state.error))}</span>` : ''}</p>

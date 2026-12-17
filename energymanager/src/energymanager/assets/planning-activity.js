@@ -18,7 +18,7 @@ export function planningActivityModel(activity = {}, state = {}) {
   const timer = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
   const accepted = plan && state.plan_accepted_at ? new Date(state.plan_accepted_at).toLocaleString('en-GB', {
     timeZone: state.policy.timezone, day: '2-digit', month: 'short',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset'
+    hour: '2-digit', minute: '2-digit', second: '2-digit'
   }) : '';
   const previous = accepted ? `Previous plan accepted at ${accepted}` : '';
   if (busy) {

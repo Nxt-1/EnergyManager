@@ -31,6 +31,13 @@ export function localInstants(value, zone) {
     .sort((a, b) => a - b).map(instant => new Date(instant).toISOString());
 }
 
+// Keep an unchanged stored instant, including the later hour when clocks go back.
+// New wall-clock entries use the earliest match. Spring gaps have no match.
+export function localInstant(value, zone, saved) {
+  if (saved && localDateTime(saved, zone) === value) return saved;
+  return localInstants(value, zone)[0];
+}
+
 export function monthDays(year, month) {
   const first = new Date(Date.UTC(year, month - 1, 1));
   const padding = (first.getUTCDay() + 6) % 7;

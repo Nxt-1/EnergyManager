@@ -85,7 +85,7 @@ export function plannedPowerProfileMarkup(state, task, options = {}) {
   const y = value => bottom - (value - low) / (high - low) * (bottom - top);
   const zone = state.policy?.timezone || 'Europe/Brussels';
   const clock = (at, precise = false) => new Date(at).toLocaleTimeString('en-GB', {timeZone: zone,
-    hour: '2-digit', minute: '2-digit', ...(precise ? {second: '2-digit'} : {}), timeZoneName: 'shortOffset'});
+    hour: '2-digit', minute: '2-digit', ...(precise ? {second: '2-digit'} : {})});
   const date = at => new Date(at).toLocaleDateString('en-GB', {timeZone: zone, day: '2-digit', month: 'short'});
   const number = value => value === null ? 'Unknown' : `${Math.round(value)} W`;
   const paths = series.map(item => {

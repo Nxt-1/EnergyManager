@@ -171,6 +171,11 @@ export class SettingsPage {
     }, {signal});
   }
 
+  get visibleFields() {
+    // Omit the installation zone from both the form and its partial save.
+    return this.document.fields.filter(field => field.path !== 'policy.timezone');
+  }
+
   async show() {
     if (this.dirty) return;
     await this.load();
@@ -242,7 +247,7 @@ export class SettingsPage {
     this.form = element('form', 'settings-form');
     this.form.noValidate = true;
     const groups = new Map();
-    for (const field of this.document.fields) {
+    for (const field of this.visibleFields) {
       if (!groups.has(field.group)) {
         const card = element('section', 'card settings-group');
         const content = element('div', 'settings-fields');
@@ -349,7 +354,7 @@ export class SettingsPage {
   validateFields() {
     if (!this.form) return;
     let count = 0;
-    for (const field of this.document.fields) {
+    for (const field of this.visibleFields) {
       const control = this.controls.get(field.path);
       const input = control.input || control;
       let message = '';
@@ -384,7 +389,7 @@ export class SettingsPage {
 
   async save() {
     const values = {};
-    for (const field of this.document.fields) {
+    for (const field of this.visibleFields) {
       const control = this.controls.get(field.path);
       control.closest('.setting-field').querySelector('.field-error').textContent = '';
       (control.input || control).removeAttribute('aria-invalid');
@@ -401,7 +406,7 @@ export class SettingsPage {
     try {
       const result = await this.api('settings', 'POST', {revision: this.document.revision, values});
       this.document = result;
-      for (const field of this.document.fields) {
+      for (const field of this.visibleFields) {
         const control = this.controls.get(field.path);
         if (['number', 'integer'].includes(field.kind)) control.dataset.savedValue = control.value;
         if (field.kind === 'secret') { control.value = ''; delete control.dataset.clearSecret; control.placeholder = result.secrets?.[field.path] ? 'Saved key · leave blank to keep' : 'Enter API key'; }

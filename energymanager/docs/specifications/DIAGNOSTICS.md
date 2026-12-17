@@ -16,7 +16,7 @@ Download the original server response directly, including the input snapshot, di
 
 ## Workflow
 
-Opening the page or polling does not scan history. **Check available history** starts a cancellable coverage job. Show counts, time range, source size and missing/unsupported data. Provide separate coverage JSON. Select local start/end with explicit answers for DST ambiguity/gaps. Default to the latest available seven days clipped to known coverage. Support a valid contiguous span or all history and show resolved interval and duration. Date entry still depends on locale pending ARCH-031.
+Opening the page or polling does not scan history. **Check available history** starts a cancellable coverage job. Show counts, time range, source size and missing/unsupported data. Provide separate coverage JSON. Select local start/end using the [shared local clock rules](FRONTEND.md#display-and-source-attribution). Preserve exact unedited boundaries. Default to the latest available seven days clipped to known coverage. Support a valid contiguous span or all history and show resolved interval and duration. Date entry still depends on locale pending ARCH-031.
 
 **Prepare dataset** starts one shared cancellable job. Report actual stages, count/bytes where available, and real result size and coverage. Never invent progress or shorten the request silently. Reopening the page restores job status. Expose actionable failure, empty range and completeness information.
 

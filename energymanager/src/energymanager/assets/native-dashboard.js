@@ -44,6 +44,30 @@ export function generateDashboard(config, manifest, connection) {
       this.controller?.dispose();
       this.liveEvents?.abort();
       this.controller = null;
+      this.setDiagnosticsAttention('');
+    }
+    setDiagnosticsAttention(tone) {
+      // HA owns the navigation outside our card. Limit styling to this dashboard's shadow root.
+      if (!tone) {
+        this.tabStyle?.remove();
+        this.tabStyle = null;
+        return;
+      }
+      if (this.tabStyle?.dataset.tone === tone && this.tabStyle.isConnected) return;
+      let root = this.getRootNode();
+      while (root.host && root.host.localName !== 'hui-root') root = root.host.getRootNode();
+      if (!root.host) return;
+      const style = this.tabStyle ?? document.createElement('style');
+      const icon = '[data-path="diagnostics"] ha-icon, ha-tab-group ha-icon[title="Diagnostics"]';
+      style.dataset.tone = tone;
+      style.textContent = tone === 'pending' ? `${icon} { color: #f59e0b; }` : `
+        ${icon} { color: #ef4444; }
+        @media (prefers-reduced-motion: no-preference) {
+          ${icon} { animation: em-diagnostics-pulse 3s ease-in-out infinite; }
+          @keyframes em-diagnostics-pulse { 50% { opacity: .58; } }
+        }`;
+      root.append(style);
+      this.tabStyle = style;
     }
     getCardSize() {
       return this.config?.view === 'settings' ? 12 : 10;
@@ -97,6 +121,9 @@ export function generateDashboard(config, manifest, connection) {
           downloadUrl: path => `${runtime.base}api/${path}`,
           page: this.config.view,
           openTrip,
+          setDiagnosticsAttention: tone => {
+            if (this.isConnected && generation === (this.generation || 0)) this.setDiagnosticsAttention(tone);
+          },
           api,
           navigate: (name, intent) => {
             if (intent) tripIntents.set(this.config.addon, {...intent,at:Date.now()});

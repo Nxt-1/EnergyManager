@@ -1,4 +1,4 @@
-import {DiagnosticsPage} from './diagnostics.js';
+import {DiagnosticsPage, diagnosticsAttention} from './diagnostics.js';
 import {ApplianceProfilesPage} from './appliance-profiles.js';
 import {
   SettingsPage
@@ -154,7 +154,7 @@ export async function mountApplication(root, options = {}) {
   dateTimePicker.bind($('goal-form').elements.deadline, 'Deadline', true);
   const graphCursor = new GraphCursor(root, at => new Date(at).toLocaleString('en-GB', {
     timeZone: state.policy.timezone, day: '2-digit', month: 'short',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset'
+    hour: '2-digit', minute: '2-digit', second: '2-digit'
   }), colors, lifecycle.signal, {
     enabled: () => page === 'overview',
     changed: (nextRange, finished) => {
@@ -346,7 +346,7 @@ export async function mountApplication(root, options = {}) {
   function renderConnectionError() {
     if (viewLocked()) return;
     const message = $('connection-error-message');
-    const text = connectionError ? `${connectionError.at} · ${connectionError.message} Automatic retry will continue.` : '';
+    const text = connectionError ? `${evIncidentTime(connectionError.at, state?.policy.timezone)} · ${connectionError.message} Automatic retry will continue.` : '';
     if (message.textContent !== text) {
       message.textContent = text;
       $('copy-connection-error').textContent = 'Copy error';
@@ -389,7 +389,7 @@ export async function mountApplication(root, options = {}) {
     $('back').setAttribute('aria-label', `Previous ${spanLabel}`);
     $('forward').setAttribute('aria-label', `Next ${spanLabel}`);
     $('period').textContent = `${time(start)} — ${time(end)}`;
-    $('period').title = `${state.policy.timezone}${plan ? ` · ${plan.summary.intervals} intervals · ${num(plan.seconds,1)} s calculation` : ''}`;
+    $('period').title = plan ? `${plan.summary.intervals} intervals · ${num(plan.seconds,1)} s calculation` : '';
     if (loadHistory) graphHistory.load(start, end, Date.parse(state.now), `${state.demo}/${state.policy.timezone}`);
     renderCharts();
     const sessions = visibleSessions(plan);
@@ -423,6 +423,31 @@ export async function mountApplication(root, options = {}) {
     $('hardware-toggle').title = $('hardware-status').textContent || (hardware?.enabled ? 'On' : 'Off');
   }
 
+  function renderAttention() {
+    const issues = state.display_issues ?? state.issues;
+    // The failed attempt and its download already appear with the current schedule.
+    const displayIssues = issues.filter(issue => issue.kind !== 'planning');
+    const error = state.error && !issues.some(issue => issue.kind === 'planning' && issue.reason === state.error);
+    $('approval-card').hidden = !displayIssues.length && !error;
+    const goalTitle = id => state.goals.find(g => g.id === id)?.title ||
+      state.accepted?.goals.find(g => g.id === id)?.title || 'EV goal';
+    const choiceText = issue => {
+      let text = issue.text;
+      for (const at of [issue.expiry, issue.option?.deadline]) {
+        if (at) text = text.replaceAll(at, evIncidentTime(at, state.policy.timezone));
+      }
+      return text;
+    };
+    const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
+    const message = error ? `<p class="error">${esc(powerText(state.error))}</p>` : '';
+    $('approvals').innerHTML = message + displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
+      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(choiceText(i))}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Approve scoped peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
+      progressWarningMarkup(i, state, options) :
+      `<section class="issue"><strong>${esc(i.title||goalTitle(i.goal_id))}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Vehicle energy reconciliation required':num(i.shortfall_kwh)+' kWh short'} · ${esc(i.state)}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
+    ).join('');
+    for (const item of $('approvals').querySelectorAll('[data-progress-warning]')) item.open = expandedProgress.has(item.dataset.progressWarning);
+  }
+
   function render() {
     if (!state) return;
     renderHardware();
@@ -442,7 +467,11 @@ export async function mountApplication(root, options = {}) {
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
     $('dashboard').hidden = ['settings', 'ev', 'profiles', 'diagnostics'].includes(page);
     $('diagnostics-panel').hidden = page !== 'diagnostics';
+    const attention = diagnosticsAttention(state);
+    $('diagnostics-tab').dataset.attention = attention;
+    options.setDiagnosticsAttention?.(attention);
     diagnosticsPage.setVisible(page === 'diagnostics', state);
+    if (page === 'diagnostics') renderAttention();
     $('profiles-panel').hidden = page !== 'profiles';
     profilesPage.timezone = state.policy.timezone;
     profilesPage.setVisible(page === 'profiles');
@@ -474,7 +503,6 @@ export async function mountApplication(root, options = {}) {
     $('power-title').textContent = page === 'planning' ? '7 days · Power viewer' : 'Power viewer';
     $('navigation').hidden = page === 'planning';
     renderLive();
-    $('status').innerHTML = state.error ? `<p class="error">${esc(powerText(state.error))}</p>` : '';
     renderTimeRange();
     const goals = [...state.goals.map(g => ({
       ...((plan?.goals || []).find(p => p.id === g.id && p.revision === g.revision) || {}),
@@ -514,15 +542,6 @@ export async function mountApplication(root, options = {}) {
     $('goals').innerHTML = visibleGoals.map(goalCard).join('') || (page === 'overview' ?
       '<p class="empty">No goals due in the next 24 hours.</p>' : '<p class="empty">Add a drive or timed SoC goal.</p>');
     $('cost-card').hidden = page !== 'planning';
-    const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
-    const displayIssues = state.display_issues || state.issues;
-    $('approvals').innerHTML = displayIssues.length ? displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
-      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(i.text)}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Approve scoped peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
-      progressWarningMarkup(i, state, options) : i.kind === 'planning' ?
-      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(powerText(i.text))}</p><p>${time(i.first_at)} · ${i.state === 'retrying' ? 'Recalculating' : 'Attention needed'}${i.notification ? ' · ' + esc(notificationStatus(i.notification)) : ''}</p><a class="decision-file" href="${esc(diagnosticsPage.decisionUrl(i.decision_id))}" download>Download evidence JSON</a></section>` :
-      `<section class="issue"><strong>${esc(i.title||goals.find(g=>g.id===i.goal_id)?.title||'EV goal')}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Vehicle energy reconciliation required':num(i.shortfall_kwh)+' kWh short'} · ${esc(i.state)}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
-    ).join('') : '<p class="empty">No pending decisions or planning problems.</p>';
-    for (const item of $('approvals').querySelectorAll('[data-progress-warning]')) item.open = expandedProgress.has(item.dataset.progressWarning);
     if (plan) {
       const v = plan.summary;
       $('costs').innerHTML = [
@@ -894,8 +913,10 @@ export async function mountApplication(root, options = {}) {
         showSessionDetail(button.dataset.session, graphState);
       }
       if (button.dataset.approve || button.dataset.reject) {
+        $('status').textContent = '';
         const id = button.dataset.approve || button.dataset.reject;
-        const issue = state.issues.find(i => i.goal_id === id);
+        const issue = state.issues.find(i => i.goal_id === id && i.state === 'pending');
+        if (!issue) throw new Error('This decision is no longer available.');
         await api(`goals/${encodeURIComponent(id)}/approval`, 'POST', {
           state: button.dataset.approve ? 'granted' : 'rejected',
           peak_kw: issue.proposed_peak_kw,

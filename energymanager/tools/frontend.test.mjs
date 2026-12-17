@@ -1,10 +1,10 @@
-import {DiagnosticsPage, calculationLabel} from '../src/energymanager/assets/diagnostics.js';
+import {DiagnosticsPage, calculationLabel, diagnosticsAttention} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {dailyEnergyRows, goalStatus, connectionIcon, displaySetting, entityState, evFaultText, evIncidentTime, monthlyPeakWatts, notificationStatus, powerText, settingLabel, storedSetting, watts}
   from '../src/energymanager/assets/display.js';
-import {clockValue, localDateTime, localInstants, monthDays, validLocal}
+import {clockValue, localDateTime, localInstant, localInstants, monthDays, validLocal}
   from '../src/energymanager/assets/date-time.js';
 import {EVSchedulePage, eventsOnDay, evSchedule, scheduleDays} from '../src/energymanager/assets/ev-schedule.js';
 import {TripCalendarPage} from '../src/energymanager/assets/trip-calendar.js';
@@ -35,7 +35,8 @@ test('plan status stays visible and reports actual acceptance across later reque
     policy: {timezone: 'Europe/Brussels'}, plan_authority: {ev: false, ess: true}, status: 'ready'};
   const model = planningActivityModel({state: 'ready', finished_at: '2026-10-25T01:32:19Z'}, state);
   assert.equal(model.tone, 'ready');
-  assert.match(model.detail, /02:32:18 GMT\+1 · Calculation took 7.6 s/);
+  assert.match(model.detail, /02:32:18 · Calculation took 7.6 s/);
+  assert.doesNotMatch(model.detail, /GMT|UTC|Brussels/);
   const next = planningActivityModel({state: 'checking'}, state);
   assert.equal(next.tone, 'busy');
   assert.match(next.detail, /Previous plan accepted at .*02:32:18/);
@@ -453,13 +454,14 @@ test('power display preserves signs, missing values and energy units', () => {
   assert.equal(entityState({state: 'unavailable', unit: 'kW'}), 'unavailable kW');
 });
 
-test('EV incident text includes second-level local timestamps, offsets and recovery phase', () => {
+test('EV incident text includes local seconds and recovery phase without offsets', () => {
   const incident = {detected_at: '2026-10-25T12:01:30Z', status:'unresolved', reason:'No delivery'};
-  assert.match(evFaultText(incident,'Europe/Brussels'), /stopped; attention needed.*13:01:30 GMT\+1.*No delivery/);
+  assert.match(evFaultText(incident,'Europe/Brussels'), /stopped; attention needed.*13:01:30 · No delivery/);
   assert.match(evFaultText({...incident,status:'verifying'},'Europe/Brussels'), /checking charging/);
   assert.equal(evFaultText(null,'Europe/Brussels'), '');
   assert.equal(evFaultText({...incident,status:'recovered'},'Europe/Brussels'), '');
-  assert.notEqual(evIncidentTime('2026-10-25T00:30Z','Europe/Brussels'), evIncidentTime('2026-10-25T01:30Z','Europe/Brussels'));
+  for (const instant of ['2026-10-25T00:30Z', '2026-10-25T01:30Z'])
+    assert.equal(evIncidentTime(instant,'Europe/Brussels'), '25 Oct, 02:30:00');
 });
 
 test('watt settings round-trip power limits and the capacity tariff without changing cost', () => {
@@ -1267,7 +1269,8 @@ test('ESS lane clips constituent periods, preserves overlapping purposes and rep
   assert.equal(body(1).match(/3.2 kWh/g).length, 1);
   assert.match(body(1), /3.2 kWh in total/);
   assert.doesNotMatch(body(1), /private|financial|123|comparison|counterfactual/);
-  assert.match(body(5), /GMT\+2.*GMT\+1/);
+  assert.match(body(5), /02:50.*02:00/);
+  assert.doesNotMatch(body(5), /GMT|UTC|Brussels/);
   assert.match(body(6), /2 kWh from the battery/);
   assert.match(body(7), /Retaining 3.2 kWh/);
   assert.match(body(3), /Routine solar charging/);
@@ -1656,8 +1659,8 @@ test('task power profile uses clipped frozen AC input powers, preserving zero pa
   assert.match(markup, /3500 W/);
   assert.match(markup, /0 W/);
   assert.match(markup, /AC charging input/);
-  assert.match(markup, /GMT\+2/);
-  assert.match(markup, /GMT\+1/); // Repeated local hour is distinguishable across the autumn transition.
+  assert.match(markup, /02:45/);
+  assert.doesNotMatch(markup, /GMT|UTC|Brussels/);
   assert.doesNotMatch(markup, /NaN|Infinity/);
 });
 
@@ -1727,8 +1730,9 @@ test('task power levels preserve seconds in partial interval boundaries', () => 
   const state = syntheticPowerPlan();
   const task = {resource: 'ev', start: '2026-10-25T00:45:07Z', end: '2026-10-25T00:46:23Z'};
   const markup = plannedPowerProfileMarkup(state, task);
-  assert.match(markup, /02:45:07 GMT\+2/);
-  assert.match(markup, /02:46:23 GMT\+2/);
+  assert.match(markup, /02:45:07/);
+  assert.match(markup, /02:46:23/);
+  assert.doesNotMatch(markup, /GMT|UTC|Brussels/);
 });
 
 test('P1 energy rows keep independent meter availability, provenance and coverage', () => {
@@ -2439,12 +2443,30 @@ test('one full beside-sensors diagnosis retains independent evidence and real co
 });
 
 
-test('Diagnostics requires an explicit occurrence at repeated DST times and rejects skipped times', () => {
-  const controls = {start: {value: '2026-10-25T02:30'}, end: {value: '2026-10-25T04:00'}, 'start-fold': {value: ''}};
+test('Diagnostics marks pending choices, prioritizes active errors and clears resolved items', () => {
+  const choice = {kind: 'collective', state: 'pending'};
+  const failure = {kind: 'planning', state: 'attention_required'};
+  assert.equal(diagnosticsAttention({issues: []}), '');
+  assert.equal(diagnosticsAttention({issues: [choice]}), 'pending');
+  assert.equal(diagnosticsAttention({issues: [{kind: 'conflict', state: 'pending'}]}), 'pending');
+  assert.equal(diagnosticsAttention({issues: [choice, failure]}), 'error');
+  assert.equal(diagnosticsAttention({issues: [choice], error: 'Unavailable'}), 'error');
+  assert.equal(diagnosticsAttention({issues: [], display_issues: [{kind: 'ev_progress'}]}), 'error');
+  assert.equal(diagnosticsAttention({issues: [choice], display_issues: []}), '');
+  assert.equal(diagnosticsAttention({issues: [{...choice, state: 'refused'}]}), '');
+  assert.equal(diagnosticsAttention({issues: [], ev_incident: {status: 'unresolved'}}), 'error');
+  assert.equal(diagnosticsAttention({issues: [], ev_incident: {status: 'acknowledged'}}), '');
+});
+
+test('Local entries use the earlier match, preserve saved times and reject skipped times', () => {
+  const controls = {start: {value: '2026-10-25T02:30'}, end: {value: '2026-10-25T04:00'}};
   const page = {zone: 'Europe/Brussels', $: name => controls[name]};
-  assert.equal(DiagnosticsPage.prototype.range.call(page), null);
-  controls['start-fold'].value = '2026-10-25T01:30:00.000Z';
-  assert.deepEqual(DiagnosticsPage.prototype.range.call(page), {start: '2026-10-25T01:30:00.000Z', end: '2026-10-25T03:00:00.000Z'});
+  const saved = '2026-10-25T01:30:12.000Z';
+  assert.equal(localInstant(controls.start.value, page.zone, saved), saved);
+  assert.equal(localInstant('2026-10-25T02:31', page.zone, saved), '2026-10-25T00:31:00.000Z');
+  assert.deepEqual(DiagnosticsPage.prototype.range.call(page), {start: '2026-10-25T00:30:00.000Z', end: '2026-10-25T03:00:00.000Z'});
+  assert.deepEqual(DiagnosticsPage.prototype.range.call({...page, exactRange: {start: saved}}),
+    {start: saved, end: '2026-10-25T03:00:00.000Z'});
   controls.start.value = '2026-03-29T02:30';
   assert.equal(DiagnosticsPage.prototype.range.call(page), null);
 });

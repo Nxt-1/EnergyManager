@@ -20,6 +20,8 @@ The shared banner’s hardware switch applies immediately. The EV tab has its ow
 
 ## Calendar and history
 
-The EV tab owns trip editing. **Calendar connection** optionally adds Google synchronization. Follow the [callback and proxy procedure](docs/RUNBOOK.md#calendar-callback-and-proxy-boundary) if configuring public callback/push. Diagnostics can check available history and prepare a planning dataset for download.
+The EV tab owns trip editing. **Calendar connection** optionally adds Google synchronization. Follow the [callback and proxy procedure](docs/RUNBOOK.md#calendar-callback-and-proxy-boundary) if configuring public callback/push. Open Diagnostics for pending decisions, errors and downloads. Its tab turns orange for a decision and pulses red for an active error. With reduced motion, red stays steady. Diagnostics can check available history and prepare a planning dataset for download.
+
+Times follow the installation clock. On the autumn clock change, a new entry during the repeated hour uses the earlier match. Existing times keep their original meaning.
 
 SQLite is the default. V6 accepts an optional masked **PostgreSQL connection string** for a deliberately prepared shared database. Leaving the option blank with no standalone environment override keeps SQLite. For migration or a return to an older image, use [backup and rollback](docs/RUNBOOK.md#backup-recovery-and-rollback) and the [backend contract](docs/specifications/PERSISTENCE.md#backend-selection-and-ownership). Old V3 options/data are not imported automatically.
