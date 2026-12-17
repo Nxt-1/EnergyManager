@@ -275,8 +275,9 @@ Verify the registry digest separately.
 
 Keep application releases ordered on main. Integrate earlier releases and reconcile
 latest shared documents and announced drafts before publication; preserve unrelated
-changes. For an authorized application release, keep `config.yaml`, `pyproject.toml`
-and `src/energymanager/__init__.py` version identities consistent and update CHANGELOG.md.
+changes. For an authorized application release, match the version in `config.yaml`,
+the `ARG BUILD_VERSION` default in `Dockerfile`, `pyproject.toml` and
+`src/energymanager/__init__.py`. Check all four before pushing and update CHANGELOG.md.
 The published image is `ghcr.io/nxt-1/energymanager:<version>` for amd64. A push to main
 changing `energymanager/config.yaml` requests publication. For a manual publication,
 dispatch CI on main with `publish` enabled. Inspect the workflow at the revision
