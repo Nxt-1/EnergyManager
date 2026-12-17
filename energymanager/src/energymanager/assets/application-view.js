@@ -30,7 +30,7 @@ import {PlanningActivity} from './planning-activity.js';
 import {evMeasuredPower, progressWarningMarkup} from './ev-status.js';
 import {historySources, historyReading} from './ha-history.js';
 import {peakDisplay, quarterMeasurement, quarterBands} from './peak-display.js';
-import {essSegments, essLane, essList, essDetail} from './ess-timeline.js';
+import {essSegments, essLane, essDetail} from './ess-timeline.js';
 import {sessionContributionMarkup, plannedPowerProfileMarkup, goalPowerProfileMarkup} from './session-details.js';
 
 
@@ -411,12 +411,10 @@ export async function mountApplication(root, options = {}) {
     $('timeline').innerHTML =
       `<div class="timeline-lane"><small>EV</small><div class="timeline-track">${ev}</div></div>
       ${essLane(batterySegments, state.policy.timezone, time)}`;
-    $('ess-periods').innerHTML = essList(batterySegments, state.policy.timezone);
     if (focusedSegment) {
       const midpoint = (focusedSegment.start + focusedSegment.end) / 2;
       const index = batterySegments.findIndex(item => item.start <= midpoint && midpoint < item.end);
-      const container = focus.classList.contains('ess-item') ? $('ess-periods') : $('timeline');
-      container.querySelector(`[data-ess="${index}"]`)?.focus({preventScroll: true});
+      $('timeline').querySelector(`[data-ess="${index}"]`)?.focus({preventScroll: true});
     }
   }
 
@@ -446,7 +444,7 @@ export async function mountApplication(root, options = {}) {
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
     $('dashboard').hidden = ['settings', 'ev', 'profiles', 'diagnostics'].includes(page);
     $('diagnostics-panel').hidden = page !== 'diagnostics';
-    diagnosticsPage.setVisible(page === 'diagnostics');
+    diagnosticsPage.setVisible(page === 'diagnostics', state);
     $('profiles-panel').hidden = page !== 'profiles';
     profilesPage.timezone = state.policy.timezone;
     profilesPage.setVisible(page === 'profiles');
@@ -484,7 +482,6 @@ export async function mountApplication(root, options = {}) {
     $('status').innerHTML =
       `${!plan ? '<p class="status-line">Waiting for a validated plan.</p>' : ''}${state.error ? `<p class="error">${esc(powerText(state.error))}</p>` : ''}`;
     renderTimeRange();
-    const sessions = visibleSessions(graphState.accepted);
     const goals = [...state.goals.map(g => ({
       ...((plan?.goals || []).find(p => p.id === g.id && p.revision === g.revision) || {}),
       ...g
@@ -528,7 +525,7 @@ export async function mountApplication(root, options = {}) {
     $('approvals').innerHTML = displayIssues.length ? displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
       `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(i.text)}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Approve scoped peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
       progressWarningMarkup(i, state, options) : i.kind === 'planning' ?
-      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(powerText(i.text))}</p><p>${time(i.first_at)} · ${i.state === 'retrying' ? 'Recalculating' : 'Attention needed'}${i.notification ? ' · ' + esc(notificationStatus(i.notification)) : ''}</p><button data-decision="${esc(i.decision_id)}">Decision evidence</button></section>` :
+      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(powerText(i.text))}</p><p>${time(i.first_at)} · ${i.state === 'retrying' ? 'Recalculating' : 'Attention needed'}${i.notification ? ' · ' + esc(notificationStatus(i.notification)) : ''}</p><a class="decision-file" href="${esc(diagnosticsPage.decisionUrl(i.decision_id))}" download>Download evidence JSON</a></section>` :
       `<section class="issue"><strong>${esc(i.title||goals.find(g=>g.id===i.goal_id)?.title||'EV goal')}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Vehicle energy reconciliation required':num(i.shortfall_kwh)+' kWh short'} · ${esc(i.state)}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
     ).join('') : '<p class="empty">No pending decisions or planning problems.</p>';
     for (const item of $('approvals').querySelectorAll('[data-progress-warning]')) item.open = expandedProgress.has(item.dataset.progressWarning);
@@ -545,15 +542,6 @@ export async function mountApplication(root, options = {}) {
           '') +
         `<p class="subtle">Seven-day forecast. Stored value is an assumption, not realized savings. Peak ${watts(v.peak_kw)} W.</p>`;
     } else $('costs').innerHTML = '<p class="empty">Costs appear after independent plan validation.</p>';
-    $('reasons').innerHTML = (plan?.reasons || []).map(r => `<p>${esc(powerText(r.text))}</p>`).join('') ||
-      '<p>Service and quarter limits apply.</p>';
-    if (plan) $('reasons').innerHTML += state.strategic?.plan_id!==plan.id || state.strategic.status!=='complete'
-      ? '<p>Strategic ESS review incomplete.</p>' : state.strategic.rows.length ? '' : '<p>No relevant ESS activity identified in the completed review.</p>';
-    $('sessions').innerHTML = sessions.map((s, t) =>
-      `<div class="session"><button data-session="${esc(s.id)}"><strong>${esc(s.title)} · ${time(s.start)} — ${time(s.end)}</strong><br><small>${num(s.energy_kwh)} kWh battery energy · ${esc(powerText(s.reason))}</small></button>${(() => {const next=sessions.slice(t+1).find(other=>other.resource===s.resource);return next ? `<small>Resumes ${time(next.start)}<br>Pause ${num((Date.parse(next.start)-Date.parse(s.end))/3600000,1)} h</small>` : ''})()}</div>`
-    ).join('') || '<p class="empty">No EV charging sessions selected.</p>';
-    $('evidence').innerHTML =
-      `<p>${esc(state.provenance)}</p><p>${esc(graphHistory.status)}</p><p>Control response observed locally: ${num(state.control_max_seconds*1000,2)} ms maximum. This is not hardware latency.</p>${plan?`<pre>${esc(JSON.stringify({status:plan.status,stages:plan.stages,input_digest:plan.input_digest},null,2))}</pre>`:''}`;
   }
 
 
@@ -902,37 +890,6 @@ export async function mountApplication(root, options = {}) {
   }, {
     signal: lifecycle.signal
   });
-  $('history').onclick = async () => {
-    try {
-      const rows = await api('decisions');
-      $('history-list').innerHTML = rows.map(r =>
-        `<p><button data-decision="${esc(r.id)}">${time(r.at)} · ${esc(r.disposition)}${r.status ? ' · ' + esc(r.status) : ''}</button> ${r.reason ? esc(r.reason) : money(r.summary.comparison_eur) + ' comparison'}${r.seconds !== null && r.seconds !== undefined ? ' · ' + num(r.seconds,1) + ' s' : ''}</p>`
-      ).join('')
-    } catch (error) {
-      $('status').textContent = error.message
-    }
-  };
-  const openDecision = async event => {
-    const b = event.target.closest('[data-decision]');
-    if (b) {
-      try {
-        const id = encodeURIComponent(b.dataset.decision);
-        const d = await api(`decisions/${id}`);
-        detail(d.disposition.startsWith('rejected') ? 'Rejected planning attempt' : 'Persisted decision',
-          `<p>${esc(d.disposition)} · ${esc(d.snapshot.provenance)}</p><pre>${esc(JSON.stringify({status:d.result.status,valid:d.result.valid,reason:d.result.reason,publication_errors:d.result.publication_errors,seconds:d.result.seconds,stages:d.result.stages,summary:d.result.summary,reasons:d.result.reasons,authority:d.result.grants,proposal:d.result.proposal,alternatives:d.result.options,strategic:d.strategic,digest:d.digest},null,2))}</pre>`);
-        const download = document.createElement('a');
-        // Download server JSON directly so floating-point formatting and checksums survive.
-        download.href = options.decisionDownloadUrl ? options.decisionDownloadUrl(id) : `./api/decisions/${id}?download=1`;
-        download.download = 'energymanager-decision.json';
-        download.textContent = 'Download full decision JSON (inputs and results)';
-        $('detail-body').prepend(download);
-      } catch (error) {
-        detail('Decision unavailable', `<p class="error">${esc(error.message)}</p>`);
-      }
-    }
-  };
-  $('history-list').onclick = openDecision;
-  $('approvals').addEventListener('click', openDecision, {signal: lifecycle.signal});
   if (!options.native) page = ['#planning', '#ev', '#profiles', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
   const recent = statePoller.recent;
   if (recent) {

@@ -1,4 +1,19 @@
 import {localDateTime, localInstants} from './date-time.js';
+import {evIncidentTime, powerText} from './display.js';
+
+const duration = seconds => Number.isFinite(seconds) ? ` · ${seconds.toFixed(1)} s` : '';
+
+export function calculationLabel(row, currentId) {
+  switch (row.disposition) {
+    case 'accepted': return row.id === currentId ? 'Current schedule' : 'Accepted';
+    case 'adoption_candidate': return 'Candidate';
+    case 'expired_candidate': return 'Expired candidate';
+    case 'rejected': return 'Rejected';
+    case 'rejected_stale': return 'Superseded';
+    case 'expired': return 'Expired';
+    default: return (row.disposition || 'Unknown').replaceAll('_', ' ').replace(/^./, c => c.toUpperCase());
+  }
+}
 
 export class DiagnosticsPage {
   constructor(root, api, signal, downloadUrl = path => `./api/${path}`) {
@@ -8,21 +23,51 @@ export class DiagnosticsPage {
     this.visible = false;
     this.busy = false;
     this.initialized = false;
-    root.innerHTML = `<article class="card"><h1>Diagnostics</h1><h2>Planning dataset</h2>
-      <p>Datasets contain household operation data. Keep downloaded files private.</p>
-      <p>Check stored history, select a period, then prepare one ZIP. Counts do not prove continuous coverage.
-      Completed files remain available for 24 hours or until you remove them.</p>
-      <button data-check>Check available history</button> <a data-coverage hidden>Download coverage</a>
+    root.innerHTML = `<h1>Diagnostics</h1>
+      <article class="card">
+      <section data-quick>
+        <div class="diagnostic-row"><div><h2>Current schedule</h2><small data-plan-time></small></div>
+          <a data-schedule class="decision-file primary" download hidden>Download schedule JSON</a></div>
+        <p data-contents class="muted" hidden>Full inputs, schedule and available ESS evidence</p>
+        <div class="diagnostic-row calculation" data-failure hidden>
+          <div><strong class="error" data-failed-at></strong><small data-reason></small></div>
+          <a data-attempt class="decision-file" download>Download attempt JSON</a></div>
+        <button data-recent class="diagnostic-nav">Recent calculations →</button>
+      </section>
+      <section data-log hidden>
+        <button data-back class="diagnostic-nav">← Diagnostics</button>
+        <h2>Recent calculations</h2>
+        <p role="status" data-log-status></p><div data-rows></div>
+      </section>
+      <section data-record hidden>
+        <button data-return class="diagnostic-nav">← Recent calculations</button>
+        <h2 data-outcome></h2><p data-result></p><p data-recorded></p><p data-identity></p>
+        <a data-archive class="decision-file primary" download>Download JSON</a>
+      </section></article>
+      <article class="card"><div class="diagnostic-row">
+        <div><h2>Planning dataset</h2><small>Export a period of household history as a ZIP.</small></div>
+        <button data-check>Check available history</button></div>
+      <a data-coverage hidden>Download coverage</a>
       <p data-status role="status"></p><p data-included></p><p data-error class="error" role="alert"></p>
       <div data-inventory></div><form data-form hidden>
-      <p>Installation timezone: <strong data-zone></strong>. End is exclusive.</p>
+      <p>Installation timezone: <strong data-zone></strong>. End is exclusive. Counts do not prove continuous coverage.</p>
+      <p>Completed files remain available for 24 hours or until you remove them.</p>
       <label>Start<input data-start type="datetime-local" required></label><select data-start-fold aria-label="Start clock occurrence" hidden></select>
       <label>End<input data-end type="datetime-local" required></label><select data-end-fold aria-label="End clock occurrence" hidden></select>
       <button type="button" data-all>All available history</button><p data-range></p>
       <button class="primary" data-prepare>Prepare dataset</button></form>
       <p><button data-cancel hidden>Cancel</button> <a data-download hidden>Download dataset</a>
-      <button data-delete hidden>Remove export artifacts</button></p><div data-retained></div><div data-warnings></div></article>`;
+      <button data-delete hidden>Remove export artifacts</button></p><div data-retained></div><div data-warnings></div></article>
+      <small>Downloads contain household data. Keep them private.</small>`;
     this.$ = name => root.querySelector(`[data-${name}]`);
+    this.$('recent').onclick = () => this.showCalculations();
+    this.$('back').onclick = () => {
+      this.$('log').hidden = true;
+      this.$('quick').hidden = false;
+      this.$('rows').replaceChildren();
+      this.labels.clear();
+      this.$('recent').focus();
+    };
     this.$('check').onclick = () => this.perform(() => api('diagnostics/coverage', 'POST', {}));
     this.$('form').onsubmit = event => {
       event.preventDefault();
@@ -40,9 +85,91 @@ export class DiagnosticsPage {
     signal.addEventListener('abort', () => clearInterval(this.timer), {once: true});
   }
 
-  setVisible(visible) {
+  setVisible(visible, state) {
     if (visible && !this.visible) this.poll();
+    if (!visible && this.visible) {
+      this.$('record').hidden = this.$('log').hidden = true;
+      this.$('quick').hidden = false;
+    }
     this.visible = visible;
+    if (!visible) return;
+    const plan = state.accepted;
+    const issue = state.issues.find(item => item.kind === 'planning');
+    this.timezone = state.policy.timezone;
+    const start = plan?.intervals?.[0]?.start;
+    this.$('plan-time').textContent = plan
+      ? (start ? 'Plan from ' + evIncidentTime(start, this.timezone) : 'Accepted') + duration(plan.seconds)
+      : 'No accepted schedule available.';
+    this.$('schedule').hidden = this.$('contents').hidden = !plan;
+    if (plan) this.$('schedule').href = this.decisionUrl(plan.id);
+    else this.$('schedule').removeAttribute('href');
+    this.$('failure').hidden = !issue;
+    if (issue) {
+      this.$('failed-at').textContent = evIncidentTime(issue.last_at || issue.first_at, this.timezone) + ' · Update failed';
+      this.$('reason').textContent = powerText(issue.reason);
+      this.$('attempt').href = this.decisionUrl(issue.decision_id);
+    }
+    // Keep an open history snapshot stable while the accepted schedule changes.
+    if (this.currentId !== plan?.id) {
+      this.currentId = plan?.id;
+      for (const [label, row] of this.labels || []) label.textContent = calculationLabel(row, this.currentId);
+    }
+  }
+
+  decisionUrl(id) {
+    return this.downloadUrl(`decisions/${encodeURIComponent(id)}?download=1`);
+  }
+
+  async showCalculations() {
+    this.$('quick').hidden = true;
+    this.$('log').hidden = false;
+    this.$('back').focus();
+    const list = this.$('rows'), status = this.$('log-status');
+    if (this.loadingHistory) return;
+    this.loadingHistory = true;
+    list.replaceChildren();
+    this.labels = new Map();
+    status.textContent = 'Loading calculations…';
+    try {
+      const rows = await this.api('decisions');
+      status.textContent = rows.length ? '' : 'No recorded calculations.';
+      for (const row of rows) {
+        const item = document.createElement('div');
+        item.className = 'diagnostic-row calculation';
+        item.innerHTML = `<button class="calculation-summary"><strong></strong><small></small><span></span></button>
+          <a class="decision-file" download>JSON</a>`;
+        const label = item.querySelector('strong'), link = item.querySelector('a');
+        const stamp = evIncidentTime(row.at, this.timezone);
+        label.textContent = calculationLabel(row, this.currentId);
+        this.labels.set(label, row);
+        item.querySelector('small').textContent = stamp + duration(row.seconds);
+        item.querySelector('span').textContent = powerText(row.reason || row.status);
+        link.href = this.decisionUrl(row.id);
+        link.setAttribute('aria-label', `Download ${row.disposition} JSON, ${stamp}`);
+        const summary = item.querySelector('button');
+        summary.onclick = () => {
+          this.$('log').hidden = true;
+          this.$('record').hidden = false;
+          this.$('outcome').textContent = calculationLabel(row, this.currentId);
+          this.labels.set(this.$('outcome'), row);
+          this.$('result').textContent = powerText(row.reason || row.status);
+          this.$('recorded').textContent = 'Recorded ' + stamp + duration(row.seconds);
+          this.$('identity').textContent = 'Record ID · ' + row.id;
+          this.$('archive').href = link.href;
+          this.$('return').onclick = () => {
+            this.$('record').hidden = true;
+            this.$('log').hidden = false;
+            summary.focus();
+          };
+          this.$('return').focus();
+        };
+        list.append(item);
+      }
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      this.loadingHistory = false;
+    }
   }
 
   async poll() {
@@ -123,7 +250,7 @@ export class DiagnosticsPage {
   render() {
     const job = this.job;
     const running = job?.state === 'running', ready = job?.state === 'ready';
-    this.$('status').textContent = job ? `${job.stage}${running ? ` · ${job.records || 0} records scanned` : ''}${ready ? ` · ${job.bytes.toLocaleString()} bytes · expires ${job.expires_at}` : ''}` : 'Check history to begin.';
+    this.$('status').textContent = job ? `${job.stage}${running ? ` · ${job.records || 0} records scanned` : ''}${ready ? ` · ${job.bytes.toLocaleString()} bytes · expires ${job.expires_at}` : ''}` : '';
     this.$('check').disabled = !!running;
     this.$('cancel').hidden = !running;
     this.$('delete').hidden = !ready;

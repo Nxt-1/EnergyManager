@@ -166,13 +166,6 @@ export function essLane(segments, zone, time) {
     <div class="timeline-labels"><span>${time(start)}</span><span>${time(segments.at(-1).end)}</span></div>`;
 }
 
-export function essList(segments, zone) {
-  const clock = localClock(zone);
-  return segments.map(({key, start, end}, index) =>
-    `<button class="ess-item" data-ess="${index}"><i class="ess-swatch ess-${key}"></i>
-      <strong>${labels[key]}</strong><small>${clock.format(start)} – ${clock.format(end)}</small></button>`).join('');
-}
-
 function plannedReason(key, row, start, end) {
   const energy = row?.intervention?.battery_kwh ?? row?.battery_kwh;
   if (!(Number.isFinite(energy) && energy > 0)) return reasons[key];

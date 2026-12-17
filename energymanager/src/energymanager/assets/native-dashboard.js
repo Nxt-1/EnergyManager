@@ -95,7 +95,6 @@ export function generateDashboard(config, manifest, connection) {
           entities: manifest.entities,
           historySources: manifest.history_sources,
           downloadUrl: path => `${runtime.base}api/${path}`,
-          decisionDownloadUrl: id => `${runtime.base}api/decisions/${id}?download=1`,
           page: this.config.view,
           openTrip,
           api,

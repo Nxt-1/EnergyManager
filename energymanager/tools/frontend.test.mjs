@@ -1,4 +1,4 @@
-import {DiagnosticsPage} from '../src/energymanager/assets/diagnostics.js';
+import {DiagnosticsPage, calculationLabel} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -2432,6 +2432,41 @@ test('Diagnostics requires an explicit occurrence at repeated DST times and reje
   assert.deepEqual(DiagnosticsPage.prototype.range.call(page), {start: '2026-10-25T01:30:00.000Z', end: '2026-10-25T03:00:00.000Z'});
   controls.start.value = '2026-03-29T02:30';
   assert.equal(DiagnosticsPage.prototype.range.call(page), null);
+});
+
+test('Diagnostics only offers the accepted schedule and the open issue without reading the archive', () => {
+  const controls = new Map();
+  const page = Object.assign(Object.create(DiagnosticsPage.prototype), {
+    $: key => {
+      if (!controls.has(key)) controls.set(key, {removeAttribute(name) { delete this[name]; }});
+      return controls.get(key);
+    },
+    downloadUrl: path => '/ingress/synthetic/api/' + path,
+    poll() {},
+    api() { assert.fail('Unexpected history request'); }
+  });
+  const state = {policy: {timezone: 'Europe/Brussels'}, accepted: {id: 'plan+1', seconds: 4.12},
+    issues: [{kind: 'planning', last_at: '2026-10-25T01:00:00Z', reason: 'Rejected', decision_id: 'failed'}]};
+  page.setVisible(true, state);
+  assert.equal(page.$('schedule').href, '/ingress/synthetic/api/decisions/plan%2B1?download=1');
+  assert.equal(page.$('attempt').href, '/ingress/synthetic/api/decisions/failed?download=1');
+  assert.equal(page.$('failure').hidden, false);
+  assert.match(page.$('plan-time').textContent, /4\.1 s/);
+  page.setVisible(true, {...state, accepted: null, issues: []});
+  assert.equal(page.$('failure').hidden, true);
+  assert.equal(page.$('schedule').hidden, true);
+  assert.equal(page.$('schedule').href, undefined);
+});
+
+test('Calculation history distinguishes recorded outcomes from the current schedule', () => {
+  const label = (disposition, id = 'a') => calculationLabel({id, disposition}, 'a');
+  assert.equal(label('accepted'), 'Current schedule');
+  assert.equal(label('accepted', 'b'), 'Accepted');
+  assert.equal(label('adoption_candidate'), 'Candidate');
+  assert.equal(label('rejected'), 'Rejected');
+  assert.equal(label('rejected_stale'), 'Superseded');
+  assert.equal(label('expired_candidate'), 'Expired candidate');
+  assert.equal(label('unresolved'), 'Unresolved');
 });
 
 test('Diagnostics preserves exact captured boundaries and uses discovered ingress download paths', () => {

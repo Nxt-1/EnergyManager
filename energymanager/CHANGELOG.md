@@ -1,3 +1,8 @@
+## 6.0.7 - Schedule downloads in Diagnostics
+
+- Overview and Planning no longer show the generic plan explanation, session list or decision history. Select EV and ESS segments directly in Scheduled sessions. EV fault history remains on the EV page.
+- Download the current schedule or an open planning failure from Diagnostics. Recent calculations lists earlier schedules, candidates and attempts on request. JSON filenames include local recording time and UTC offset. The planning dataset ZIP remains available.
+
 ## 6.0.6 - Faster dashboard navigation
 
 - Home Assistant tabs reuse the current plan, recent graph history and daily totals. Recent data appears immediately while EnergyManager checks for updates. Settings, Diagnostics and other specialised views still load their own data on demand.

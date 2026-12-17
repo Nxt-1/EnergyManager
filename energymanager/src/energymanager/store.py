@@ -371,7 +371,7 @@ class Store:
             raise StorageUnavailable("Cannot confirm current activation") from exc
 
     def decision(self, identity: str, *, separate_connection: bool = False) -> dict[str, Any] | None:
-        statement = "SELECT digest,snapshot,result,disposition FROM decisions WHERE id=?"
+        statement = "SELECT digest,snapshot,result,disposition,at FROM decisions WHERE id=?"
         if separate_connection:
             with self.history(5.) as connection:
                 row = connection.execute(statement, (identity,)).fetchone()
@@ -388,4 +388,5 @@ class Store:
             "snapshot": json.loads(snapshot_text),
             "result": json.loads(read_archive(row[2])),
             "disposition": row[3],
+            "at": recorded_at(row[4]),
         }

@@ -6,6 +6,14 @@ Requirement: ARCH-030
 
 The shared browser Diagnostics view provides planning dataset coverage and export. Read [Persistence](PERSISTENCE.md) when changing the source or capture consistency, [Planning](PLANNING.md) for decisions, and [Frontend](FRONTEND.md) for shared presentation.
 
+## Schedule downloads
+
+Use the current accepted plan ID for **Download schedule JSON**, even when a later attempt failed. Show the planned start and calculation duration when available. With no accepted plan, show that explicitly and omit its link. Show any open planning failure and its evidence separately. Opening Diagnostics uses dashboard state for these actions without scanning the archive.
+
+**Recent calculations** requests the latest 30 recorded decisions on demand. Distinguish the current accepted schedule, earlier acceptances, candidates, rejections, superseded and expired attempts and other outcomes. Show the installation-local recording time, duration and recorded reason or status when available. Allow individual downloads and record inspection without displaying raw decision JSON.
+
+Download the original server response directly, including the input snapshot, digest, result, disposition and any saved strategic evidence. Keep the payload independent of display conversions. Name files by record type and local recording date, time and UTC offset. Keep household files private. These downloads are independent of dataset jobs.
+
 ## Workflow
 
 Opening the page or polling does not scan history. **Check available history** starts a cancellable coverage job. Show counts, time range, source size and missing/unsupported data. Provide separate coverage JSON. Select local start/end with explicit answers for DST ambiguity/gaps. Default to the latest available seven days clipped to known coverage. Support a valid contiguous span or all history and show resolved interval and duration. Date entry still depends on locale pending ARCH-031.

@@ -22,6 +22,7 @@ async def test_rejected_decision_lists_failure_and_downloads_complete_replay(tmp
               "reason": "Synthetic first stage timed out", "seconds": 12.0, "summary": {},
               "stages": [{"name": "required_reference", "feasible": False, "seconds": 12.0}]}
     store.record(snapshot, result, "rejected")
+    store.connection.execute("UPDATE decisions SET at='2026-10-25T01:15:40Z' WHERE id='synthetic-rejected'")
     application = Application(store, snapshot=snapshot)
     async with TestClient(TestServer(create_web(application))) as client:
         rows = await (await client.get("/api/decisions")).json()
@@ -32,9 +33,12 @@ async def test_rejected_decision_lists_failure_and_downloads_complete_replay(tmp
         assert "snapshot" not in row and "stages" not in row
         response = await client.get("/api/decisions/synthetic-rejected?download=1")
         assert response.status == 200
-        assert "attachment" in response.headers["Content-Disposition"]
+        assert response.headers["Content-Disposition"] == (
+            'attachment; filename="energymanager-attempt-2026-10-25-021540+0100.json"'
+        )
         assert response.headers["Cache-Control"] == "no-store"
         data = json.loads(await response.text())
+        assert data == await (await client.get("/api/decisions/synthetic-rejected")).json()
         assert data["result"] == result
         assert data["disposition"] == "rejected"
         assert hashlib.sha256(encode(data["snapshot"]).encode()).hexdigest() == data["digest"]
@@ -62,6 +66,7 @@ async def test_19_nonempty_ess_explanation_survives_restart_and_export(tmp_path,
     store.record(snapshot, dict(plan, id="stage", candidate_for=plan["id"]), "adoption_candidate")
     plan["activation"] = {"candidate_id": "stage", "request_id": request.identity}
     store.record(snapshot, plan, "accepted")
+    store.connection.execute("UPDATE decisions SET at='2026-10-25T00:15:40Z'")
     app = Application(store, snapshot=snapshot)
     app.engine.request = request
     inputs = dict(audit=search.best.audit, scope=search.scope, grants=(), peers=(row["comparison"],))
@@ -83,7 +88,11 @@ async def test_19_nonempty_ess_explanation_survives_restart_and_export(tmp_path,
         visible = next(r for r in summary["rows"] if "tariff_shift" in r["purposes"])
         assert visible["intervention"] == json_data(row["intervention"])
         assert "comparison" not in visible
+        candidate = await client.get("/api/decisions/stage?download=1")
+        assert 'energymanager-candidate-2026-10-25-021540+0200.json' in candidate.headers["Content-Disposition"]
+        assert (await candidate.json())["disposition"] == "adoption_candidate"
         response = await client.get("/api/decisions/accepted?download=1")
+        assert 'energymanager-schedule-2026-10-25-021540+0200.json' in response.headers["Content-Disposition"]
         assert response.status == 200
         data = await response.json()
         assert data["result"] == plan

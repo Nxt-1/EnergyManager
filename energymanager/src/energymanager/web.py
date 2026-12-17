@@ -10,6 +10,7 @@ from collections.abc import Callable
 from importlib.resources import files
 from typing import Any
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
@@ -480,15 +481,21 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(application.request_plan("manual", restart=True), status=202)
 
     async def decisions(request: web.Request) -> web.Response:
-        return web.json_response(await postgres_archive_read(application.store.decisions))
+        return web.json_response(await postgres_archive_read(application.store.decisions),
+                                 headers={"Cache-Control": "no-store"})
 
     async def decision(request: web.Request) -> web.Response:
         value = await postgres_archive_read(application.store.decision, request.match_info["id"])
         if value is None:
             raise web.HTTPNotFound()
         headers = {"Cache-Control": "no-store"}
+        recorded = value.pop("at")
         if request.query.get("download") == "1":
-            headers["Content-Disposition"] = 'attachment; filename="energymanager-decision.json"'
+            stamp = instant(recorded).astimezone(ZoneInfo(application.policy.timezone))
+            kind = {"accepted": "schedule", "adoption_candidate": "candidate",
+                    "expired_candidate": "candidate"}.get(value["disposition"], "attempt")
+            filename = f"energymanager-{kind}-{stamp:%Y-%m-%d-%H%M%S%z}.json"
+            headers["Content-Disposition"] = f'attachment; filename="{filename}"'
         details=application.store.get("v6.details."+request.match_info["id"])
         if details:
             value=dict(value,strategic=details)
