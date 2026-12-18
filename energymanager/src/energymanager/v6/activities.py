@@ -14,7 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..domain import encode
-from .assessment import Assessment, assess
+from .assessment import Assessment, assess, normal_ev_threshold
 from .authority import Grant, enforce, existing_ledger
 from .chronology import Order, Sources, Span, timeline
 from .evaluation import Verified, evaluate
@@ -162,6 +162,11 @@ def probe(
     deadline: float,
 ) -> Verified:
     model = Joint(req, order=Order(c.commands, c.starts), scope=scope, limits=limits, balanced=True)
+    # Fixed commands cannot retime a rounded stop. Preserve the assessed normal
+    # threshold through idle spans without narrowing justified higher stock.
+    normal = min(req.caps.ev_capacity_kwh, normal_ev_threshold(req))
+    for piece in model.pieces:
+        model.matrix.hi[piece.ev_stock] = max(model.matrix.hi[piece.ev_stock], normal)
     column = 3 if item.kind == "store" else 8
     cells = [
         p for p in model.pieces if item.start <= p.span.interval.start and p.span.interval.end <= item.end

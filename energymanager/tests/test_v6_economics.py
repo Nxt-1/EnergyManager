@@ -168,8 +168,8 @@ def test_16_18_keep_witness(monkeypatch, improve):
     assert improve or s.best == witness
 
 
-def scenario(kind):
-    a = setup(amount=0)
+def scenario(kind, stock=10.0):
+    a = setup(amount=0, stock=stock)
     # Two early quarters followed by a single demand quarter.
     a["caps"] = replace(
         a["caps"],
@@ -211,6 +211,39 @@ def scenario(kind):
         for s in a["series"]
     )
     return a
+
+
+@pytest.mark.parametrize("excess", [0.0, 5e-10, 1e-9, 1.01e-9])
+def test_fixed_ev_normal_boundary_in_ess_comparison(excess):
+    from energymanager.v6.activities import diagnose
+    from energymanager.v6.assessment import assess
+    from energymanager.v6.evaluation import evaluate
+    from energymanager.v6.joint import Joint
+    from energymanager.v6.service import Scope
+
+    # Generate a feasible dispatch, then replay its exact commands against a 10.5 kWh normal target.
+    a = scenario("store", stock=10.5 + excess - 0.207)
+    seed = Request.capture(**a)
+    order = endpoint(seed, {seed.start: (0, 0), seed.start + MIN: (1, 6)}, (), seed.end, 0.207)
+    fixed = evaluate(Joint(seed, order=order, balanced=True), monotonic() + 10).candidate
+    a["policy"] = replace(a["policy"], normal_soc_percent=17.5)
+    req = Request.capture(**a)
+    candidate = replace(fixed, original=req.digest, effective=req.digest)
+    scope = Scope.capture(req)
+    if excess > 1e-9:
+        with pytest.raises(Miss, match="Unjustified above-normal increment"):
+            assess(req, candidate, scope)
+        return
+
+    audit = assess(req, candidate, scope)
+    assert audit.ev == 10.5 + excess
+    report = diagnose(req, candidate, audit, scope, (), (), 1, monotonic() + 10)
+    assert report["status"] == "complete" and report["probes"] == 1
+    peer = report["rows"][0]["comparison"]
+    assert peer.candidate.commands == candidate.commands
+    assert peer.audit.ev == audit.ev
+    ordinary = Joint(req, order=order)
+    assert ordinary.matrix.hi[ordinary.pieces[-1].ev_stock] == 10.5
 
 
 def diagnostic(a, maximum=3, peers=()):

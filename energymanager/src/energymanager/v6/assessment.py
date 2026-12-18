@@ -60,6 +60,11 @@ def rating(req: Request, audit: Assessment, limits: dict[datetime, float]) -> Sc
     return score(audit.bill.score, audit.preferences, audit.charged, weighted)
 
 
+def normal_ev_threshold(req: Request) -> float:
+    """EV stock in kWh above which a charging increment needs justification."""
+    return req.caps.ev_capacity_kwh * req.policy.normal_soc_percent / 100 + 1e-9
+
+
 def assess(
     req: Request,
     candidate: Candidate,
@@ -107,7 +112,7 @@ def assess(
     withdrawals: dict[datetime, float] = defaultdict(float)
     for check in result.checkpoints:
         withdrawals[check.at] += check.withdrawal
-    normal = c.ev_capacity_kwh * p.normal_soc_percent / 100
+    normal = normal_ev_threshold(req)
     for s in result.segments:
         row = candidate.dispatch[s.dispatch_index]
         t = s.start
@@ -121,7 +126,7 @@ def assess(
                 continue
             raise Miss("Unknown EV stock")
         cumulative += h * s.ev_kw * c.ev_efficiency
-        if s.ev_kw and s.ev_end_before_drive > normal + 1e-9:
+        if s.ev_kw and s.ev_end_before_drive > normal:
             # Justification must still be live when the increment is delivered.
             for goal in result.checkpoints:
                 prior = sum(w for at, w in withdrawals.items() if at < goal.at)

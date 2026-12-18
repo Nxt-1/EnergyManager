@@ -1,3 +1,7 @@
+## 6.0.13 - ESS strategy comparisons
+
+- Fixed gaps in the battery strategy timeline caused by rounding when an EV charge ended at its normal target. The schedule and controller instructions stay unchanged.
+
 ## 6.0.12 - ESS strategy history
 
 - Overview and Planning show the battery strategy the controller requested, including peak protection and charging pauses. Missing or different meter readings no longer erase known intent. Check the Power viewer for actual delivery.
