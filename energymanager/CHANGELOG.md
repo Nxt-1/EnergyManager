@@ -1,3 +1,7 @@
+## 6.0.15 - Referee departure reminders
+
+- New outbound referee drives get a Google Calendar popup 15 minutes before departure. It moves with the drive. If you change or remove the reminder in Google Calendar, later syncs keep your choice. Existing drives, returns and manual drives stay unchanged.
+
 ## 6.0.14 - Planning failure diagnostics and faster history exports
 
 - Failed calculations now keep their reason and a downloadable attempt even when input capture fails. The dashboard shows which parts of the previous schedule remain active.

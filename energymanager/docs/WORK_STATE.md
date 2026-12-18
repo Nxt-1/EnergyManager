@@ -4,9 +4,11 @@ Scope, owners, authority and next actions only. See [Architecture](ARCHITECTURE.
 
 ## Release in progress
 
-**6.0.14** planning failure evidence and diagnostics performance. Authorized for direct main release on 6.0.13. See external `checkpoints/diagnostics-6014.md` for verification and publication status. The underlying calculation failure is a separate investigation.
+**6.0.15** [Outbound referee drive reminders](specifications/EV.md#trip-calendar-and-synchronization). Architecture `01a237f8-d517-7f90-944e-1e7e4485c08e` and **Implementation - Referee reminders** `01a28963-5fce-7cb3-8477-2cafd214e3e4` (local). User authorized direct release to main on 18 December 2026. See external `checkpoints/referee-reminder.md` for offline verification and publication status.
 
 ## Published baseline
+
+EnergyManager **6.0.14**, `e0e17521b9cfc81db20f59184be3ebeb22eacd2c`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50304121520). Verified linux/amd64 provenance at GHCR index `sha256:2d939fb09f549730a21846915b0209fbb3b19f8537f5adb0c6ea01a55d9cacdd`. The underlying calculation failure is a separate investigation. See external `checkpoints/diagnostics-6014.md`.
 
 EnergyManager **6.0.13**, `6242b651b3dea8a1e79154e8e7934d635e9798fc`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/commit/6242b651b3dea8a1e79154e8e7934d635e9798fc/checks). Verified linux/amd64 provenance at GHCR index `sha256:ef6eee9932cd90320e48683bf741de8ffeb30d8da04cae29f2fd34af9b5ce9b2`.
 

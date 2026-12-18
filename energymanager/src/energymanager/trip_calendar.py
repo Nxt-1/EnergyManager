@@ -684,6 +684,9 @@ class TripCalendar:
                 )
         for leg, drive, estimate in zip(("out", "back"), (outward, back), estimates, strict=True):
             identity = self.leg_id(key, leg)
+            # First export can follow several offline revisions. Existing drives never opt in.
+            if match["source"] == "referee" and leg == "out" and identity not in staged.state["trips"]:
+                staged.state.setdefault("pending_departure_reminders", {})[identity] = 15
             drive.update(
                 {
                     field: estimate[field]

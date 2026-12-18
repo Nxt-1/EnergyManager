@@ -260,6 +260,8 @@ class TripSync:
             # Advanced direct creations get a durable mapping, never a title/time heuristic.
             identity = sha256(f"google:{self.trips.state['binding']}:{provider_id}".encode()).hexdigest()[:32]
         old = self.trips.state["trips"].get(identity)
+        # A provider copy also settles an insert whose response was lost.
+        self.trips.state.get("pending_departure_reminders", {}).pop(identity, None)
         at = instant(event.get("updated", datetime.now(UTC).isoformat()))
         pending = identity in self.trips.state["pending"]
         published = self.published_drive(old) if old else None
@@ -524,6 +526,9 @@ class TripSync:
         assert published is not None
         event = google_event(published, metadata.get("body", {}).get("description", ""))
         event["id"] = provider_id
+        minutes = self.trips.state.get("pending_departure_reminders", {}).get(identity)
+        if not mapping and minutes is not None:
+            event["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": minutes}]}
         if cutoff and etag and metadata.get("body", {}).get("status") == "cancelled":
             event["status"] = "confirmed"
         if etag:
@@ -550,6 +555,7 @@ class TripSync:
         if not self.current(generation):
             return
         self.state["remote"][provider_id] = {"trip": identity, "etag": result["etag"], "body": result}
+        self.trips.state.get("pending_departure_reminders", {}).pop(identity, None)
         self.state["blocked"].pop(identity, None)
         self.save()
         self.trips.acknowledge(identity, trip["revision"])

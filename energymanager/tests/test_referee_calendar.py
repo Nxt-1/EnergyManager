@@ -91,6 +91,114 @@ def sync_client(owner, session, endpoint):
     return TripSync(owner.trips, GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3"))))
 
 
+class ReminderProvider(RefereeProvider):
+    def __init__(self):
+        super().__init__()
+        self.writes = []
+        self.interrupt = None
+
+    async def calendar(self, request):
+        if request.method not in ("POST", "PATCH"):
+            return await super().calendar(request)
+        assert request.match_info["calendar"] in ("synthetic-ev", "replacement-ev")
+        body = await request.json()
+        self.writes.append((request.method, body))
+        interrupt = self.interrupt if "reminders" in body else None
+        if interrupt:
+            self.interrupt = None
+            if interrupt == "before":
+                return web.Response(status=503)
+        result = await super().calendar(request)
+        return web.Response(status=503) if interrupt else result
+
+
+@pytest.mark.parametrize("interrupt", [None, "before", "after"])
+async def test_outbound_popup_survives_delayed_export_and_respects_google_edits(tmp_path, interrupt):
+    fake = ReminderProvider()
+    path = tmp_path / "synthetic-reminders.sqlite"
+    seed = {"key": "fixture", "start": "2026-10-24T12:00:00Z", "location": "SYNTHETIC arena", "title": "Cup"}
+    with closing(Store(path)) as store:
+        owner = application(store).trips
+        owner.enable()
+        owner.sources("referee", [seed], True)
+        await owner.refresh_routes()
+        match, = owner.data["matches"]
+        outward = owner.leg_id(match, "out")
+        # A manual drive with matching endpoints and timing must remain independent.
+        manual = owner.upsert(owner.trips.state["trips"][outward])
+        owner.sources("referee", [{**seed, "start": "2026-10-24T13:00:00Z"}], True)
+        await owner.refresh_routes()
+
+    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
+        with closing(Store(path)) as store:
+            owner = application(store).trips
+            sync = sync_client(owner, session, endpoint)
+            sync.connect("synthetic-ev", NOW)
+            fake.interrupt = interrupt
+            await sync.reconcile()
+            if interrupt:
+                assert outward in owner.trips.state["pending"]
+                await sync.reconcile()
+            key = "em" + outward
+            assert set(fake.events) == {key, "em" + owner.leg_id(match, "back"), "em" + manual["id"]}
+            popup = {"useDefault": False, "overrides": [{"method": "popup", "minutes": 15}]}
+            assert fake.events[key]["reminders"] == popup
+            assert instant(fake.events[key]["start"]["dateTime"]) == instant("2026-10-24T10:59:00Z")
+            assert sum(method == "POST" for method, _ in fake.writes) == 3 + (interrupt == "before")
+            assert not owner.trips.pending()
+
+            owner.sources("referee", [seed], True)
+            await owner.refresh_routes()
+            await sync.reconcile()
+            assert instant(fake.events[key]["start"]["dateTime"]) == instant("2026-10-24T09:59:00Z")
+            assert fake.events[key]["reminders"] == popup
+            for overrides in ([{"method": "popup", "minutes": 30}], []):
+                custom = {"useDefault": False, "overrides": overrides}
+                fake.events[key] = fake.stamp({**fake.events[key], "reminders": custom})
+                await sync.reconcile()
+                owner.match_action(match, "regenerate")
+                await owner.refresh_routes()
+                await sync.reconcile()
+                assert fake.events[key]["reminders"] == custom
+                assert not owner.trips.pending()
+            assert len(fake.events) == 3
+            assert sum(method == "PATCH" and body["id"] == key for method, body in fake.writes) == 3
+            for method, body in fake.writes:
+                if method == "POST" and body["id"] == key:
+                    assert body["reminders"] == popup
+                else:
+                    assert "reminders" not in body
+
+            # A calendar transfer inserts provider events for already published drives.
+            fake.events = {}
+            sync.connect("replacement-ev", NOW)
+            await sync.reconcile()
+            assert key in fake.events and "reminders" not in fake.events[key]
+
+
+async def test_existing_outbound_has_no_popup_even_on_first_export(tmp_path):
+    fake = ReminderProvider()
+    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
+        with closing(Store(tmp_path / "synthetic-legacy.sqlite")) as store:
+            owner = application(store).trips
+            owner.enable()
+            seed = {"key": "legacy", "start": "2026-10-24T12:00:00Z", "location": "Arena", "title": "Cup"}
+            owner.sources("referee", [seed], True)
+            match, = owner.data["matches"]
+            outward = owner.leg_id(match, "out")
+            owner.trips.edit({
+                "source": match, "title": "Drive to Arena", "mode": "routed", "timing": "arrive",
+                "origin": "Home", "destination": "Arena", "start": "2026-10-24T10:00:00Z",
+                "end": "2026-10-24T11:00:00Z",
+            }, NOW, identity=outward, actor="automatic", source_change=True)
+            await owner.refresh_routes()
+            sync = sync_client(owner, session, endpoint)
+            sync.connect("synthetic-ev", NOW)
+            await sync.reconcile()
+            assert "em" + outward in fake.events
+            assert all("reminders" not in body for _, body in fake.writes)
+
+
 @pytest.mark.asyncio
 async def test_background_and_explicit_referee_sync_keep_last_complete_sources(tmp_path, monkeypatch):
     fake = RefereeProvider()
