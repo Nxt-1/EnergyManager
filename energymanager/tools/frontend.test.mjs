@@ -2651,3 +2651,28 @@ test('ESS strategy changes bridge the archive cache without extending expiry or 
   assert.match(essDetail(state, {}, segments[3]), /incomplete or missing/);
   assert.match(essLane(segments, 'UTC', String), /aria-label="Peak protection/);
 });
+
+
+test('A later input refresh keeps the failed attempt and shows remaining authority', () => {
+  const state = {accepted: {id: 'synthetic'}, planning_failure: {reason: 'Missing forecast'},
+    plan_authority: {ev: false, ess: true}, status: 'inputs_ready', error: null, issues: []};
+  const failure = planningActivityModel({state: 'error'}, state);
+  assert.match(failure.detail, /Missing forecast.*active for ESS/);
+  assert.equal(diagnosticsAttention(state), 'error');
+  assert.match(planningActivityModel({state: 'calculating'}, state).detail, /Missing forecast/);
+  state.plan_authority.ess = false;
+  assert.match(planningActivityModel({state: 'error'}, state).detail, /inactive/);
+  state.accepted = null;
+  assert.match(planningActivityModel({state: 'error'}, state).detail, /No previous schedule/);
+});
+
+test('Loading available dates preserves a period edited before the query returned', async () => {
+  const page = {edited: true, $: () => ({}), stamp: value => value,
+    api: async path => {
+      assert.equal(path, 'diagnostics/dates');
+      return {first: '2026-12-01T05:30:00Z', last: '2026-12-18T07:00:00Z'};
+    },
+    setRange() { assert.fail('Overwrote period'); }};
+  await DiagnosticsPage.prototype.loadDates.call(page);
+  assert.ok(page.dates.first);
+});

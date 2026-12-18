@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import sqlite3
 from hashlib import sha256
 import aiohttp
 from dataclasses import replace
@@ -13,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from . import __version__
+from .diagnostics import safe_content
 from .control import Actuator, Command, FakeActuator, FastControl, GuardedActuator, required_ev_open
 from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, Policy, Snapshot, daily_goals, instant, json_data
@@ -118,6 +120,7 @@ class Application:
         self.active_calculation: asyncio.Task[dict[str, Any]] | None = None
         self.calculating_revision: int | None = None
         self.planning_request_id = uuid4().hex
+        self.planning_failure: dict[str, Any] | None = store.get("planning_failure")
         self.planning_activity: dict[str, Any] = {"state": "idle", "request_id": self.planning_request_id}
         self.planning: asyncio.Task[None] | None = None
         self.control_task: asyncio.Task[None] | None = None
@@ -603,6 +606,52 @@ class Application:
     def finish_planning(self, state: str) -> None:
         self.planning_activity.update(state=state, finished_at=self.now())
 
+    def record_failure(
+        self, snapshot: Snapshot | None, status: str, reason: str, *,
+        error: Exception | None = None, result: dict[str, Any] | None = None,
+        disposition: str = "failed",
+    ) -> dict[str, Any]:
+        """Retain the terminal cause independently of sensor health and the retry incident."""
+        activity = self.planning_activity
+        end = activity.get("finished_at") or self.now()
+        start = activity.get("started_at") or end
+        message = reason or (type(error).__name__ if error else status)
+        if not safe_content(message):
+            message = "Sensitive error details withheld"
+        attempt = dict(result or {})
+        attempt.setdefault("id", uuid4().hex)
+        attempt.setdefault("valid", False)
+        attempt.setdefault("status", status)
+        attempt.setdefault("seconds", (end - start).total_seconds())
+        if attempt.get("request_id") and attempt["request_id"] != self.planning_request_id:
+            attempt["returned_request_id"] = attempt["request_id"]
+        attempt.update(reason=message, failure_status=status, request_id=self.planning_request_id,
+                       stage=activity.get("stage", "inputs"), requested_at=activity.get("requested_at"),
+                       started_at=start, finished_at=end, budget_seconds=activity.get("budget_seconds"),
+                       exception_type=type(error).__name__ if error else None,
+                       previous_plan_id=(self.accepted or {}).get("id"))
+        if snapshot is None:
+            attempt["available_inputs"] = dict(observation=self.observation, policy=self.policy,
+                                               capabilities=self.snapshot.capabilities, goals=self.goals,
+                                               revision=self.revision, forecast_id=(self.forecast_data or {}).get("revision"))
+        elif "input_digest" not in attempt:
+            attempt["input_digest"] = snapshot.digest
+        failure = dict(reason=message, status=status, stage=attempt["stage"], last_at=end.isoformat(),
+                       exception_type=attempt["exception_type"],
+                       request_id=self.planning_request_id, decision_id=None)
+        self.planning_failure = failure
+        try:
+            self.store.record(snapshot, attempt, disposition)
+            failure["decision_id"] = attempt["id"]
+            self.store.put("planning_failure", failure)
+            self.store.event("planning_failure", failure)
+        except (StorageUnavailable, sqlite3.Error) as exc:
+            self.error = f"Unable to save planning failure evidence ({type(exc).__name__})"
+            if disposition in ("rejected", "expired") or result is not None:
+                self.status = "storage_unavailable"
+                self.requested.set()
+        return attempt
+
     async def calculate_plan(self, snapshot: Snapshot, request_id: str, deadline: float) -> dict[str, Any]:
         def progress(stage: str) -> None:
             if request_id == self.planning_request_id:
@@ -668,12 +717,14 @@ class Application:
             except StorageUnavailable as exc:
                 self.status, self.error = "storage_unavailable", str(exc)
                 self.finish_planning("error")
+                self.record_failure(None, self.status, str(exc), error=exc)
                 self.requested.set()
                 await asyncio.sleep(5)
                 continue
-            except (ValueError, KeyError) as exc:
+            except (ValueError, KeyError, TypeError) as exc:
                 self.status, self.error = "inputs_unavailable", str(exc)
                 self.finish_planning("error")
+                self.record_failure(None, "snapshot_error", str(exc), error=exc)
                 self.store.event("snapshot_error", {"reason": self.error})
                 await self.planning_retry_failed(self.error)
                 continue
@@ -681,12 +732,13 @@ class Application:
             try:
                 result = await self.run_calculation(snapshot, deadline)
             except PlanningOverrun as exc:
-                await self.planning_overrun(snapshot, str(exc))
+                await self.planning_overrun(snapshot, str(exc), error=exc)
                 continue
             except WorkerExited as exc:
                 self.status, self.error = "solver_error", str(exc)
                 self.finish_planning("error")
                 await self.archive_checked_candidate(snapshot, "interrupted_candidate")
+                self.record_failure(snapshot, "worker_restarted", str(exc), error=exc)
                 self.store.event("worker_restarted", {"reason": str(exc)})
                 await self.planning_retry_failed(self.error)
                 await asyncio.sleep(1)
@@ -697,6 +749,7 @@ class Application:
                 self.status, self.error = "solver_error", str(exc)
                 self.finish_planning("error")
                 await self.archive_checked_candidate(snapshot, "interrupted_candidate")
+                self.record_failure(snapshot, "solver_error", str(exc), error=exc)
                 self.store.event("solver_error", {"type": type(exc).__name__, "reason": str(exc)})
                 await self.planning_retry_failed(self.error)
                 continue
@@ -712,19 +765,30 @@ class Application:
                     self.request_plan("superseded")
                 continue
             if result.get("request_id")!=request_id:
-                await self.record_decision(snapshot,result,"rejected_stale")
-                await self.reject_plan(result,["Different planning request"])
+                self.finish_planning("error")
+                failed = self.record_failure(snapshot, "rejected_stale", "Different planning request",
+                                             result=result, disposition="rejected_stale")
+                await self.reject_plan(failed,["Different planning request"])
                 continue
             if not result.get("valid"):
                 self.status=result["status"]
                 self.finish_planning(self.status)
-                if await self.record_decision(snapshot,result,self.status):
-                    if request_id==self.planning_request_id:
-                        await self.publish_choices(snapshot,result)
-                        await self.planning_retry_failed(self.status)
+                if self.status in ("review", "conflict", "refused"):
+                    recorded = await self.record_decision(snapshot, result, self.status)
+                else:
+                    self.record_failure(snapshot, self.status, result.get("reason") or self.status,
+                                        result=result, disposition=self.status)
+                    recorded = bool(self.planning_failure and self.planning_failure["decision_id"])
+                    if self.status == "storage_unavailable":
+                        await asyncio.sleep(5)
+                        continue
+                if recorded and request_id == self.planning_request_id:
+                    await self.publish_choices(snapshot,result)
+                    await self.planning_retry_failed(self.status)
                 continue
             self.planning_activity.update(state="checking", stage="validation")
             effective = snapshot
+            validation_error = None
             try:
                 if result.get("valid"):
                     await asyncio.to_thread(check_execution_context, snapshot,effective,result)
@@ -734,6 +798,7 @@ class Application:
                 else:
                     errors = [result.get("reason", "No incumbent")]
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                validation_error = exc
                 errors = [str(exc)]
             if monotonic() >= deadline:
                 await self.planning_overrun(snapshot, "Planning request expired during admission", result)
@@ -741,9 +806,12 @@ class Application:
             if errors:
                 await self.archive_checked_candidate(snapshot, "rejected_request_candidate")
                 result["publication_errors"] = errors
-                if not await self.record_decision(snapshot, result, "rejected"):
-                    continue
                 self.finish_planning("error")
+                self.record_failure(snapshot, "publication_rejected", errors[0], error=validation_error,
+                                    result=result, disposition="rejected")
+                if self.status == "storage_unavailable":
+                    await asyncio.sleep(5)
+                    continue
                 self.status, self.error = (
                     "publication_rejected" if result.get("valid") else result["status"],
                     errors[0],
@@ -866,6 +934,7 @@ class Application:
         except StorageUnavailable as exc:
             self.status, self.error = "storage_unavailable", str(exc)
             self.finish_planning("error")
+            self.record_failure(snapshot, self.status, str(exc), error=exc)
             self.request_plan("adoption_storage_unavailable")
             await asyncio.sleep(5)
             return False
@@ -887,7 +956,10 @@ class Application:
             await self.planning_overrun(snapshot, "Planning request expired during final admission validation")
             return False
         if errors:
-            await self.reject_plan(candidate,errors)
+            self.finish_planning("error")
+            failure = self.record_failure(snapshot, "publication_rejected", errors[0], disposition="rejected",
+                                          result=dict(candidate, id=uuid4().hex, publication_errors=errors))
+            await self.reject_plan(failure,errors)
             return False
         if not current():
             self.request_plan("acceptance_authority_changed")
@@ -914,6 +986,8 @@ class Application:
             await self.planning_overrun(snapshot, "Planning request expired before durable activation")
             return False
         if not activated or not current():
+            if not activated and current():
+                self.record_failure(snapshot, "activation_unconfirmed", "Schedule activation could not be confirmed")
             self.request_plan("activation_unconfirmed")
             return False
         if admitted.get("execution_admission"):
@@ -939,7 +1013,10 @@ class Application:
                 self.store.event("activation_withheld",dict(id=admitted["id"],at=now,errors=errors))
                 self.ev_valid=self.ess_valid=self.conditional_valid=False
                 self.control_changed.set()
-                await self.reject_plan(admitted,errors)
+                self.finish_planning("error")
+                failure = self.record_failure(snapshot, "publication_rejected", errors[0], disposition="rejected",
+                                              result=dict(admitted, id=uuid4().hex, publication_errors=errors))
+                await self.reject_plan(failure,errors)
                 return False
             self.live_residual = (admitted["id"],proof) if proof else None
         result.update(admitted)
@@ -949,16 +1026,18 @@ class Application:
         if not writer.cancelled() and (error := writer.exception()) is not None:
             writer.get_loop().call_exception_handler({"message": "Checked decision archive failed", "exception": error})
 
-    async def planning_overrun(self, snapshot: Snapshot, reason: str, result: dict[str, Any] | None = None) -> None:
+    async def planning_overrun(
+        self, snapshot: Snapshot, reason: str, result: dict[str, Any] | None = None, *,
+        error: Exception | None = None,
+    ) -> None:
         self.status, self.error = "planning_overrun", reason
         self.finish_planning("unresolved")
         self.store.event("planning_overrun", {"reason": reason, "snapshot_id": snapshot.id,
                                              "request_id": self.planning_request_id,
                                              "budget_seconds": snapshot.policy.planning_budget_seconds})
-        if result is not None:
-            await self.record_decision(snapshot, result, "expired")
-        else:
+        if result is None:
             await self.archive_checked_candidate(snapshot, "expired_candidate")
+        self.record_failure(snapshot, "planning_overrun", reason, error=error, result=result, disposition="expired")
         await self.planning_retry_failed(reason)
 
     async def archive_checked_candidate(self, snapshot: Snapshot, disposition: str) -> None:
@@ -976,13 +1055,16 @@ class Application:
         except StorageUnavailable as exc:
             self.status, self.error = "storage_unavailable", str(exc)
             self.finish_planning("error")
+            self.record_failure(snapshot, self.status, str(exc), error=exc)
             self.requested.set()
             await asyncio.sleep(5)
             return False
         return True
 
     def resolve_planning_issue(self, decision_id: str) -> None:
-        if self.store.get("planning_issue"):
+        if self.planning_failure or self.store.get("planning_issue"):
+            self.planning_failure = None
+            self.store.put("planning_failure", None)
             self.store.event("planning_recovered", {"decision_id": decision_id, "at": self.now()})
             self.store.put("planning_issue", None)
 
@@ -1815,6 +1897,7 @@ class Application:
             "daily_estimate": self.daily_estimates.view(now),
             "status": self.status,
             "planning_activity": json_data(activity),
+            "planning_failure": self.planning_failure,
             "plan_accepted_at": self.plan_accepted_at,
             "error": self.error or self.store.archive_error,
             "revision": self.revision,

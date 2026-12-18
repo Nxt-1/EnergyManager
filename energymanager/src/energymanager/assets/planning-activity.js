@@ -11,6 +11,18 @@ function stageLabel(stage = '') {
   return 'Preparing';
 }
 
+export function previousPlanStatus(state) {
+  const plan = state.accepted, authority = state.plan_authority;
+  if (!plan) return 'No previous schedule available';
+  if (state.plan_recovery?.state === 'incompatible' || state.plan_recovery?.state === 'waiting' ||
+      Date.parse(plan.intervals?.at(-1)?.end) <= Date.parse(state.now)) return 'Previous schedule inactive';
+  if (!authority) return 'Previous schedule authority unknown';
+  const devices = [authority.ev && 'EV', authority.ess && 'ESS'].filter(Boolean);
+  if (!devices.length) return 'Previous schedule inactive';
+  const status = 'Previous schedule active for ' + devices.join(' and ');
+  return state.control_enabled === false ? status + ' (hardware control off)' : status;
+}
+
 export function planningActivityModel(activity = {}, state = {}) {
   const {accepted: plan, plan_recovery: recovery, plan_authority: authority} = state;
   const busy = activeStates.has(activity.state);
@@ -21,18 +33,21 @@ export function planningActivityModel(activity = {}, state = {}) {
     hour: '2-digit', minute: '2-digit', second: '2-digit'
   }) : '';
   const previous = accepted ? `Previous plan accepted at ${accepted}` : '';
+  const saved = state.planning_failure;
+  const reason = saved?.reason || state.issues?.find(item => item.kind === 'planning')?.reason;
+  const details = [reason || state.error, previousPlanStatus(state), previous].filter(Boolean).join(' · ');
   if (busy) {
     const label = {requested: 'Starting', restarting: 'Restarting', checking: 'Validating'}[activity.state]
       || stageLabel(activity.stage);
-    return {busy, tone: 'busy', label, elapsed: activity.started_at ? timer : '', detail: previous};
+    return {busy, tone: 'busy', label, elapsed: activity.started_at ? timer : '', detail: reason ? details : previous};
   }
   const issue = state.issues?.find(item => item.kind === 'planning');
   const failure = {error: 'Calculation failed',
-    unresolved: state.status === 'planning_overrun' ? 'Planning time limit reached' : 'No verified plan found',
+    unresolved: (saved?.status || state.status) === 'planning_overrun' ? 'Planning time limit reached' : 'No verified plan found',
     cutoff: 'Planning time limit reached', expired: 'Calculation expired', conflict: 'Conflicting requirements'
   }[activity.state];
-  if (failure || issue || (activity.finished_at && activity.state !== 'ready')) {
-    return {tone: 'error', label: failure || 'Plan update failed', detail: issue?.reason || state.error || previous};
+  if (failure || issue || saved || (activity.finished_at && activity.state !== 'ready')) {
+    return {tone: 'error', label: failure || 'Plan update failed', detail: details};
   }
   if (activity.state === 'waiting' || recovery?.state === 'waiting' ||
       (!plan && (!state.status || state.status === 'starting'))) {

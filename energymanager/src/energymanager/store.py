@@ -91,6 +91,9 @@ class Store:
             CREATE TABLE IF NOT EXISTS load_samples (at REAL PRIMARY KEY, power_w REAL NOT NULL);
             CREATE INDEX IF NOT EXISTS measurement_time ON events
                 (julianday(json_extract(body,'$.at')), sequence) WHERE kind='measurement';
+            CREATE INDEX IF NOT EXISTS observed_time ON events
+                (julianday(CASE WHEN json_valid(body) THEN json_extract(body,'$.at') END), sequence) WHERE kind='observed';
+            CREATE INDEX IF NOT EXISTS decision_time ON decisions (julianday(at), id);
             CREATE INDEX IF NOT EXISTS event_time ON events (julianday(at), sequence);
             CREATE TABLE IF NOT EXISTS appliance_recordings (
                 id TEXT PRIMARY KEY, mode TEXT NOT NULL, status TEXT NOT NULL, body TEXT NOT NULL);
@@ -253,7 +256,10 @@ class Store:
         self, connection: StoreConnection, snapshot: Any, result: dict[str, Any], disposition: str,
         require_authority: Callable[[], None] | None = None,
     ) -> None:
-        evidence = (result["id"], datetime.now(UTC).isoformat(), disposition, snapshot.digest,
+        if snapshot is None and disposition != "failed":
+            raise ValueError("Only a failed attempt may lack a snapshot")
+        digest = snapshot.digest if snapshot is not None else sha256(b"null").hexdigest()
+        evidence = (result["id"], datetime.now(UTC).isoformat(), disposition, digest,
                     archive_json(snapshot), archive_json(result))
         accepted = encode(result) if disposition == "accepted" else None
         if require_authority:

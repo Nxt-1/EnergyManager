@@ -349,3 +349,101 @@ def test_boundary_decision_uses_full_timestamp_precision(tmp_path):
     assert job['coverage']['boundary']['accepted_decision'] == 'before'
     assert job['coverage']['boundary']['accepted_decision_included']
     manager.executor.shutdown()
+
+
+@pytest.mark.parametrize('before_solver', [True, False])
+async def test_failed_attempt_persists_after_inputs_recover_and_downloads(tmp_path, monkeypatch, before_solver):
+    from unittest.mock import AsyncMock
+
+    store = Store(tmp_path / 'synthetic.sqlite')
+    snapshot = tiny()
+    app = Application(store, snapshot=snapshot)
+    request = app.request_plan('synthetic')['planning_activity']
+    reason = 'SYNTHETIC missing forecast' if before_solver else 'SYNTHETIC solver exception'
+
+    def fail_inputs():
+        raise ValueError(reason)
+
+    async def fail_solver(*args):
+        app.planning_activity['stage'] = 'LP2'
+        raise RuntimeError(reason)
+
+    async def stop(*args):
+        app.shutdown = True
+
+    monkeypatch.setattr(app, 'build_snapshot', fail_inputs if before_solver else lambda: snapshot)
+    monkeypatch.setattr(app, 'run_calculation', fail_solver)
+    monkeypatch.setattr(app, 'planning_retry_failed', stop)
+    await asyncio.wait_for(app.planning_loop(), 2)
+    app.status, app.error = 'inputs_ready', None
+    failure = app.state()['planning_failure']
+    assert failure['reason'] == reason and failure['request_id'] == request['request_id']
+    assert not store.get('planning_issue')
+    identity = failure['decision_id']
+    restored = Application(store, snapshot=snapshot)
+    assert restored.state()['planning_failure'] == failure
+    restored.start = restored.close = AsyncMock()
+    async with TestClient(TestServer(create_web(restored))) as client:
+        rows = await (await client.get('/api/decisions')).json()
+        assert rows[0]['id'] == identity and rows[0]['reason'] == reason and rows[0]['disposition'] == 'failed'
+        response = await client.get(f'/api/decisions/{identity}?download=1')
+        assert 'energymanager-attempt-' in response.headers['Content-Disposition']
+        record = await response.json()
+        result = record['result']
+        assert result['requested_at'] and result['started_at'] and result['finished_at']
+        assert result['stage'] == ('inputs' if before_solver else 'LP2')
+        assert result['exception_type'] == ('ValueError' if before_solver else 'RuntimeError')
+        if before_solver:
+            assert record['snapshot'] is None and result['available_inputs']['observation']['ev_kwh'] == snapshot.observation.ev_kwh
+        else:
+            assert record['digest'] == snapshot.digest and record['snapshot']['id'] == snapshot.id
+        assert (await (await client.get('/api/diagnostics/dates')).json())['first']
+        trace = await client.get('/api/diagnostics/recent')
+        assert trace.headers['Cache-Control'] == 'no-store'
+        assert 'attachment' in trace.headers['Content-Disposition']
+        events = (await trace.json())['events']
+        assert any(row['body'].get('decision_id') == identity for row in events)
+        assert (await (await client.get('/api/diagnostics')).json())['job'] is None
+        restored.resolve_planning_issue('synthetic-replacement')
+        assert restored.state()['planning_failure'] is None and store.get('planning_failure') is None
+        assert store.decision(identity) == {**record, 'at': rows[0]['at']}
+    store.close()
+
+
+def test_recent_diagnostics_exact_window_allowlist_and_sensitive_omissions(tmp_path, monkeypatch):
+    store = Store(tmp_path / 'synthetic.sqlite')
+    manager = Diagnostics(store, 'UTC')
+    store.connection.executemany('INSERT INTO events(at,kind,body) VALUES (?,?,?)', [
+        ('2026-10-23T00:29:59.999999Z', 'input_error', '{"reason":"too old"}'),
+        ('2026-10-23T00:30:00Z', 'snapshot_error', '{"reason":"SYNTHETIC","unknown":"private"}'),
+        ('2026-10-23T00:45:00Z', 'solver_error', '{"reason":"Bearer secret"}'),
+        ('2026-10-23T00:46:00Z', 'notification_queued', '{"message":"private"}'),
+        ('2026-10-23T00:59:59.999999Z', 'planning_requested', '{"budget_seconds":240}'),
+        ('2026-10-23T01:00:00Z', 'input_error', '{"reason":"outside"}'),
+    ])
+    store.connection.commit()
+    monkeypatch.setattr(time, 'time', lambda: datetime(2026, 10, 23, 1, tzinfo=UTC).timestamp())
+    trace = json.loads(manager.recent())
+    assert trace['omitted'] == 1
+    assert [row['body'] for row in trace['events']] == [{'reason': 'SYNTHETIC'}, {'budget_seconds': 240}]
+    store.close()
+
+
+def test_short_export_reads_only_period_and_context(tmp_path):
+    store = Store(tmp_path / 'synthetic.sqlite')
+    store.connection.executemany("INSERT INTO events(at,kind,body) VALUES (?,'measurement',?)",
+                                 [('2026-01-01T10:00:00Z', '{"at":"2026-01-01T10:00:00Z"}')] * 5000)
+    store.connection.execute("INSERT INTO events(at,kind,body) VALUES (?,?,?)",
+                             ('2026-01-02T03:00:00Z', 'measurement', '{"at":"2026-01-02T03:00:00Z"}'))
+    store.connection.execute("INSERT INTO events(at,kind,body) VALUES (?,?,?)",
+                             ('2026-01-03T03:00:00Z', 'observed', '{"at":"2026-01-02T04:00:00Z"}'))
+    store.connection.commit()
+    manager = Diagnostics(store, 'UTC')
+    manager.initialize()
+    manager.start('dataset', {'start': '2026-01-02T04:00:00Z', 'end': '2026-01-02T04:01:00Z'})
+    job = wait(manager)
+    assert job['state'] == 'ready', job
+    assert job['records'] == 2 and job['coverage']['selected_records'] == 1
+    assert job['coverage']['boundary']['latest_context_sequences'] == {'measurement': 5001}
+    manager.executor.shutdown()
+    store.close()

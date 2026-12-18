@@ -61,6 +61,8 @@ def main() -> None:
     if args.fixture:
         payload = json.loads(args.fixture.read_text(encoding="utf-8"))
         data = payload.get("snapshot", payload)
+        if data is None:
+            parser.error("This attempt failed before a replayable snapshot was available")
         expected = payload.get("digest") or payload.get("result", {}).get("input_digest")
         if expected and sha256(encode(data).encode()).hexdigest() != expected:
             parser.error("Frozen decision input checksum mismatch")

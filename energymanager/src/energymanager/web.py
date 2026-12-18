@@ -147,6 +147,19 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
     async def diagnostics_status(request: web.Request) -> web.Response:
         return web.json_response(diagnostics.status(), headers={"Cache-Control": "no-store"})
 
+    async def diagnostics_dates(request: web.Request) -> web.Response:
+        async with archive_readers:
+            dates = await asyncio.to_thread(diagnostics.available)
+        return web.json_response(dates, headers={"Cache-Control": "no-store"})
+
+    async def diagnostics_recent(request: web.Request) -> web.Response:
+        async with archive_readers:
+            payload = await asyncio.to_thread(diagnostics.recent)
+        return web.Response(body=payload, content_type="application/json", headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": 'attachment; filename="energymanager-recent-diagnostics.json"',
+        })
+
     async def diagnostics_start(request: web.Request) -> web.Response:
         body = await request.json()
         if not isinstance(body, dict):
@@ -632,6 +645,8 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             web.get("/api/profile-recordings/{id}", recording),
             web.post("/api/profile-recordings/{id}/{action}", recording),
             web.get("/api/diagnostics", diagnostics_status),
+            web.get("/api/diagnostics/dates", diagnostics_dates),
+            web.get("/api/diagnostics/recent", diagnostics_recent),
             web.post("/api/diagnostics/{kind}", diagnostics_start),
             web.post("/api/diagnostics/{id}/{action}", diagnostics_action),
             web.get("/api/diagnostics/{id}/download/{member}", diagnostics_download),

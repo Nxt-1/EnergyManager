@@ -2,7 +2,13 @@
 
 Scope, owners, authority and next actions only. See [Architecture](ARCHITECTURE.md) for contracts and [Verification](VERIFICATION.md) for retained evidence. Chat identifiers use host `local`. Verify the current chat before coordinating under the [runbook](RUNBOOK.md#task-specific-implementation-chats).
 
+## Release in progress
+
+**6.0.14** planning failure evidence and diagnostics performance. Authorized for direct main release on 6.0.13. See external `checkpoints/diagnostics-6014.md` for verification and publication status. The underlying calculation failure is a separate investigation.
+
 ## Published baseline
+
+EnergyManager **6.0.13**, `6242b651b3dea8a1e79154e8e7934d635e9798fc`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/commit/6242b651b3dea8a1e79154e8e7934d635e9798fc/checks). Verified linux/amd64 provenance at GHCR index `sha256:ef6eee9932cd90320e48683bf741de8ffeb30d8da04cae29f2fd34af9b5ce9b2`.
 
 EnergyManager **6.0.12**, `6e56fb1b95f8bcc0aa13455c956dde273843007e`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50083748133). Verified linux/amd64 provenance at GHCR index `sha256:b73685286bcdf66b81efb6c179f9d3332b6ec9ff977459581112212437aac0ae`.
 

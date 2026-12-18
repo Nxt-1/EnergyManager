@@ -12,6 +12,7 @@ import time
 import uuid
 import zlib
 from collections import Counter
+from collections.abc import Generator, Iterator
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
@@ -77,6 +78,8 @@ for _kind in ('invalidation', 'planning_requested', 'planning_cancelled', 'plann
         'replacing_active', 'attempts', 'last_at', 'kind', 'title', 'text',
         'reboot_allowed', 'charger', 'attempted_at', 'command', 'observation', 'recovery_charger'}
 
+EVENT_FIELDS['activation_withheld'] = {'id', 'at', 'errors'}
+EVENT_FIELDS['planning_failure'] = {'exception_type', 'reason', 'request_id', 'stage', 'status', 'last_at', 'decision_id'}
 EVENT_FIELDS['planning_requested'].add('budget_seconds')
 EVENT_FIELDS['planning_cancelled'].add('replacement_request_id')
 
@@ -154,6 +157,110 @@ def supported_snapshot(value: Any) -> bool:
     return True
 
 
+class History:
+    """Use the archive's time indexes, then compare original instants at SQLite rounding boundaries."""
+
+    def __init__(self, connection: Any, postgres: bool) -> None:
+        self.connection = connection
+        self.postgres = postgres
+        self.recorded = "at" if postgres else "julianday(at)"
+        self.observed = {
+            "measurement": "observed_at" if postgres else "julianday(json_extract(body,'$.at'))",
+            "observed": ("CASE WHEN kind='observed' THEN (body::jsonb->>'at')::timestamptz END"
+                         if postgres else "julianday(CASE WHEN json_valid(body) THEN json_extract(body,'$.at') END)"),
+        }
+
+    def rows(self, sql: str, args: tuple[Any, ...] = ()) -> Generator[Any]:
+        if self.postgres:
+            with self.connection.stream(sql, args, mapping=True) as cursor:
+                yield from cursor
+        else:
+            with closing(self.connection.execute(sql, args)) as cursor:
+                yield from cursor
+
+    def bound(self, value: float, side: int) -> Any:
+        if self.postgres:
+            return datetime.fromtimestamp(value, UTC)
+        return (value + side * .002) / 86400 + 2440587.5
+
+    def span(self, start: float, end: float) -> tuple[Any, Any]:
+        return self.bound(start, -1), self.bound(end, 1)
+
+    def dates(self) -> dict[str, Any]:
+        edges: list[float] = []
+        sources = [('events', self.recorded, ''), ('decisions', self.recorded, ''),
+                   ('load_samples', 'at', ''), ('background_samples', 'at', '')]
+        sources.extend(('events', expr, f"kind='{kind}' AND ") for kind, expr in self.observed.items())
+        for table, expr, where in sources:
+            for direction in ('ASC', 'DESC'):
+                prefix = f"FROM {table} WHERE {where}{expr} IS NOT NULL"
+                sql = f"SELECT {expr} {prefix} ORDER BY {expr} {direction} LIMIT 1"
+                row = self.connection.execute(sql).fetchone()
+                if not row:
+                    continue
+                if not self.postgres and expr != 'at':
+                    # SQLite indexes round to milliseconds. Resolve ties on the original UTC instants.
+                    field = "json_extract(body,'$.at')" if where else "at"
+                    for item in self.connection.execute(f"SELECT {field} {prefix} AND {expr}=?", (row[0],)):
+                        if (at := timestamp(item[0])) is not None:
+                            edges.append(at)
+                elif (at := timestamp(row[0])) is not None:
+                    edges.append(at)
+        return dict(first=iso(min(edges)) if edges else None, last=iso(max(edges)) if edges else None)
+
+    def events(self, start: float | None, end: float | None) -> Iterator[Any]:
+        if start is None or end is None:
+            yield from self.rows("SELECT sequence,at,kind,body FROM events ORDER BY sequence")
+            return
+        parts = [f"SELECT sequence FROM events WHERE {self.recorded}>=? AND {self.recorded}<?"]
+        for kind, expr in self.observed.items():
+            parts.append(f"SELECT sequence FROM events WHERE kind='{kind}' AND {expr}>=? AND {expr}<?")
+        # Union only keys. A late observation selected on both clocks is emitted once.
+        yield from self.rows("SELECT sequence,at,kind,body FROM events WHERE sequence IN (" +
+                             " UNION ".join(parts) + ") ORDER BY sequence", self.span(start, end) * len(parts))
+
+    def predecessor(self, start: float, kind: str) -> tuple[float, Any] | None:
+        if kind == 'accepted':
+            expr = self.recorded
+            sql = "SELECT id,at FROM decisions WHERE disposition='accepted'"
+        else:
+            expr = self.observed[kind]
+            sql = f"SELECT sequence,at,body FROM events WHERE kind='{kind}'"
+        sql += f" AND {expr}<? ORDER BY {expr} DESC"
+        best: tuple[float, Any] | None = None
+        with closing(self.rows(sql, (self.bound(start, 1),))) as rows:
+            for row in rows:
+                when = timestamp(row['at'])
+                if when is None or when >= start:
+                    continue
+                if kind == 'accepted':
+                    candidate = (when, row['id'])
+                else:
+                    try:
+                        observed = timestamp(json.loads(row['body'])['at'])
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    if observed is None or observed >= start:
+                        continue
+                    candidate = (observed, row['sequence'])
+                if best and candidate[0] < best[0] - .002:
+                    break
+                if not best or candidate > best:
+                    best = candidate
+        return best
+
+    def context(self, start: float, baseline: float | None, sequences: list[int]) -> Iterator[Any]:
+        clause = f"{self.recorded}<? AND kind NOT IN ('measurement','observed')"
+        args = [self.bound(start, 1)]
+        if baseline is not None:
+            clause += f" AND {self.recorded}>=?"
+            args.append(self.bound(baseline, -1))
+        if sequences:
+            clause = f"({clause}) OR sequence IN ({','.join('?' for _ in sequences)})"
+            args.extend(sequences)
+        yield from self.rows(f"SELECT sequence,at,kind,body FROM events WHERE {clause} ORDER BY sequence", tuple(args))
+
+
 class Diagnostics:
     """One shared background worker and compact status; disk artifacts are never API state."""
 
@@ -215,6 +322,49 @@ class Diagnostics:
             coverage_file = self.root / artifact['id'] / 'coverage.json'
             if coverage_file.stat().st_size <= MAX_RECORD_BYTES:
                 self.job = {**artifact, 'coverage': json.loads(coverage_file.read_text(encoding='utf-8'))}
+
+    def available(self) -> dict[str, Any]:
+        with read_history(self.store or self.source) as connection:
+            return History(connection, self.postgres).dates()
+
+    def recent(self) -> bytes:
+        """Collect the last half hour of planning events without a dataset scan or job."""
+        end = time.time()
+        start = end - 1800
+        kinds = [key for key in EVENT_FIELDS if key.startswith('planning_') or key in {
+            'input_error', 'snapshot_error', 'solver_error', 'forecast_error', 'worker_restarted',
+            'plan_recovery', 'invalidation', 'forecast_updated', 'activation_withheld'}]
+        with read_history(self.store or self.source, 15) as connection:
+            if not self.postgres:
+                connection.row_factory = sqlite3.Row
+            history = History(connection, self.postgres)
+            sql = (f"SELECT sequence,at,kind,body FROM events WHERE {history.recorded}>=? AND {history.recorded}<? "
+                   f"AND kind IN ({','.join('?' for _ in kinds)}) ORDER BY sequence")
+            events: list[dict[str, Any]] = []
+            size = 0
+            omitted = 0
+            for row in history.rows(sql, (*history.span(start, end), *kinds)):
+                at = timestamp(row['at'])
+                if at is None or not start <= at < end:
+                    continue
+                try:
+                    body = json.loads(row['body'])
+                    if not isinstance(body, dict):
+                        raise ValueError()
+                except (ValueError, TypeError):
+                    omitted += 1
+                    continue
+                fields = {k: v for k, v in body.items() if k in EVENT_FIELDS[row['kind']]}
+                if not safe_content(fields):
+                    omitted += 1
+                    continue
+                event = dict(sequence=row['sequence'], recorded_at=iso(at), kind=row['kind'], body=fields)
+                size += len(json.dumps(event)) + 2
+                if size > MAX_RECORD_BYTES:
+                    raise ValueError("Recent diagnostics exceed 32 MiB. Select a smaller dataset interval.")
+                events.append(event)
+            return json.dumps(dict(start=iso(start), end=iso(end), timezone=self.timezone,
+                                   application_version=__version__, events=events, omitted=omitted)).encode()
 
     def status(self) -> dict[str, Any]:
         with self.lock:
@@ -325,13 +475,22 @@ class Diagnostics:
                 assert self.store is not None
                 with read_history(self.store, 15) as source:
                     inventory = self.postgres_inventory(source)
-                    self.check_headroom(directory, inventory[0])
+                    self.check_headroom(directory, 0 if destination else inventory[0])
                     capture['backup_completed_at'] = iso(time.time())
                     self.update(stage='Reading consistent PostgreSQL history')
                     with closing(sqlite3.connect(directory / 'coverage.sqlite')) as scratch:
                         self.configure_scan(scratch)
                         coverage = self.scan(scratch, capture, start, end, destination, source, inventory)
                 (directory / 'coverage.sqlite').unlink()
+            elif destination:
+                # Read only the chosen period in a pinned WAL snapshot. Only the TEMP series is writable.
+                self.check_headroom(directory, 0)
+                with closing(sqlite3.connect(self.source.as_uri() + '?mode=ro', uri=True, timeout=1)) as db:
+                    self.configure_scan(db)
+                    db.execute('BEGIN')
+                    db.execute('SELECT name FROM sqlite_master LIMIT 1').fetchone()
+                    capture['backup_completed_at'] = iso(time.time())
+                    coverage = self.scan(db, capture, start, end, destination)
             else:
                 wal = Path(str(self.source) + '-wal')
                 source_bytes = self.source.stat().st_size + (wal.stat().st_size if wal.exists() else 0)
@@ -402,13 +561,8 @@ class Diagnostics:
     def scan(self, db: sqlite3.Connection, capture: dict[str, str], start: float | None,
              end: float | None, directory: Path | None, source: Any = None,
              metadata: tuple[int, str, dict[str, list[str]]] | None = None) -> dict[str, Any]:
-        def records(statement: str, parameters: tuple[Any, ...] = ()) -> Any:
-            if source is None:
-                yield from db.execute(statement, parameters)
-                return
-            with source.stream(statement, parameters, mapping=True) as cursor:
-                yield from cursor
-
+        history = History(source if source is not None else db, source is not None)
+        records = history.rows
         if metadata is None:
             schema = list(db.execute("SELECT name,sql FROM sqlite_master WHERE type='table' ORDER BY name"))
             tables = {row['name']: [col[1] for col in db.execute('PRAGMA table_info("' + row['name'].replace('"', '""') + '")')]
@@ -429,6 +583,7 @@ class Diagnostics:
             'schema_fingerprint': fingerprint,
             'tables': tables, 'excluded_tables': sorted(set(tables) - {'events', 'decisions', 'load_samples', 'background_samples'}),
             'event_kinds': {}, 'decision_dispositions': {}, 'series': {}, 'omissions': {},
+            'scope': 'selected period' if start is not None else 'full history',
             'selected_records': 0, 'first': None, 'last': None,
             'selection': {'start': iso(start) if start is not None else None, 'end': iso(end) if end is not None else None,
                           'interval': '[start,end)', 'events': 'recording time OR valid observation time; source sequence deduplicated',
@@ -482,15 +637,11 @@ class Diagnostics:
         db.execute('CREATE TEMP TABLE series (kind TEXT, at REAL)' if source is None
                    else 'CREATE TABLE series (kind TEXT, at REAL)')
         try:
-            for row in records('SELECT sequence,at,kind,body FROM events ORDER BY sequence'):
+            self.update(stage='Reading events')
+            for row in history.events(start, end):
                 progress()
                 recorded = timestamp(row['at'])
-                inventory(recorded)
                 kind = row['kind']
-                if len(coverage['event_kinds']) >= MAX_KINDS and kind not in coverage['event_kinds']:
-                    raise ValueError('History exceeds supported event-kind limit')
-                count = coverage['event_kinds'].setdefault(kind, {'stored': 0, 'selected': 0, 'supported': kind in EVENT_FIELDS})
-                count['stored'] += 1
                 try:
                     body = json.loads(row['body'])
                     if not isinstance(body, dict):
@@ -499,6 +650,13 @@ class Diagnostics:
                     omissions['invalid_event_json'] += 1
                     continue
                 observed = timestamp(body.get('at')) if kind in ('measurement', 'observed') else None
+                if start is not None and not (selected(recorded) or selected(observed)):
+                    continue
+                inventory(recorded)
+                if len(coverage['event_kinds']) >= MAX_KINDS and kind not in coverage['event_kinds']:
+                    raise ValueError('History exceeds supported event-kind limit')
+                count = coverage['event_kinds'].setdefault(kind, {'stored': 0, 'selected': 0, 'supported': kind in EVENT_FIELDS})
+                count['stored'] += 1
                 if kind in ('measurement', 'observed'):
                     if observed is None:
                         omissions['invalid_observation_timestamp'] += 1
@@ -522,33 +680,25 @@ class Diagnostics:
                 if reasons:
                     write('events.jsonl', {'sequence': row['sequence'], 'kind': kind, 'recorded_at': recorded_at(row['at']),
                                            'selection_reasons': reasons, 'body': filtered})
-                if (start is not None and observed is not None and observed < start
-                        and recorded is not None and recorded < start):
-                    if kind not in latest or observed > latest[kind][0]:
-                        latest[kind] = (observed, row['sequence'])
-            # Only event identities are retained; boundary bodies are read again below.
-            baseline = None
-            baseline_key = (-math.inf, '')
+            self.update(stage='Reading boundary context', records=total)
+            baseline = history.predecessor(start, 'accepted') if start is not None else None
             if start is not None:
-                # SQLite julianday rounds sub-millisecond boundaries. Compare the
-                # original offset-aware instants so [start,end) remains exact here too.
-                for candidate in records("SELECT id,at FROM decisions WHERE disposition='accepted'"):
-                    progress()
-                    at = timestamp(candidate['at'])
-                    if at is not None and at < start and (at, candidate['id']) > baseline_key:
-                        baseline, baseline_key = candidate, (at, candidate['id'])
-            baseline_at = timestamp(baseline['at']) if baseline else None
-            coverage['boundary'] = {'applicable': start is not None, 'accepted_decision': baseline['id'] if baseline else None,
+                for kind in history.observed:
+                    if previous := history.predecessor(start, kind):
+                        latest[kind] = previous
+            baseline_at = baseline[0] if baseline else None
+            coverage['boundary'] = {'applicable': start is not None, 'accepted_decision': baseline[1] if baseline else None,
                                     'missing_accepted_baseline': baseline is None, 'context_events': 0,
                                     'accepted_decision_included': False,
                                     'missing_observation_context': sorted({'measurement', 'observed'} - set(latest)),
                                     'latest_context_sequences': {key: value[1] for key, value in latest.items()}}
             if start is not None:
-                for row in records('SELECT sequence,at,kind,body FROM events ORDER BY sequence'):
+                sequences = [value[1] for value in latest.values()]
+                for row in history.context(start, baseline_at, sequences):
                     progress()
                     at = timestamp(row['at'])
                     context_kind = row['kind'] in EVENT_FIELDS and row['kind'] not in ('measurement', 'observed') and at is not None and at < start
-                    if row['sequence'] not in {value[1] for value in latest.values()} and not (context_kind and (baseline_at is None or at is not None and at >= baseline_at)):
+                    if row['sequence'] not in sequences and not (context_kind and (baseline_at is None or at is not None and at >= baseline_at)):
                         continue
                     try:
                         body = json.loads(row['body'])
@@ -563,12 +713,16 @@ class Diagnostics:
                                                         'recorded_at': recorded_at(row['at']), 'body': filtered,
                                                         'selection_reasons': ['boundary_context']})
                         coverage['boundary']['context_events'] += 1
+            self.update(stage='Reading load and background samples', records=total)
             for table, sample_columns in (('load_samples', ['at', 'power_w']), ('background_samples', ['at', 'house_w', 'meter_w', 'background_w', 'source', 'quality'])):
                 if not set(sample_columns) <= set(tables.get(table, [])):
                     omissions['missing_or_unsupported_table:' + table] += 1
                     continue
                 count = 0
-                for row in records('SELECT ' + ','.join(sample_columns) + ' FROM ' + table + ' ORDER BY at'):
+                query = 'SELECT ' + ','.join(sample_columns) + ' FROM ' + table
+                if start is not None:
+                    query += ' WHERE at>=? AND at<?'
+                for row in records(query + ' ORDER BY at', (start, end) if start is not None else ()):
                     progress()
                     at = timestamp(row['at'])
                     inventory(at)
@@ -587,12 +741,19 @@ class Diagnostics:
                             omissions['sensitive_or_invalid_sample:' + table] += 1
                 coverage[table] = {'stored': count}
             # Retain referenced predecessors without trusting user-controlled paths/IDs as filenames.
-            needed = {baseline['id']} if baseline else set()
-            exported: set[str] = set()
-            decision_order = 'at' if source is not None else 'julianday(at)'
-            for row in records(f'SELECT id,at,disposition FROM decisions ORDER BY {decision_order},id'):
+            needed = {baseline[1]} if baseline else set()
+            exported = 0
+            self.update(stage='Reading decisions', records=total)
+            query = 'SELECT id,at,disposition FROM decisions'
+            bounds: tuple[Any, ...] = ()
+            if start is not None and end is not None:
+                query += f' WHERE {history.recorded}>=? AND {history.recorded}<?'
+                bounds = history.span(start, end)
+            for row in records(query + f' ORDER BY {history.recorded},id', bounds):
                 progress()
                 at = timestamp(row['at'])
+                if start is not None and not selected(at):
+                    continue
                 inventory(at)
                 counts = coverage['decision_dispositions'].setdefault(row['disposition'], {'stored': 0, 'selected': 0})
                 counts['stored'] += 1
@@ -602,12 +763,15 @@ class Diagnostics:
                     needed.add(row['id'])
                     if len(needed) > MAX_DECISIONS:
                         raise ValueError('Selected history exceeds the 100000-decision limit')
-            while needed - exported:
+            self.update(stage='Exporting decisions', records=total)
+            pending = sorted(needed, reverse=True)
+            while pending:
                 self.check()
                 if len(needed) > MAX_DECISIONS:
                     raise ValueError('Selected history exceeds the 100000-decision limit')
-                identity = min(needed - exported)
-                exported.add(identity)
+                identity = pending.pop()
+                exported += 1
+                self.update(decisions=exported, identified=len(needed))
                 with closing(records('SELECT * FROM decisions WHERE id=?', (identity,))) as rows:
                     row = next(rows, None)
                 if not row:
@@ -619,24 +783,34 @@ class Diagnostics:
                     data, result_data = json.loads(snapshot), json.loads(result)
                     if sha256(snapshot).hexdigest() != row['digest']:
                         raise ValueError('digest')
-                    if not supported_snapshot(data) or not isinstance(result_data, dict):
+                    if data is None and row['disposition'] == 'failed' and isinstance(result_data, dict):
+                        # Retain the original JSON null and checksum for a pre-snapshot failure.
+                        data = {}
+                    elif not supported_snapshot(data) or not isinstance(result_data, dict):
                         raise ValueError('schema')
                     if not safe_content(data) or not safe_content(result_data):
                         raise ValueError('sensitive')
                     # Known execution/hold references; full snapshot/result are otherwise byte-preserved.
-                    references = {data.get('hold_plan_id'), ((data.get('execution') or {}).get('capture') or {}).get('previous'), (result_data.get('activation') or {}).get('candidate_id')}
+                    references = {data.get('hold_plan_id'), (result_data.get('activation') or {}).get('candidate_id')}
+                    # Include the direct prior plan for each selected request, without
+                    # walking every historical warm start before the boundary.
+                    if selected(timestamp(row['at'])):
+                        references.add(result_data.get('previous_plan_id'))
+                        references.add(((data.get('execution') or {}).get('capture') or {}).get('previous'))
                     execution = data.get('execution') or {}
                     for key in ('plan_id', 'accepted_plan_id', 'predecessor_plan_id', 'source_plan_id'):
                         references.add(execution.get(key))
                     running = execution.get('running_task') or {}
                     references.add(running.get('plan_id'))
-                    needed.update(value for value in references if isinstance(value, str) and value != identity)
+                    new = {value for value in references if isinstance(value, str) and value not in needed}
+                    pending.extend(sorted(new, reverse=True))
+                    needed.update(new)
                 except (ValueError, TypeError, zlib.error, UnicodeError, AttributeError):
                     omissions['corrupt_sensitive_or_unsupported_decision'] += 1
                     write('decision-omissions.jsonl', {'id': identity, 'reason': 'corrupt, sensitive or unsupported archive'})
                     continue
                 member = 'decision-' + sha256(identity.encode()).hexdigest()
-                if baseline and identity == baseline['id']:
+                if baseline and identity == baseline[1]:
                     coverage['boundary']['accepted_decision_included'] = True
                 if directory:
                     (directory / (member + '-snapshot.json')).write_bytes(snapshot)
@@ -652,6 +826,7 @@ class Diagnostics:
                                           'digest': row['digest'], 'snapshot': member + '-snapshot.json', 'result': member + '-result.json',
                                           **version,
                                           'selection_reasons': ['recording_time'] if selected(timestamp(row['at'])) else ['boundary_context']})
+            self.update(stage='Summarizing coverage', records=total, decisions=exported)
             db.execute('CREATE INDEX series_time ON series(kind,at)')
             for row in db.execute('SELECT kind,COUNT(*),MIN(at),MAX(at) FROM series GROUP BY kind'):
                 kind = row[0]
@@ -692,6 +867,7 @@ class Diagnostics:
 
     def package(self, directory: Path, coverage: dict[str, Any]) -> None:
         self.update(stage='Packaging')
+        packed = 0
         members = {}
         with ZipFile(directory / 'dataset.zip', 'w', compression=ZIP_DEFLATED, compresslevel=1, allowZip64=True) as archive:
             for path in sorted(directory.iterdir()):
@@ -706,6 +882,8 @@ class Diagnostics:
                         size += len(chunk)
                         count += chunk.count(b'\n')
                         target.write(chunk)
+                        packed += len(chunk)
+                        self.update(packed_bytes=packed)
                 members[path.name] = {'range': coverage['member_ranges'].get(path.name, {'first': None, 'last': None, 'timestamp_basis': 'capture metadata; not a time series'}), 'sha256': digest.hexdigest(), 'bytes': size,
                                       'records': count if path.suffix == '.jsonl' else 1}
             zone = ZoneInfo(self.timezone)

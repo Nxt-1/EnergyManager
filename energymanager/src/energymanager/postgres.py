@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import logging
 import sys
+from hashlib import sha256
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -155,6 +157,21 @@ class PostgresStore(Store):
         self._last_intent: tuple[str, tuple[Any, ...]] | None = None
         self._writer = Thread(target=self._write_archive, daemon=True, name="EnergyManager archive")
         self._writer.start()
+        # A first-time build on a large installation must not delay startup or block inserts.
+        Thread(target=self._index_observations, daemon=True, name="EnergyManager history index").start()
+
+    def _index_observations(self) -> None:
+        connection = PostgresSession(self._dsn, 1800)
+        try:
+            connection.execute(
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS manual_observations "
+                "ON energy_manager.events(sequence) WHERE kind='observed'"
+            )
+        except StorageUnavailable as exc:
+            # The index is optional. Time-bounded reads remain correct without it.
+            logging.getLogger(__name__).warning("Could not index manual observations: %s", exc)
+        finally:
+            connection.close()
 
     @contextmanager
     def history(self, timeout: float) -> Iterator[PostgresSession]:
@@ -234,11 +251,14 @@ class PostgresStore(Store):
             connection.close()
 
     def _record(
-        self, connection: StoreConnection, snapshot: Snapshot, result: dict[str, Any], disposition: str,
+        self, connection: StoreConnection, snapshot: Snapshot | None, result: dict[str, Any], disposition: str,
         require_authority: Callable[[], None] | None = None,
     ) -> None:
+        if snapshot is None and disposition != "failed":
+            raise ValueError("Only a failed attempt may lack a snapshot")
+        digest = snapshot.digest if snapshot is not None else sha256(b"null").hexdigest()
         decision = (
-            result["id"], datetime.now(UTC), disposition, snapshot.digest, encode(snapshot), encode(result),
+            result["id"], datetime.now(UTC), disposition, digest, encode(snapshot), encode(result),
             6 if result.get("format")==6 else EVIDENCE_VERSION, __version__,
         )
         if require_authority:
@@ -248,7 +268,7 @@ class PostgresStore(Store):
                 raise ValueError("V6 requires an archived activation")
             if disposition == "accepted" and "activation" in result:
                 self.require_archived_candidate(connection, snapshot, result)
-            if not connection.execute("SELECT 1 FROM forecasts WHERE id=?", (snapshot.forecast_id,)).fetchone():
+            if snapshot is not None and not connection.execute("SELECT 1 FROM forecasts WHERE id=?", (snapshot.forecast_id,)).fetchone():
                 # Offline and legacy inputs can reach the planner without an independent issuance.
                 # This fallback labels exactly the forecast intervals frozen into that decision.
                 self._insert_forecast(connection, {
@@ -267,7 +287,7 @@ class PostgresStore(Store):
                 previous = connection.execute(
                     "SELECT disposition,digest,result FROM decisions WHERE id=?", (result["id"],)
                 ).fetchone()
-                if previous != (disposition, snapshot.digest, decision[5]):
+                if previous != (disposition, digest, decision[5]):
                     raise ValueError("Decision identity was reused for different evidence")
                 if require_authority:
                     require_authority()

@@ -1,3 +1,8 @@
+## 6.0.14 - Planning failure diagnostics and faster history exports
+
+- Failed calculations now keep their reason and a downloadable attempt even when input capture fails. The dashboard shows which parts of the previous schedule remain active.
+- Download the last 30 minutes of planning events directly from Diagnostics. Choose a dataset period immediately and follow progress through export. Full history analysis is optional.
+
 ## 6.0.13 - ESS strategy comparisons
 
 - Fixed gaps in the battery strategy timeline caused by rounding when an EV charge ended at its normal target. The schedule and controller instructions stay unchanged.
