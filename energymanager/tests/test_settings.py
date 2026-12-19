@@ -350,3 +350,31 @@ def test_retired_calendar_configuration_opens_and_saves_without_validating_old_l
     result = editor.save(read["revision"], {})
     assert "calendars" not in json.loads(editor.path.read_bytes())
     assert (editor.path.parent / result["backup"]).read_bytes() == original
+
+
+def test_heat_pump_unit_settings_preserve_existing_whole_unit_mapping(tmp_path):
+    editor = configuration_file(tmp_path)
+    document = json.loads(editor.path.read_bytes())
+    for key in list(document["measurements"]):
+        if key.startswith(("heat_pump_indoor_", "heat_pump_outdoor_")):
+            del document["measurements"][key]
+    document["measurements"]["heat_pump_kw"] = "sensor.whole"
+    editor.path.write_text(json.dumps(document), encoding="utf-8")
+    loaded = editor.read()
+    fields = {field["path"]: field for field in loaded["fields"]}
+    for unit in ("indoor", "outdoor"):
+        for suffix, units in (("kw", ("W", "kW")), ("kwh", ("Wh", "kWh"))):
+            field = fields[f"measurements.heat_pump_{unit}_{suffix}"]
+            assert f"{unit} unit" in field["label"].lower()
+            assert field["units"] == units and not field["required"]
+    saved = editor.save(loaded["revision"], {"measurements.heat_pump_outdoor_kw": "sensor.outside"})
+    assert saved["restart_required"]
+    assert saved["values"]["measurements.heat_pump_kw"] == "sensor.whole"
+    assert not saved["values"]["measurements.heat_pump_indoor_kw"]
+    store = Store(tmp_path / "synthetic.sqlite")
+    try:
+        app = configured_application(editor.path, store)
+        assert not app.archive_meters
+        assert not any(key.startswith("heat_pump_") for key in app.ha.entities)
+    finally:
+        store.close()

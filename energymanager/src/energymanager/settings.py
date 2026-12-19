@@ -40,6 +40,17 @@ class SettingField:
     required: bool = True
 
 
+HEAT_PUMP_METERS = (
+    ("heat_pump_indoor_kw", "Heat pump indoor unit power (PostgreSQL)", ("W", "kW")),
+    ("heat_pump_indoor_kwh", "Heat pump indoor unit cumulative energy (PostgreSQL)", ("Wh", "kWh")),
+    ("heat_pump_outdoor_kw", "Heat pump outdoor unit power (PostgreSQL)", ("W", "kW")),
+    ("heat_pump_outdoor_kwh", "Heat pump outdoor unit cumulative energy (PostgreSQL)", ("Wh", "kWh")),
+    ("heat_pump_kw", "Whole heat pump power (PostgreSQL)", ("W", "kW")),
+    ("heat_pump_kwh", "Whole heat pump cumulative energy (PostgreSQL)", ("Wh", "kWh")),
+)
+HEAT_PUMP_KEYS = tuple(key for key, _, _ in HEAT_PUMP_METERS)
+
+
 def setting_fields() -> tuple[SettingField, ...]:
     result = [SettingField("notification_target", "Phone notifications (optional)", "Notifications",
                            "notification", domains=("notify",), required=False)]
@@ -56,8 +67,7 @@ def setting_fields() -> tuple[SettingField, ...]:
         ("grid_export_kw", "Grid export power", ("W", "kW")),
         ("grid_import_kwh", "P1 cumulative import energy", ("Wh", "kWh")),
         ("grid_export_kwh", "P1 cumulative export energy", ("Wh", "kWh")),
-        ("heat_pump_kw", "Heat pump electrical power (PostgreSQL)", ("W", "kW")),
-        ("heat_pump_kwh", "Heat pump cumulative energy (PostgreSQL)", ("Wh", "kWh")),
+        *HEAT_PUMP_METERS,
         ("pv_ac_kw", "AC solar power", ("W", "kW")),
         ("pv_dc_kw", "DC solar power", ("W", "kW")),
         ("ev_kw", "EV charging power", ("W", "kW")),
@@ -74,7 +84,7 @@ def setting_fields() -> tuple[SettingField, ...]:
         result.append(SettingField(f"measurements.{key}", label, "Measurements", "entity",
                                    domains=domains, units=units,
                                    required=key not in ("grid_import_kwh", "grid_export_kwh", "ev_total_kwh",
-                                                        "heat_pump_kw", "heat_pump_kwh")))
+                                                        *HEAT_PUMP_KEYS)))
     for key, label, domain in (
         ("force", "Charger stop / charge selector", "select"),
         ("phase", "Charger phase selector", "select"),

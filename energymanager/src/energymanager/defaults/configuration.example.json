@@ -68,6 +68,10 @@
     "grid_export_kw": "sensor.p1_dongle_momentary_active_export",
     "grid_import_kwh": "",
     "grid_export_kwh": "",
+    "heat_pump_indoor_kw": "",
+    "heat_pump_indoor_kwh": "",
+    "heat_pump_outdoor_kw": "",
+    "heat_pump_outdoor_kwh": "",
     "heat_pump_kw": "",
     "heat_pump_kwh": ""
   },

@@ -21,7 +21,7 @@ from .forecast_service import InstallationForecast
 from .open_meteo import FORECAST_URL
 from .ev_faults import EVFaults
 from .goe import GoEReadings
-from .settings import ENTITY_ID
+from .settings import ENTITY_ID, HEAT_PUMP_KEYS
 
 
 def create_configuration_if_missing(path: Path) -> bool:
@@ -73,7 +73,7 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         return pending_configuration(store, "Select the charger phase selector")
     # Informational meters share the subscription but are never control inputs.
     measurements = dict(data["measurements"])
-    heat = {key: measurements.pop(key, None) for key in ("heat_pump_kw", "heat_pump_kwh")}
+    heat = {key: measurements.pop(key, None) for key in HEAT_PUMP_KEYS}
     ha = HomeAssistantAdapter(
         connection.url,
         measurements,

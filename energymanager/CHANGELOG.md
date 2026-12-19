@@ -1,3 +1,7 @@
+## 6.1.4 - Indoor and outdoor heat pump measurements
+
+- PostgreSQL installations can record electrical power and cumulative energy separately for the indoor and outdoor heat pump units. Existing whole-unit mappings keep their original meaning. Map the sensors under Settings → Measurements and restart.
+
 ## 6.1.3 - EV targets already met
 
 - Fixed a planning failure when converting an EV charge target from a percentage left a tiny rounding difference. Later charging requirements keep their own deadlines.
