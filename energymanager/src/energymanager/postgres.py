@@ -14,7 +14,7 @@ from importlib.resources import files
 from pathlib import Path
 from queue import Empty, Full, Queue
 from threading import Event, Thread
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import psycopg
@@ -26,6 +26,9 @@ from .domain import Snapshot, encode, instant, json_data
 from .load_forecast import LoadSample
 from .store import STATE_UPSERT, StorageUnavailable, Store, StoreConnection
 
+
+if TYPE_CHECKING:
+    from .market import Collector
 
 SCHEMA_VERSION = 1
 EVIDENCE_VERSION = 1
@@ -150,6 +153,7 @@ class PostgresStore(Store):
         except BaseException:
             self.connection.close()
             raise
+        self.market: Collector | None = None
         self.archive_error: str | None = None
         self._archive: Queue[ArchiveRecord | RuntimeState] = Queue(ARCHIVE_CAPACITY)
         self._stop = Event()
@@ -159,6 +163,10 @@ class PostgresStore(Store):
         self._writer.start()
         # A first-time build on a large installation must not delay startup or block inserts.
         Thread(target=self._index_observations, daemon=True, name="EnergyManager history index").start()
+
+    def enable_market(self) -> None:
+        from .market import Collector
+        self.market = Collector(self._dsn)
 
     def _index_observations(self) -> None:
         connection = PostgresSession(self._dsn, 1800)
@@ -183,6 +191,8 @@ class PostgresStore(Store):
             connection.close()
 
     def close(self) -> None:
+        if self.market:
+            self.market.stop.set()
         self._stop.set()
         self._writer.join(timeout=ARCHIVE_TIMEOUT + 1)
         if self._writer.is_alive() or not self._archive.empty():

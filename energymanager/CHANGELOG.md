@@ -1,3 +1,8 @@
+## 6.1.2 - Belgian market history
+
+- Configured PostgreSQL installations with remote access collect Elia day-ahead prices, load, wind and solar observations and forecast revisions. Diagnostics shows backfill and missing intervals. Prices are unverified and have no effect on planning or control.
+- Preserve mapped cumulative P1 and charger readings in the PostgreSQL archive. Settings also accepts optional heat pump power and energy sensors. See the [storage and setup notes](docs/RUNBOOK.md#market-history-checks).
+
 ## 6.1.1 - EV SoC on reconnection
 
 - When go-e reports the car plugged back in, a valid Ford battery percentage can start the estimate even if it hasn't changed. With a healthy energy counter, this also clears an existing pause caused by the unchanged reading.

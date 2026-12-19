@@ -368,7 +368,9 @@ class Diagnostics:
 
     def status(self) -> dict[str, Any]:
         with self.lock:
-            return {'job': dict(self.job) if self.job else None, 'timezone': self.timezone,
+            market = getattr(self.store, 'market', None)
+            return {**({'market': market.status.copy()} if market else {}),
+                    'job': dict(self.job) if self.job else None, 'timezone': self.timezone,
                     'artifacts': [{key: value for key, value in artifact.items() if key in
                                    ('id', 'kind', 'bytes', 'start', 'end', 'expires_at')}
                                   for artifact in self.artifacts.values()]}

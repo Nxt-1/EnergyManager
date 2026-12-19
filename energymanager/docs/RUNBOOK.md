@@ -377,6 +377,28 @@ the exact installation and keep control off until commissioning is authorized.
   tariff/peak assumptions, charger transition and actual ESS idle semantics.
   Do not point the later app at an incompatible legacy database.
 
+### Market history checks
+
+On a configured PostgreSQL installation, confirm the combined cumulative import and export sensors in Settings → Measurements. Check go-e Total energy and optionally select whole-unit heat pump power and energy. Verify the clamp boundary, including whether it covers the backup heater. Save and restart to apply mappings. No API key is needed. The installed app allows Elia access. Standalone requires existing remote authorization. Look under Diagnostics → Belgian market data after the first cycle. Tomorrow can be pending before publication.
+
+Use the application owner or grant the analysis reader schema usage, SELECT on `energy_analysis.meters_v1` and EXECUTE on `energy_analysis.market_v1(timestamptz,timestamptz,timestamptz)` after initialization. For a synthetic example of a decision at noon UTC, inspect:
+
+```sql
+SELECT * FROM energy_analysis.market_v1(
+    '2026-12-19 23:00Z', '2026-12-20 23:00Z', '2026-12-19 12:00Z');
+SELECT recorded_at, readings FROM energy_analysis.meters_v1
+ WHERE recorded_at >= '2026-12-19 23:00Z' AND recorded_at < '2026-12-20 23:00Z'
+ ORDER BY recorded_at, event_id;
+```
+
+Check the actual earliest timestamps, missing entities and gaps. Compare matching cumulative kWh readings at consecutive Belgian quarter boundaries separately for import and export. Check meter identity, rounding, discontinuities and timestamp precision. Retain the current tariff card and verify SMR3 and interval availability independently before any contract comparison.
+
+Review Recorder include/exclude rules, `auto_purge`, `purge_keep_days` and scheduled purge actions. [Recorder defaults](https://www.home-assistant.io/integrations/recorder/) remove raw states after ten days. Hourly long-term statistics cannot recover them. Preserve needed originals and backups before any retention change. Check PostgreSQL maintenance jobs, disk headroom, WAL, backup growth and isolated restores. The application cannot measure free space on a remote database server. No global Recorder changes are made.
+
+Synthetic PostgreSQL sizing with indexes gave about 210 bytes per price and 450–760 bytes per forecast interval and component. Allow roughly 2 GB for initial historical observations at December 2026 coverage. A 1% change rate across the rolling forecast windows adds about 1.8 GB per year, 10% about 18 GB. These scenarios exclude local events, WAL, backups and database overhead. Measure the actual rate from Diagnostics after backfill. One additional 500-byte local event per second would add about 16 GB per year before indexes.
+
+For the optional integration test set `EM_SYNTHETIC_PG_PORT` only for an isolated loopback PostgreSQL lab with a `fixture` role allowed to create databases. Run `python -m pytest tests/test_market.py` from the application directory. The test creates and removes its own randomized synthetic database.
+
 ## Shared PostgreSQL fixture (ARCH-029)
 
 Use a dedicated synthetic database and a local Recorder instance for acceptance.

@@ -687,6 +687,9 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         await asyncio.to_thread(diagnostics.initialize)
         diagnostics_cleanup = asyncio.create_task(clean_diagnostics())
         await application.start()
+        market = getattr(application.store, "market", None)
+        if market:
+            market.start()
 
     async def stop(app: web.Application) -> None:
         if diagnostics_cleanup:

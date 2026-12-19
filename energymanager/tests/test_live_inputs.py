@@ -355,3 +355,36 @@ async def test_quarter_display_prefix_is_independent_and_keeps_valid_zero_and_wa
     assert current['quarter']['energy_kwh'] == 0 and current['quarter']['issue'] is None
     stale = adapter.inputs.view(at + timedelta(seconds=60), Capabilities())
     assert stale['quarter']['issue']
+
+
+@pytest.mark.parametrize("value,unit,expected", [("1130", "W", 1.13), ("-2", "kW", None),
+                                               ("unavailable", "W", None), ("55", "A", None)])
+async def test_synthetic_meter_archive_does_not_trigger_control(inputs, tmp_path, value, unit, expected):
+    adapter, rows, at = inputs
+    store = Store(tmp_path / "synthetic.sqlite")
+    app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
+    events = []
+    store.event = lambda kind, body: events.append((kind, json_data(body)))
+    store.postgres = True  # Synthetic event sink. Real PostgreSQL persistence is tested separately.
+    app.archive_meters = {"heat_pump_kw": "sensor.pump", "heat_pump_kwh": "sensor.heat"}
+    for key in ("grid_import_kwh", "grid_export_kwh"):
+        adapter.entities[key] = "sensor." + key
+        rows[key] = {"state": "12500", "attributes": {"unit_of_measurement": "Wh"}}
+    try:
+        pushed_frame(app, adapter, rows, at)
+        counters = next(body["source_readings"] for kind, body in events if kind == "meter_readings")
+        assert counters["grid_import_kwh"]["value"] == counters["grid_export_kwh"]["value"] == 12.5
+        assert counters["ev_total_kwh"]["value"] == 100
+        assert counters["grid_import_kwh"]["reported_at"] == at.isoformat()
+        house = adapter.inputs.house_power(at)
+        app.control_changed.clear()
+        adapter.subscription.rows["sensor.pump"] = {"state": value, "attributes": {"unit_of_measurement": unit}}
+        adapter.subscription.rows["sensor.heat"] = {"state": "1250", "attributes": {"unit_of_measurement": "Wh"}}
+        app.inputs_changed({"sensor.pump", "sensor.heat"}, at)
+        readings = events[-1][1]["source_readings"]
+        assert readings["heat_pump_kw"]["value"] == expected
+        assert bool(readings["heat_pump_kw"]["error"]) == (expected is None)
+        assert readings["heat_pump_kwh"]["value"] == 1.25
+        assert adapter.inputs.house_power(at) == house and not app.control_changed.is_set()
+    finally:
+        store.close()

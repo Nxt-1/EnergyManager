@@ -104,6 +104,33 @@ export function periodLabel({start, end}, zone) {
   return `${from} – ${until} · ${elapsed(micros(end) - micros(start))}`;
 }
 
+export function marketSummary(market, zone) {
+  const stamp = at => at ? localStamp(at, zone) : 'pending';
+  const lines = [];
+  if (market.archive_bytes) lines.push('Market archive ' + fileSize(market.archive_bytes));
+  const names = {price: 'Prices', tomorrow: 'Tomorrow’s prices', load: 'Demand', solar: 'Solar', wind: 'Wind'};
+  for (const [key, name] of Object.entries(names)) {
+    for (const group of ['current', 'history']) {
+      const row = market[group + '_' + key];
+      if (!row) continue;
+      const label = name + (group === 'history' ? ' history' : '');
+      lines.push('', label + ' · ' + row.state + (row.dataset ? ' · ' + row.dataset : ''));
+      lines.push('Last attempt ' + stamp(row.attempt) + ' · Last success ' + stamp(row.last_success));
+      if (row.error) lines.push(row.error + ' · Retry ' + stamp(row.retry_at));
+      const span = row.coverage;
+      if (span) {
+        lines.push(stamp(span.earliest) + ' – ' + stamp(span.latest));
+        lines.push(span.checked + ' of ' + span.days + ' days checked · ' + span.missing + ' missing intervals');
+        if (row.deferred_days) lines.push(row.deferred_days + ' days awaiting retry');
+      } else if (row.missing && row.state !== 'awaiting publication') {
+        lines.push(row.missing + ' missing intervals');
+      }
+      if (span?.anomalies || row.anomalies) lines.push((span?.anomalies || row.anomalies) + ' rejected timestamps');
+    }
+  }
+  return lines.join('\n').trim();
+}
+
 function historySummary(coverage, zone) {
   const total = group => Object.values(group).reduce((sum, row) => sum + row.stored, 0).toLocaleString();
   const {first, last, database_bytes, event_kinds, decision_dispositions, capture} = coverage;
@@ -169,6 +196,10 @@ export class DiagnosticsPage {
         </div>
       </form>
       <p data-status role="status"></p>
+      <details data-market hidden><summary>Belgian market data · Elia</summary>
+        <p>Reference prices are unverified. Missing intervals are left open.</p>
+        <p data-publications style="white-space:pre-line"></p>
+      </details>
       <section data-ready class="diagnostic-export" hidden>
         <strong data-title role="status"></strong><p data-included></p>
         <div class="diagnostic-actions">
@@ -345,6 +376,11 @@ export class DiagnosticsPage {
         if (!polling || this.pollError) this.$('error').textContent = '';
         this.pollError = false;
         this.zone = result.timezone;
+        if (result.market) {
+          this.$('market').hidden = false;
+          const text = marketSummary(result.market, this.zone);
+          if (this.$('publications').textContent !== text) this.$('publications').textContent = text;
+        }
         this.job = result.job;
         this.artifacts = result.artifacts || [];
         this.render();

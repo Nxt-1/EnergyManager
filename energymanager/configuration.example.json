@@ -67,7 +67,9 @@
     "grid_import_kw": "sensor.p1_dongle_momentary_active_import",
     "grid_export_kw": "sensor.p1_dongle_momentary_active_export",
     "grid_import_kwh": "",
-    "grid_export_kwh": ""
+    "grid_export_kwh": "",
+    "heat_pump_kw": "",
+    "heat_pump_kwh": ""
   },
   "actuators": {
     "ev_reboot": "",

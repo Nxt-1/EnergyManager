@@ -1,4 +1,4 @@
-import {DiagnosticsPage, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
+import {DiagnosticsPage, marketSummary, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -2830,4 +2830,17 @@ test('Loading available dates preserves a period edited before the query returne
     setRange() { assert.fail('Overwrote period'); }};
   await DiagnosticsPage.prototype.loadDates.call(page);
   assert.ok(page.dates.first);
+});
+
+test('Elia diagnostics separate delayed publication, history gaps and retry state', () => {
+  const text = marketSummary({
+    current_tomorrow: {state: 'awaiting publication', missing: 96},
+    current_load: {state: 'retry', error: 'HTTP 503', retry_at: '2026-09-10T09:00:00Z'},
+    history_wind: {state: 'partial', coverage: {days: 12, checked: 5, missing: 4, anomalies: 2}}
+  }, 'Europe/Brussels');
+  assert.match(text, /awaiting publication/);
+  assert.doesNotMatch(text, /96 missing/);
+  assert.match(text, /HTTP 503.*11:00/);
+  assert.match(text, /5 of 12 days checked.*4 missing/);
+  assert.match(text, /2 rejected timestamps/);
 });

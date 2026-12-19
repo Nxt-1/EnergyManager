@@ -21,6 +21,7 @@ from .forecast_service import InstallationForecast
 from .open_meteo import FORECAST_URL
 from .ev_faults import EVFaults
 from .goe import GoEReadings
+from .settings import ENTITY_ID
 
 
 def create_configuration_if_missing(path: Path) -> bool:
@@ -70,9 +71,12 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         return pending_configuration(store, str(exc))
     if not data.get("actuators", {}).get("phase"):
         return pending_configuration(store, "Select the charger phase selector")
+    # Informational meters share the subscription but are never control inputs.
+    measurements = dict(data["measurements"])
+    heat = {key: measurements.pop(key, None) for key in ("heat_pump_kw", "heat_pump_kwh")}
     ha = HomeAssistantAdapter(
         connection.url,
-        data["measurements"],
+        measurements,
         connection.token,
         allow_remote=connection.allow_remote,
         measurement_options=MeasurementOptions.installation(),
@@ -93,6 +97,12 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         provenance="Inputs pending · placeholder has no measurement or command authority",
     )
     application = Application(store, policy=p, snapshot=placeholder, demo=False, ha=ha, forecast=forecast)
+    if store.postgres:
+        from .postgres import PostgresStore
+        application.archive_meters = {key: entity for key, entity in heat.items()
+                                      if isinstance(entity, str) and ENTITY_ID.fullmatch(entity)}
+        if connection.allow_remote and isinstance(store, PostgresStore):
+            store.enable_market()
     application.notifications = Notifications(store, ha, target)
     application.actuator = GuardedActuator(
         ha, data.get("actuators", {}), c, enabled=False,

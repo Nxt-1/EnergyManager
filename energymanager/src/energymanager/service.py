@@ -42,6 +42,7 @@ from .plan_recovery import PlanRecovery
 from .planner import Planner
 from .live_peak import DirectPeak, start_fits
 from .measurements import HousePowerMismatch
+from .live_inputs import Reading
 from .graph_history import graph_sources, graph_values
 from .replanning import ReplanningEvidence
 from .appliance_profiles import ApplianceProfiles
@@ -61,6 +62,7 @@ class Application:
         forecast: ForecastSource | None = None,
     ) -> None:
         self.store, self.demo = store, demo
+        self.archive_meters: dict[str, str] = {}
         self.ess_history = StrategyHistory(store)
         self.ha, self.forecast = ha, forecast
         self.forecast_data: dict[str, Any] | None = None
@@ -409,7 +411,7 @@ class Application:
         ha = self.live_ha
         if not ha:
             return
-        entities = {*ha.entities.values(), "zone.home"}
+        entities = {*ha.entities.values(), *self.archive_meters.values(), "zone.home"}
         if isinstance(self.actuator, GuardedActuator):
             entities.update(self.actuator.entities.values())
             if self.actuator.charger:
@@ -426,10 +428,30 @@ class Application:
         assert self.ha and self.ha.session
         await self.ha.subscription.run(self.ha.session, self.inputs_changed)
 
+    def archive_meter_changes(self, entities: set[str], at: datetime) -> None:
+        """Keep source changes even between control frames or during unrelated input failures."""
+        assert self.ha
+        subscription = self.ha.subscription
+        readings = {}
+        for key in ("grid_import_kwh", "grid_export_kwh", "ev_total_kwh", *self.archive_meters):
+            entity = self.archive_meters.get(key) or self.ha.entities.get(key)
+            if not entity or entity not in entities:
+                continue
+            reading = self.ha.inputs.readings.get(key)
+            if reading is None or key in self.archive_meters:
+                row = subscription.rows.get(entity, {"state": "unavailable"}) if subscription.ready else {}
+                reading = Reading.parse(entity, row or {"state": "unavailable"}, at,
+                                        "kWh" if key.endswith("_kwh") else "kW", None, nonnegative=True)
+            readings[key] = reading
+        if readings:
+            self.store.event("meter_readings", {"at": at, "source_readings": readings})
+
     def inputs_changed(self, entities: set[str], received_at: datetime) -> None:
         if self.shutdown or not self.ha:
             return
         self.ha.update_inputs(entities, received_at)
+        if self.store.postgres:
+            self.archive_meter_changes(entities, received_at)
         if not self.ha.subscription.ready:
             self.ev_valid = self.ess_valid = self.conditional_valid = False
             self.observation = replace(self.observation, quality="unknown")

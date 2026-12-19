@@ -29,6 +29,7 @@ assert Path(energymanager.__file__).is_relative_to(sysconfig.get_path("purelib")
 assert metadata.version("energymanager") == energymanager.__version__ == sys.argv[1]
 assert subprocess.check_output(["energymanager", "--version"], text=True).strip() == "EnergyManager " + sys.argv[1]
 assert root.joinpath("migrations/postgresql_v1.sql").is_file()
+assert root.joinpath("migrations/market_v1.sql").is_file()
 assert root.joinpath("defaults/configuration.example.json").is_file()
 assert root.joinpath("assets/view.html").is_file()
 assert not any(root.joinpath(name + ".py").is_file() for name in ("optimization", "milp", "ev_path"))
