@@ -1,3 +1,7 @@
+## 6.1.3 - EV targets already met
+
+- Fixed a planning failure when converting an EV charge target from a percentage left a tiny rounding difference. Later charging requirements keep their own deadlines.
+
 ## 6.1.2 - Belgian market history
 
 - Configured PostgreSQL installations with remote access collect Elia day-ahead prices, load, wind and solar observations and forecast revisions. Diagnostics shows backfill and missing intervals. Prices are unverified and have no effect on planning or control.

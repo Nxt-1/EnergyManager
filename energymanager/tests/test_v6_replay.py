@@ -424,6 +424,25 @@ def test_08_worker_and_identity(tmp_path):
             match_reply(message, {**reply, key: None})
 
 
+@pytest.mark.parametrize("later_goal", [False, True])
+def test_11_daily_target_roundoff_creates_no_required_work(later_goal):
+    args = inputs(ev=10.0)
+    # Converting 10 kWh to a percentage and back gives 10.000000000000002 kWh.
+    daily = Goal("daily", "Daily", START + 5 * MIN, 100 * 10 / 60, "daily")
+    later = Goal("later", "Later", START + 10 * MIN, 20.0)
+    args["goals"] = (daily, later) if later_goal else (daily,)
+    req = Request.capture(**args)
+    work = json.loads(req.work_bytes)
+    assert check(req).ev_end == 10.0
+    if later_goal:
+        (tranche,) = work["tranches"]
+        assert tranche["from_kwh"] == 0.0
+        assert tranche["through_kwh"] == 2.0
+        assert tranche["deadline"] == tranche["reference_deadline"] == later.deadline.isoformat()
+    else:
+        assert work["origins"] == work["tranches"] == []
+
+
 def test_11_measured_once_references_and_reconnection():
     def data(at, counter, stock):
         args = inputs(at=at, ev=stock, ev_progress=dict(usable=True, credited_kwh=counter, entity_id="eto"))

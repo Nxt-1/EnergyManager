@@ -8,6 +8,8 @@ from datetime import datetime
 
 from .domain import Observation, Snapshot
 
+WORK_TOLERANCE_KWH = 1e-8
+
 
 def required_envelope(snapshot: Snapshot, initial_kwh: float) -> list[tuple[datetime, float]]:
     """Required charge before each deadline in the current known stock segment."""
@@ -28,7 +30,7 @@ def required_envelope(snapshot: Snapshot, initial_kwh: float) -> list[tuple[date
     envelope = []
     for index, target in sorted(targets.items()):
         need = target + withdrawals[index] - initial_kwh
-        if need > cumulative + 1e-8:
+        if need > cumulative + WORK_TOLERANCE_KWH:
             envelope.append((snapshot.intervals[index - 1].end, need))
             cumulative = need
     return envelope
@@ -79,13 +81,17 @@ def reconcile_envelope(
     previous = list(reference.get("origins", reference.get("tranches", [])))
     for deadline, through in envelope:
         already_released = previous[-1]["through_kwh"] if previous else 0.
-        if through > already_released + 1e-8:
+        if through > already_released + WORK_TOLERANCE_KWH:
             release = at if "tranches" in reference else reference["released_at"]
             previous.append({"from_kwh": already_released, "through_kwh": through, "released_at": release,
                              "reference_deadline": deadline.isoformat()})
     windows: list[dict[str, Any]] = []
     left = 0.
     for deadline, right in envelope:
+        # A percentage round trip can leave a positive residual too small to
+        # release any work. Keep the next real window anchored at zero.
+        if right <= WORK_TOLERANCE_KWH:
+            continue
         boundaries = {left, right}
         for item in previous:
             end = item["through_kwh"]
@@ -94,7 +100,8 @@ def reconcile_envelope(
         edges = sorted(boundaries)
         for lower, upper in zip(edges, edges[1:]):
             origin = next(row for row in previous
-                          if row["from_kwh"] <= lower + 1e-8 and upper <= row["through_kwh"] + 1e-8)
+                          if row["from_kwh"] <= lower + WORK_TOLERANCE_KWH
+                          and upper <= row["through_kwh"] + WORK_TOLERANCE_KWH)
             item = {**origin, "from_kwh": lower, "through_kwh": upper, "deadline": deadline.isoformat()}
             if (windows and windows[-1]["deadline"] == item["deadline"]
                     and windows[-1]["released_at"] == item["released_at"]
