@@ -29,6 +29,7 @@ from .graph_history import graph_history
 from .ev_faults import incident_report
 from .google_calendar import CalendarError
 from .diagnostics import Diagnostics
+from .market_view import market_view, meter_evidence, save_tariff
 from .store import StorageUnavailable
 
 
@@ -143,6 +144,31 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             return await asyncio.to_thread(reader, *args)
     diagnostics = Diagnostics(application.store, application.policy.timezone)
     diagnostics_cleanup: asyncio.Task[None] | None = None
+
+    async def market_prices(request: web.Request) -> web.Response:
+        async with archive_readers:
+            try:
+                result = await asyncio.to_thread(market_view, application.store, application.now(), request.query.get("day"))
+            except TimeoutError:
+                raise StorageUnavailable("Market history took too long to load.") from None
+        return await dashboard_response(request, web.json_response(result, headers={"Cache-Control": "no-store"}))
+
+    async def market_tariff(request: web.Request) -> web.Response:
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Provide tariff settings.")
+        result = await asyncio.to_thread(save_tariff, application.store, body, application.now())
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+    async def archived_meters(request: web.Request) -> web.Response:
+        if not application.store.postgres or not application.ha:
+            raise web.HTTPNotFound()
+        mappings = {**application.ha.entities, **application.archive_meters}
+        try:
+            result = await postgres_archive_read(meter_evidence, application.store, mappings)
+        except TimeoutError:
+            raise StorageUnavailable("Meter history took too long to load.") from None
+        return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def diagnostics_status(request: web.Request) -> web.Response:
         return web.json_response(diagnostics.status(), headers={"Cache-Control": "no-store"})
@@ -606,7 +632,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         if "version" in request.match_info and request.match_info["version"] != __version__:
             raise web.HTTPConflict(text="EnergyManager was updated. Reload the dashboard.")
         name = request.match_info.get("name", "index.html")
-        if name not in ("diagnostics.js", "trip-calendar.js", "fullcalendar.global.min.js", "fullcalendar-luxon.global.min.js", "luxon.min.js",
+        if name not in ("market.js", "diagnostics.js", "trip-calendar.js", "fullcalendar.global.min.js", "fullcalendar-luxon.global.min.js", "luxon.min.js",
                         "index.html", "app.js", "settings.js", "display.js", "date-time.js",
                         "datetime-picker.js", "ev-schedule.js", "style.css", "ha-card.js",
                         "application-view.js", "peak-display.js", "ha-history.js", "view.html", "native-dashboard.js", "native-dashboard.css",
@@ -644,6 +670,9 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             web.post("/api/profiles/{action}", profiles),
             web.get("/api/profile-recordings/{id}", recording),
             web.post("/api/profile-recordings/{id}/{action}", recording),
+            web.get("/api/market", market_prices),
+            web.post("/api/market/tariff", market_tariff),
+            web.get("/api/diagnostics/meters", archived_meters),
             web.get("/api/diagnostics", diagnostics_status),
             web.get("/api/diagnostics/dates", diagnostics_dates),
             web.get("/api/diagnostics/recent", diagnostics_recent),

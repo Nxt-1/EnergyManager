@@ -1,4 +1,5 @@
-import {DiagnosticsPage, marketSummary, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
+import {breakdown, cheapest, deliverySlots, publication} from '../src/energymanager/assets/market.js';
+import {DiagnosticsPage, collectionSummary, marketSummary, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -729,7 +730,7 @@ test('managed strategy generates actual HA cards and adopts new release layout w
   const manifest = {version: '4.2.0', demo: false, entities: {ev_soc: 'sensor.car', ess_soc: 'sensor.battery'}};
   const config = {type: 'custom:energymanager'};
   const layout = generateDashboard(config, manifest, {addon: 'synthetic_energy_manager', manifest});
-  assert.deepEqual(layout.views.map(view => view.path), ['overview', 'ev', 'profiles', 'diagnostics', 'settings']);
+  assert.deepEqual(layout.views.map(view => view.path), ['overview', 'ev', 'profiles', 'market', 'diagnostics', 'settings']);
   assert.ok(layout.views.every(view => view.sections.every(section => section.cards.every(card => card.type !== 'tile'))));
   assert.ok(layout.views.every(view => view.sections.every(section => section.cards.every(card => card.type !== 'history-graph'))));
   assert.ok(!JSON.stringify(layout).includes('iframe'));
@@ -2885,4 +2886,52 @@ test('Elia diagnostics separate delayed publication, history gaps and retry stat
   assert.match(text, /HTTP 503.*11:00/);
   assert.match(text, /5 of 12 days checked.*4 missing/);
   assert.match(text, /2 rejected timestamps/);
+});
+
+test('Synthetic Energie.be import estimate only taxes the supplier term and excludes annual charges', () => {
+  const tariff = {multiplier:1.02, margin:.49, vat:6, gsc:1.17, wkk:.39, excise:4.4732, contribution:0,
+    network:5.35, fixed:15, management:18.92, capacity:52.37};
+  for (const p of [-25, 0, 18.24]) {
+    const bill = breakdown(p, tariff);
+    assert.ok(Math.abs(bill.total - (1.0812*p + 11.9026)) < 1e-10);
+    assert.equal(bill.total, breakdown(p, {...tariff, capacity:200}).total);
+  }
+  const days = [{start:'2026-03-28T23:00Z', minutes:15, eur_mwh:[-250, null, 0, 10, 20, 30]}];
+  const slots = deliverySlots(days, tariff);
+  assert.equal(slots[0].wholesale, -25);
+  assert.ok(slots[0].value < 0);
+  assert.equal(slots[1].value, null);
+  assert.equal(cheapest(slots, 1, 0).start, slots[2].start);
+  assert.equal(cheapest(slots, 1, slots[2].start+1), null);
+  assert.equal(cheapest(slots, 2, 0), null);
+});
+
+test('Synthetic windows span real elapsed hours across midnight, DST and auction cutover', () => {
+  const days = [{start:'2025-09-30T21:00Z',minutes:60,eur_mwh:[100]},
+    {start:'2025-09-30T22:00Z',minutes:15,eur_mwh:[10,10,10,10]}];
+  const slots = deliverySlots(days);
+  assert.equal(cheapest(slots,2,0).value,5.5);
+  assert.equal(cheapest(slots,1,0).day,1);
+  slots.splice(1,1);
+  assert.equal(cheapest(slots,2,0),null);
+  for (const start of ['2026-03-29T00:00Z','2026-10-25T00:00Z']) {
+    const repeated = deliverySlots([{start, minutes:15, eur_mwh:Array(17).fill(-10)}]);
+    const best = cheapest(repeated,4,0);
+    assert.equal(best.start,Date.parse(start));
+    assert.equal(best.end-best.start,14400000);
+    assert.equal(best.value,-1);
+  }
+});
+
+test('Synthetic collection summary distinguishes current publications, retries, missing prices and rollover', () => {
+  const now='2026-12-19T13:00Z';
+  const market={current_price:{day:'2026-12-19',state:'complete',last_success:now},
+    current_tomorrow:{day:'2026-12-20',state:'awaiting publication',missing:96},
+    history_price:{coverage:{missing:3}}};
+  assert.deepEqual(collectionSummary(market,now,'Europe/Brussels'),['1 of 4 Elia feeds current',
+    'Updated 19/12/2026 14:00:00','Tomorrow awaiting publication','3 historical price gaps']);
+  assert.equal(collectionSummary(market,'2026-12-19T23:01Z','Europe/Brussels')[2],'Tomorrow unavailable');
+  assert.match(publication('retry',0,96),/retry/);
+  assert.equal(publication('complete',96,0),'Tomorrow published');
+  assert.match(publication('partial',95,1),/1 missing/);
 });

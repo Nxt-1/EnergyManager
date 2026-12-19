@@ -1,4 +1,5 @@
 import {localStamp} from './date-time.js';
+import {MarketPage} from './market.js';
 import {DiagnosticsPage, diagnosticsAttention} from './diagnostics.js';
 import {ApplianceProfilesPage} from './appliance-profiles.js';
 import {
@@ -120,7 +121,8 @@ export async function mountApplication(root, options = {}) {
   const profilesPage = new ApplianceProfilesPage($('profiles-panel'), api, lifecycle.signal, {native: options.native});
   const settingsPage = new SettingsPage($('settings-panel'), api, lifecycle.signal);
   const dateTimePicker = new DateTimePicker(() => state.policy.timezone, () => state.now, root);
-  const diagnosticsPage = new DiagnosticsPage($('diagnostics-panel'), api, lifecycle.signal, dateTimePicker, options.downloadUrl);
+  const marketPage = new MarketPage($('market-panel'), api, lifecycle.signal);
+  const diagnosticsPage = new DiagnosticsPage($('diagnostics-panel'), api, lifecycle.signal, dateTimePicker, options.downloadUrl, options.native);
   const evPage = new EVSchedulePage($('ev-panel'), {
     api,
     dateTimePicker,
@@ -471,7 +473,8 @@ export async function mountApplication(root, options = {}) {
     $('new-goal').disabled = false;
     $('app-version').textContent = ` ${state.version}`;
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
-    $('dashboard').hidden = ['settings', 'ev', 'profiles', 'diagnostics'].includes(page);
+    $('dashboard').hidden = ['settings', 'ev', 'profiles', 'market', 'diagnostics'].includes(page);
+    marketPage.setVisible(page === 'market');
     $('diagnostics-panel').hidden = page !== 'diagnostics';
     const attention = diagnosticsAttention(state);
     $('diagnostics-tab').dataset.attention = attention;
@@ -484,14 +487,15 @@ export async function mountApplication(root, options = {}) {
     $('ev-panel').hidden = page !== 'ev';
     $('settings-panel').hidden = page !== 'settings';
     $('native-setup').hidden = !!options.native || page !== 'settings';
-    for (const name of ['overview', 'ev', 'profiles', 'settings', 'diagnostics']) {
+    for (const name of ['overview', 'ev', 'profiles', 'market', 'settings', 'diagnostics']) {
       $(name === 'diagnostics' ? 'diagnostics-tab' : name).setAttribute('aria-selected', String(page === name));
     }
     $('connection').textContent = state.provenance.startsWith('SYNTHETIC') ? 'SYNTHETIC · Connected' : 'Connected';
+    root.querySelector('footer').hidden = page === 'market';
     root.querySelector('footer').textContent =
       `${state.control_enabled ? 'Hardware control enabled' : 'Hardware control disabled'} / Forecasts and planned costs are estimates.`;
     $('live').hidden = !!options.hideLive;
-    if (['settings', 'profiles', 'diagnostics'].includes(page)) return;
+    if (['settings', 'profiles', 'market', 'diagnostics'].includes(page)) return;
     if (page === 'ev') {
       evPage.render(state);
       if (pendingTrip) {
@@ -750,7 +754,7 @@ export async function mountApplication(root, options = {}) {
 
   function bannerTitle() {
     $('page-title').textContent = {overview: 'Overview', ev: 'EV',
-      profiles: 'Appliances', diagnostics: 'Diagnostics', settings: 'Settings'}[page];
+      profiles: 'Appliances', market: 'Market', diagnostics: 'Diagnostics', settings: 'Settings'}[page];
     tooltip.hidden = true;
   }
 
@@ -768,7 +772,7 @@ export async function mountApplication(root, options = {}) {
     render();
     if (name === 'settings') settingsPage.show();
   }
-  for (const name of ['overview', 'ev', 'profiles', 'settings', 'diagnostics']) $(name === 'diagnostics' ? 'diagnostics-tab' : name).onclick = () => showPage(name);
+  for (const name of ['overview', 'ev', 'profiles', 'market', 'settings', 'diagnostics']) $(name === 'diagnostics' ? 'diagnostics-tab' : name).onclick = () => showPage(name);
   function navigateRange(id) {
     if (!state) return;
     graphCursor.cancelNavigation();
@@ -878,7 +882,7 @@ export async function mountApplication(root, options = {}) {
   }, {
     signal: lifecycle.signal
   });
-  if (!options.native) page = ['#ev', '#profiles', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
+  if (!options.native) page = ['#ev', '#profiles', '#market', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
   bannerTitle();
   const recent = statePoller.recent;
   if (recent) {

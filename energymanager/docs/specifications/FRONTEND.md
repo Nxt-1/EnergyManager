@@ -6,7 +6,7 @@ This specification owns shared presentation and interaction. The feature owner d
 
 ## Native and standalone clients
 
-The native HA dashboard strategy uses the installed loader and release-owned frontend assets. The loader discovers the app through the authenticated Supervisor API, establishes or renews standard ingress and reads `/api/dashboard` for bootstrap protocol, version, mode and active mappings. Serve dependent assets consistently under the release version. Keep credentials and unsaved installation data out of the response. The standalone dashboard shares implementation with native Overview, EV, Appliances, Diagnostics and Settings. Follow the [native dashboard setup](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager-dashboard/README.md) and preserve personal dashboards.
+The native HA dashboard strategy uses the installed loader and release-owned frontend assets. The loader discovers the app through the authenticated Supervisor API, establishes or renews standard ingress and reads `/api/dashboard` for bootstrap protocol, version, mode and active mappings. Serve dependent assets consistently under the release version. Keep credentials and unsaved installation data out of the response. The standalone dashboard shares implementation with native Overview, EV, Appliances, Market, Diagnostics and Settings. Follow the [native dashboard setup](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager-dashboard/README.md) and preserve personal dashboards.
 
 Keep interactive state while refreshing data. Compact polling/live transport must respect focused editors, graph engagement, selected history, active dialogs and unsaved settings. Handle out-of-order responses and preserve acknowledged writes. Routine state reads do not start diagnostics jobs. The app owns dispatch/permission state. Native sensor transport supports HA history and genuine exposed readings. Rendering a widget cannot bypass guarded actions.
 
@@ -48,7 +48,7 @@ Use the existing Diagnostics navigation icon or standalone tab label. Show stead
 
 ### Shared planning banner
 
-On all five tabs of both dashboards, show the planning icon at the far left before the page title and any EV status. Keep the master hardware switch, Recalculate and Add goal in the same positions. On narrow screens the actions share a second row. Keep the separate EV hardware switch on the EV tab. Show the selected date range under the Power viewer title. Preserve hardware readiness, error and incident messages.
+On all six tabs of both dashboards, show the planning icon at the far left before the page title and any EV status. Keep the master hardware switch, Recalculate and Add goal in the same positions. On narrow screens the actions share a second row. Keep the separate EV hardware switch on the EV tab. Show the selected date range under the Power viewer title. Preserve hardware readiness, error and incident messages.
 
 Use an outlined circle with a green check for an accepted usable plan, a rotating orange arrow during calculation or replacement, a red exclamation mark for failure or no usable plan and grey dots while waiting for initial data or startup checks. Respect reduced motion. Changes to planning activity and the icon details must not move page content. The icon reports planning status independently of the hardware switch.
 
@@ -82,6 +82,12 @@ Use the displayed accepted plan and its matching review for future activity. Spl
 Show [recorded controller intent](ESS.md#strategic-activity-evidence) up to the current instant. Join adjacent periods with the same strategy and purposes across plan changes. Include recent changes while the graph archive is cached. Use the same coverage rule for historical plan purposes. An explicit peak override remains visible even without a review. Leave only unknown strategy white and explain restrictions in details. The Power viewer shows actual execution independently.
 
 Support tap, click and keyboard access to the segments. Start the compact dialog with Planned or History and the local time range. List each strategy once, with a square matching its lane colour and pattern before the name. Place its short explanation and supported energy or state of charge directly underneath. Stack overlapping purposes in display order and show each shared quantity once. In history, identify controller intent and distinguish additional planned purposes. Any recorded state of charge is independent of intent. Never imply confirmed execution. Leave the power profile and Power levels dropdown out of ESS details. Distinguish energy retained, released and stored. Keep financial results, alternative schedules and raw technical data out of these details. Retain technical evidence in Diagnostics. No additional graph annotations or default notifications.
+
+## Market
+
+Show two Brussels delivery days starting today or earlier. Provide previous, next and return-to-today actions. Plot signed [Elia](PERSISTENCE.md#belgian-market-archive) steps in c€/kWh at archived resolution with touch, pointer and keyboard inspection. Keep gaps open. Distinguish pending publication from retries. Mark now when visible.
+
+Switch between wholesale and [estimated import](ECONOMICS.md#informational-import-estimate). Show the first day's low, average and high over known intervals with partial counts, plus current price or, in history, next-day average. Highlight the selected cheapest contiguous 1, 2 or 4 elapsed hours by duration-weighted average across both days. Start at interval boundaries, from now for today's view. Skip incomplete windows. Prefer the earliest tie. Show unavailability explicitly. Preview tariff edits in the inspected interval's breakdown.
 
 ## Graph history and quarter peaks
 

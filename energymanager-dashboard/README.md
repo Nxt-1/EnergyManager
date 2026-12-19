@@ -22,7 +22,7 @@ components remain available through the add-on sidebar for standalone/fallback u
      type: custom:energymanager
    ```
 
-   The managed Overview, EV, Appliances, Diagnostics and Settings views appear on dashboard load.
+   The managed Overview, EV, Appliances, Market, Diagnostics and Settings views appear on dashboard load.
    Existing personal dashboards are not modified. An old `custom:energymanager-card`
    iframe configuration must be replaced by this strategy during this one-time migration.
 

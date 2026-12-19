@@ -12,6 +12,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
+**Implementation - Market and diagnostics 6.1.7** (`01a28f94-64eb-7772-898c-f746fd38aab1`), paired with Evaluate Elia data collection handoff (`01a28e88-7dc8-75c3-b811-468566fa586c`), owns `codex/market-617` in worktree 6870. Authorized for main and publication of the informational Market tab, editable import estimate and Data collection details only. Verify offline, then check CI, publication and registry provenance in `checkpoints/market-617.md`. No installation.
+
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 
 ## Active architecture and research

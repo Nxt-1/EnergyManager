@@ -1,3 +1,8 @@
+## 6.1.7 - Electricity market and data collection
+
+- Explore Belgian wholesale prices and the cheapest available 1, 2 and 4 hour periods in Market. Switch to My tariff for estimated import prices and edit the Energie.be preset for Fluvius Antwerpen. Planning, forecasts and control are unchanged.
+- Open Diagnostics → Data collection → Details for Elia updates, gaps and the latest saved local meter readings.
+
 ## 6.1.6 - Overview and EV status
 
 - Overview replaces Planning with Now, 24h and 7d views. Power, sessions and SoC share the same range. Seven-day costs stay at the bottom.

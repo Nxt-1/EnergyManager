@@ -12,6 +12,16 @@ Apply losses at the source/physical boundaries in the model. Respect the known o
 
 Integrate forecast import and export at their own signed rates over actual future overlaps. Negative prices retain their sign. For each installation-local month let `B` be the [established baseline](#existing-quarter-limits) in kW and `P` the greatest covered quarter demand including any measured prefix. Apply the applicable capacity rate to `max(0, P − B)` once per month. Do not rebill elapsed energy, charge for unused permission or count forecast peak costs again in stock valuation. Preserve the frozen rates, stock values, quantities, units and separate components for independent reconstruction.
 
+## Informational import estimate
+
+[Market](FRONTEND.md#market) uses the current editable preset for every delivery date, including historical dates. Keep earlier saves with their timestamps and reject stale edits. No automatic expiry or SMR3 prerequisite. The estimate has no authority over live rates, exports, planning, forecasts or control. Full contract comparison remains deferred under [ARCH-016](../BACKLOG.md#arch-016--dynamic-tariff-comparison).
+
+The December 2026 Energie.be Elektriciteit dynamisch online preset for Fluvius Antwerpen uses wholesale `p` in c€/kWh (archived EUR/MWh divided by 10). Apply 6% VAT only to the supplier term. The remaining variable charges already include VAT.
+
+`(1.02 × p + 0.49) × 1.06 + 1.17 GSC + 0.39 WKK + 4.4732 excise + 0 energy contribution + 5.35 network = 1.0812 × p + 11.9026`
+
+Show the €15/year supplier fee, €18.92/year data management and €52.37/kW/year capacity rate separately. Exclude them from the chart, daily metrics and period ranking.
+
 ## Peak authority
 
 Use the genuine incurred monthly peak and the configured billing floor (starter 2.5 kW) as the sunk-cost baseline. Reset the billing period in installation local time. A projected peak remains forecast evidence until it is actually recorded. Quarter demand comes from imported energy divided by the fixed quarter duration. Instantaneous connection/device limits are separate. At publication and execution retain the measured current-quarter prefix.

@@ -271,3 +271,85 @@ def test_heat_pump_units_archive_independent_changes(database, tmp_path):
         assert second["heat_pump_outdoor_kw"]["received_at"] == (at + timedelta(seconds=1)).isoformat()
     finally:
         db.close()
+
+
+async def test_synthetic_market_settings_are_independent_and_revisioned(tmp_path):
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from energymanager.market_view import PRESET, TARIFF_KEY
+    from energymanager.service import Application
+    from energymanager.store import Store
+    from energymanager.web import create_web
+
+    store = Store(tmp_path / "synthetic.sqlite")
+    application = Application(store)
+    policy, revision = application.policy, application.revision
+
+    async def noop():
+        pass
+
+    application.start = application.close = noop
+    headers = {"X-EnergyManager": "1"}
+    async with TestClient(TestServer(create_web(application))) as client:
+        result = await (await client.get("/api/market")).json()
+        assert not result["enabled"] and not result["days"]
+        assert result["tariff"]["values"] == PRESET
+        assert (await client.get("/api/market?day=2050-01-01")).status == 400
+        assert (await client.get("/api/diagnostics/meters")).status == 404
+        assert (await client.get("/market.js")).status == 200
+        path = "/api/market/tariff"
+        change = {"revision": 0, "values": {**PRESET, "margin": 1.25}}
+        assert (await client.post(path, json=change)).status == 403
+        for invalid in ({}, {**PRESET, "vat": 101}, {**PRESET, "excise": True}, {**PRESET, "extra": 0}):
+            assert (await client.post(path, json={"values": invalid, "revision": 0}, headers=headers)).status == 400
+        saved = await (await client.post(path, json=change, headers=headers)).json()
+        assert saved["revision"] == 1 and saved["values"] == change["values"] and saved["saved_at"]
+        assert (await client.post(path, json=change, headers=headers)).status == 400
+        assert (await client.post(path, json={"values": PRESET, "revision": 1}, headers=headers)).status == 200
+        assert (await (await client.get("/api/market")).json())["tariff"]["revision"] == 2
+        records = store.get(TARIFF_KEY)
+        assert [r["values"] for r in records] == [change["values"], PRESET]
+        assert all(r["saved_at"] for r in records)
+        assert application.policy == policy and application.revision == revision
+
+
+def test_synthetic_market_display_archive(database, tmp_path):
+    from datetime import UTC, datetime
+
+    from energymanager.market_view import PRESET, market_view, meter_evidence, save_tariff
+
+    store = PostgresStore(database, tmp_path / "synthetic")
+    store.enable_market()
+    try:
+        db = store.connection
+        market.migrate(db)
+        day = date(2025, 9, 30)
+        for delivery in (day, day + elia.DAY, date(2026, 3, 29), date(2026, 10, 25)):
+            raw = auction(delivery)[:-1]
+            market.save(db, "price", delivery, "current", elia.parse("auctionresultsqh", delivery, raw),
+                        datetime.now(UTC))
+        raw[0]["price"] = 0
+        market.save(db, "price", delivery, "current", elia.parse("auctionresultsqh", delivery, raw),
+                    datetime.now(UTC))
+        now = datetime.now(UTC) + timedelta(days=365)
+        saved = save_tariff(store, {"values": {**PRESET, "vat": 9}, "revision": 0}, now)
+        historical = market_view(store, now, str(day))
+        assert historical["tariff"] == saved
+        hourly, quarters = historical["days"]
+        assert hourly["minutes"] == 60 and hourly["eur_mwh"] == [-12.34] * 23 + [None]
+        assert quarters["minutes"] == 15 and quarters["eur_mwh"] == [-12.34] * 95 + [None]
+        assert len(market_view(store, now, "2026-03-29")["days"][0]["eur_mwh"]) == 92
+        assert market_view(store, now, "2026-10-25")["days"][0]["eur_mwh"] == [0] + [-12.34] * 98 + [None]
+        mappings = {"grid_import_kwh": "sensor.p1", "heat_pump_outdoor_kw": "sensor.outdoor",
+                    "grid_export_kwh": "sensor.missing", "heat_pump_kw": "sensor.retired"}
+        for entity, value in [("sensor.p1", 42), ("sensor.old", 99)]:
+            readings = {"grid_import_kwh": {"entity_id": entity, "value": value},
+                        "heat_pump_outdoor_kw": {"entity_id": "sensor.outdoor", "value": 0}}
+            db.execute("INSERT INTO events(at,kind,body) VALUES (?, 'meter_readings', ?)",
+                       (now, json.dumps({"source_readings": readings})))
+        meters = meter_evidence(store, mappings)["meters"]
+        assert len(meters) == 3 and meters[0]["reading"]["value"] == 42
+        assert meters[0]["recorded_at"] == now.isoformat()
+        assert meters[1]["recorded_at"] is None and meters[2]["reading"]["value"] == 0
+    finally:
+        store.close()

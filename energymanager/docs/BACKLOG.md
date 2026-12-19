@@ -18,7 +18,7 @@ Foundation-model or other advanced ML ideas need substantially more evidence. No
 
 ### ARCH-016 — Dynamic tariff comparison
 
-Comparison remains deferred. [Elia collection](specifications/PERSISTENCE.md#belgian-market-archive) provides research evidence. Establish the current contract, meter SMR3 status and usable quarter-hour history. Comparison method, verified contract index, unpublished-price fallback and any charging policy changes remain open. Dated tariff cards are reference material.
+Comparison remains deferred. The [informational import estimate](specifications/ECONOMICS.md#informational-import-estimate) is separate. [Elia collection](specifications/PERSISTENCE.md#belgian-market-archive) provides research evidence. Establish the current contract, meter SMR3 status and usable quarter-hour history. Comparison method, verified contract index, unpublished-price fallback and any charging policy changes remain open. Dated tariff cards are reference material.
 
 ### ARCH-017 — Dynamic peak headroom
 

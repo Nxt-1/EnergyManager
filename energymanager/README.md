@@ -1,6 +1,6 @@
 # EnergyManager application
 
-The EnergyManager Home Assistant app provides joint EV, ESS and managed Bosch planning. It reads pushed HA inputs for live control and forecasts independently. The standalone and native dashboards share Overview, EV, Appliances, Diagnostics and Settings.
+The EnergyManager Home Assistant app provides joint EV, ESS and managed Bosch planning. It reads pushed HA inputs for live control and forecasts independently. The standalone and native dashboards share Overview, EV, Appliances, Market, Diagnostics and Settings.
 
 Start with the [app and installation guide](DOCS.md). The [native dashboard guide](../energymanager-dashboard/README.md) explains its optional managed dashboard. [Release notes](CHANGELOG.md) list version changes.
 

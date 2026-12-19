@@ -1,5 +1,7 @@
 import {previousPlanStatus} from './planning-activity.js';
-import {localDateTime, localInstant, localStamp, parseDayFirst, validLocal} from './date-time.js';
+import {historyReading} from './ha-history.js';
+import {publication} from './market.js';
+import {dayFirst, localDateTime, localInstant, localStamp, parseDayFirst, validLocal} from './date-time.js';
 import {notificationStatus, userMessage} from './display.js';
 
 const duration = seconds => Number.isFinite(seconds) ? ` · ${seconds.toFixed(1)} s` : '';
@@ -104,6 +106,28 @@ export function periodLabel({start, end}, zone) {
   return `${from} – ${until} · ${elapsed(micros(end) - micros(start))}`;
 }
 
+const meterLabels = {
+  grid_import_kwh: 'P1 · Grid import', grid_export_kwh: 'P1 · Grid export', ev_total_kwh: 'go-e · Charger total',
+  heat_pump_indoor_kw: 'Heat pump · Indoor unit', heat_pump_outdoor_kw: 'Heat pump · Outdoor unit'
+};
+
+export function collectionSummary(market, now, zone) {
+  const today = localDateTime(now, 'Europe/Brussels').slice(0, 10);
+  const feeds = ['price', 'load', 'solar', 'wind'].map(key => market['current_' + key]);
+  const current = feeds.filter(row => row?.day === today && row.last_success && !row.error &&
+    ['complete', 'partial', 'checking'].includes(row.state));
+  const latest = feeds.map(row => row?.last_success).filter(Boolean).sort().at(-1);
+  const next = new Date(Date.parse(today) + 86400000).toISOString().slice(0, 10);
+  const row = market.current_tomorrow;
+  const state = row?.day === next || row?.failed_day === next ? row.state : null;
+  const gaps = market.history_price?.coverage?.missing;
+  const partial = current.filter(row => row.state === 'partial').length;
+  return [current.length + ' of 4 Elia feeds current' + (partial ? ' · ' + partial + ' partial' : ''),
+    latest ? 'Updated ' + localStamp(latest, zone) : 'Awaiting update',
+    publication(state, ['complete', 'partial'].includes(state), state === 'complete' ? 0 : row?.missing),
+    gaps == null ? 'History unavailable' : gaps + ' historical price gap' + (gaps === 1 ? '' : 's')];
+}
+
 export function marketSummary(market, zone) {
   const stamp = at => at ? localStamp(at, zone) : 'pending';
   const lines = [];
@@ -115,6 +139,8 @@ export function marketSummary(market, zone) {
       if (!row) continue;
       const label = name + (group === 'history' ? ' history' : '');
       lines.push('', label + ' · ' + row.state + (row.dataset ? ' · ' + row.dataset : ''));
+      if (row.day) lines.push('Delivery day ' + dayFirst(row.day));
+      if (row.failed_day) lines.push('Failed delivery day ' + dayFirst(row.failed_day));
       lines.push('Last attempt ' + stamp(row.attempt) + ' · Last success ' + stamp(row.last_success));
       if (row.error) lines.push(row.error + ' · Retry ' + stamp(row.retry_at));
       const span = row.coverage;
@@ -140,7 +166,8 @@ function historySummary(coverage, zone) {
 }
 
 export class DiagnosticsPage {
-  constructor(root, api, signal, picker, downloadUrl = path => `./api/${path}`) {
+  constructor(root, api, signal, picker, downloadUrl = path => `./api/${path}`, native = false) {
+    this.native = native;
     this.root = root;
     this.api = api;
     this.downloadUrl = downloadUrl;
@@ -174,6 +201,20 @@ export class DiagnosticsPage {
         <h2 data-outcome></h2><p data-result></p><p data-recorded></p><p data-identity></p>
         <a data-archive class="decision-file primary" download>Download JSON</a>
       </section></article>
+      <article class="card" data-collection hidden>
+        <div class="diagnostic-row"><h2>Data collection</h2>
+          <button data-details class="diagnostic-nav">Details →</button></div>
+        <div class="collection-row" data-feeds></div>
+        <div class="collection-row"><span>Local meters</span><span data-count></span></div>
+      </article>
+      <section data-collection-detail hidden>
+        <button data-close-collection class="diagnostic-nav">← Diagnostics</button>
+        <article class="card"><div class="diagnostic-row"><h2>Local meters</h2><small>Last saved in PostgreSQL</small></div>
+          <div data-meters></div></article>
+        <article class="card"><h2>Elia archive</h2>
+          <p>The exact EPEX price reference is unverified. Missing intervals remain open.</p>
+          <div data-publications></div></article>
+      </section>
       <article class="card"><div class="diagnostic-row">
         <div><h2>Planning dataset</h2><small>Export a period of household history as a ZIP.</small></div>
         <button data-check>Analyze full history</button></div>
@@ -196,10 +237,6 @@ export class DiagnosticsPage {
         </div>
       </form>
       <p data-status role="status"></p>
-      <details data-market hidden><summary>Belgian market data · Elia</summary>
-        <p>Reference prices are unverified. Missing intervals are left open.</p>
-        <p data-publications style="white-space:pre-line"></p>
-      </details>
       <section data-ready class="diagnostic-export" hidden>
         <strong data-title role="status"></strong><p data-included></p>
         <div class="diagnostic-actions">
@@ -213,6 +250,16 @@ export class DiagnosticsPage {
       <small>Downloads contain household data. Keep them private.</small>`;
     this.$ = name => root.querySelector(`[data-${name}]`);
     this.$('trace').href = this.downloadUrl('diagnostics/recent');
+    this.$('details').onclick = () => {
+      this.root.classList.add('collection-open');
+      this.$('collection-detail').hidden = false;
+      this.$('close-collection').focus();
+      this.loadMeters();
+    };
+    this.$('close-collection').onclick = () => {
+      this.closeCollection();
+      this.$('details').focus();
+    };
     this.$('recent').onclick = () => this.showCalculations();
     this.$('back').onclick = () => {
       this.$('log').hidden = true;
@@ -248,9 +295,14 @@ export class DiagnosticsPage {
   }
 
   setVisible(visible, state) {
-    if (visible) this.zone = state.policy.timezone;
+    if (visible) {
+      this.zone = state.policy.timezone;
+      this.now = state.now;
+    }
     if (visible && !this.visible) this.poll(true);
     if (!visible && this.visible) {
+      this.closeCollection();
+      this.nextMeters = 0;
       this.$('record').hidden = this.$('log').hidden = true;
       this.$('quick').hidden = false;
     }
@@ -283,6 +335,82 @@ export class DiagnosticsPage {
       this.currentId = plan?.id;
       for (const [label, row] of this.labels || []) label.textContent = calculationLabel(row, this.currentId);
     }
+  }
+
+  closeCollection() {
+    this.root.classList.remove('collection-open');
+    this.$('collection-detail').hidden = true;
+  }
+
+  async loadMeters() {
+    if (this.readingMeters) return;
+    this.readingMeters = true;
+    if (!this.$('count').textContent) this.$('count').textContent = 'Checking saved readings…';
+    this.nextMeters = Date.now() + 60000;
+    const target = this.$('meters'), count = this.$('count');
+    try {
+      const {meters} = await this.api('diagnostics/meters');
+      const saved = meters.filter(m => m.recorded_at).length;
+      count.textContent = meters.length ? `${saved} of ${meters.length} configured sensors have saved readings` :
+        'No local meters configured';
+      target.replaceChildren();
+      if (!meters.length) target.textContent = count.textContent;
+      for (const {key, entity, recorded_at, reading} of meters) {
+        const row = document.createElement('div');
+        row.className = 'collection-meter';
+        const label = meterLabels[key];
+        const value = Number.isFinite(reading?.value) && !reading.error ?
+          (reading.unit === 'kW' ? Math.round(reading.value * 1000) + ' W' : reading.value + ' kWh') :
+          recorded_at ? 'Unavailable' : 'No saved reading';
+        row.innerHTML = `<div></div>${historyReading(value, [entity], {native: this.native, label})}<div></div>`;
+        row.firstChild.textContent = label;
+        const source = document.createElement('small');
+        source.textContent = entity;
+        row.firstChild.append(source);
+        if (recorded_at) {
+          row.lastChild.textContent = 'Saved ' + localStamp(recorded_at, this.zone);
+          const reported = document.createElement('small');
+          reported.textContent = reading.reported_at ? 'Reported ' + localStamp(reading.reported_at, this.zone) :
+            'No source timestamp';
+          row.lastChild.append(reported);
+        }
+        if (reading?.error) {
+          const error = document.createElement('small');
+          error.className = 'error';
+          error.textContent = reading.error;
+          row.append(error);
+        }
+        target.append(row);
+      }
+    } catch {
+      count.textContent = target.textContent = 'Saved readings unavailable. Check the PostgreSQL archive.';
+    } finally {
+      this.readingMeters = false;
+    }
+  }
+
+  renderCollection(market) {
+    this.$('collection').hidden = false;
+    const feeds = this.$('feeds');
+    const summaries = collectionSummary(market, this.now, this.zone);
+    if (feeds.textContent !== summaries.join('')) feeds.replaceChildren(...summaries.map(text => {
+      const span = document.createElement('span');
+      span.textContent = text;
+      return span;
+    }));
+    if (!this.nextMeters || Date.now() >= this.nextMeters) this.loadMeters();
+    const text = marketSummary(market, this.zone);
+    const target = this.$('publications');
+    if (this.publicationText === text) return;
+    this.publicationText = text;
+    target.replaceChildren(...text.split('\n\n').filter(Boolean).map(block => {
+      const card = document.createElement('div');
+      const [heading, ...lines] = block.split('\n');
+      const title = document.createElement('strong');
+      title.textContent = heading;
+      card.append(title, document.createTextNode(lines.length ? '\n' + lines.join('\n') : ''));
+      return card;
+    }));
   }
 
   decisionUrl(id) {
@@ -376,11 +504,7 @@ export class DiagnosticsPage {
         if (!polling || this.pollError) this.$('error').textContent = '';
         this.pollError = false;
         this.zone = result.timezone;
-        if (result.market) {
-          this.$('market').hidden = false;
-          const text = marketSummary(result.market, this.zone);
-          if (this.$('publications').textContent !== text) this.$('publications').textContent = text;
-        }
+        if (result.market) this.renderCollection(result.market);
         this.job = result.job;
         this.artifacts = result.artifacts || [];
         this.render();
