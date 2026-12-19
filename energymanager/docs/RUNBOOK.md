@@ -18,11 +18,38 @@ For project coordination, message another chat only when the assigned work is co
 or when a question needs that chat's answer to proceed. This applies in both directions.
 Verify the registered destination chat ID/host and link the task. Record routine progress
 and CI run links in the existing checkpoint. The implementation chat owns verification,
-integration and authorized publication, including waiting for remote checks. The
-architecture chat can answer a question and end its turn. Record durable answers in
-the maintained contract or decision and current ownership or blockers in WORK_STATE.md.
-New behavior or expanded scope returns to the user. Continue independent authorized work
-while awaiting a reply.
+integration and authorized publication, subject to the external dependency rules in
+AGENTS.md. Neither chat waits for the other. Record durable answers in the maintained
+contract or decision and current ownership or blockers in WORK_STATE.md. New behavior
+or expanded scope returns to the user. Continue independent authorized work if useful.
+Otherwise record the dependency and end the turn.
+
+### Maintaining work state
+
+Keep [WORK_STATE.md](WORK_STATE.md) short enough to read at the start of every task.
+Before editing, compare the current file, published main and any announced drafts.
+Reconcile changes by topic and preserve other owners' updates.
+
+1. **Start.** Register each authorized implementation once. Record the owner and
+   counterpart, actual chat IDs and host, scope, checkout or branch, target release
+   if assigned, dependencies and next action. Keep design discussions under research
+   until the user authorizes implementation.
+2. **Update.** Edit the existing entry when scope, ownership or status changes.
+   Keep blocked work visible with the unresolved dependency and who can clear it.
+   Record detailed results and workflow links in the external checkpoint.
+3. **Release.** Distinguish the commit on main, successful publication, verified
+   registry image and operator-confirmed installation. Update the baseline in place
+   with the version, commit and evidence. Keep any outstanding check explicit.
+   Record results that arrive after a push in the checkpoint and reconcile them
+   at the next authorized documentation update.
+4. **Close.** Once the authorized scope and all required gates pass, preserve release
+   changes in the [changelog](../CHANGELOG.md), contracts in the specifications,
+   rationale in [Decisions](DECISIONS.md) and reusable evidence in
+   [Verification](VERIFICATION.md) or its linked records. Remove the completed
+   entry after confirming those records are accessible. Carry forward only genuine
+   follow-ups with their owner, authority and next action. Move deferred ideas to
+   the [backlog](BACKLOG.md). Retire local preservation notes only after the
+   underlying work has been reconciled or explicitly released for cleanup.
 
 ### Task-specific implementation chats
 
@@ -32,22 +59,21 @@ Automate these steps within the ordinary task flow; no recurring polling task is
 
 1. Create a fresh chat in the EnergyManager project and follow the existing isolation
    rules. Use the configured model/reasoning defaults unless the user specifies them.
-   Do not fork the old implementation history. If creation is pending, wait for that
-   creation rather than issue a duplicate request.
+   Do not fork the old implementation history. If creation is pending, record the
+   request and end the turn. Do not issue a duplicate request. On resumption, confirm
+   the actual chat identity before registration.
 2. Name it **Implementation — [short task name]**. Include a release number only when
    assigned; the task, not an assumed version, determines its identity.
 3. Supply a concise initial brief with the explicit authorization/scope, relevant
    architecture/backlog section links, acceptance criteria, architecture-chat identity,
    dependencies and starting-state constraints that matter. Refer to existing documents;
    do not copy transcripts, whole specifications, old logs or create another handoff file.
-4. Register the actual title, chat ID/host, architecture counterpart and current task
-   ownership in WORK_STATE.md. Add branch/release, state, next action and evidence only
-   as useful. Keep one current task record; update it rather than append a journal.
+4. Register the actual title and task details following [Maintaining work state](#maintaining-work-state).
 5. Keep the same chat for related fixes, retries, verification and release. Starting a
    different task requires a new user request; do not launch unrelated follow-ups.
 6. When the authorized outcome and required verification/integration/publication are
-   complete, save a concise completion report and evidence links, reconcile the shared
-   task record and report completion to the registered architecture counterpart. Then
+   complete, save a concise completion report and evidence links, close the
+   [work state entry](#maintaining-work-state) and report completion to the registered architecture counterpart. Then
    archive the completed implementation chat using the app tool. This is standing
    authorization for that completion message and archiving, not permanent deletion.
    Keep incomplete, failed, paused, blocked or decision-pending chats open. Worktree
@@ -61,6 +87,16 @@ must be explicitly authorized before starting new runs. Preserve the task chat t
 related preparation, fixes and tests; archive only after its authorized operation is
 complete and the completion report has been received. Leave decision-pending or
 unfinished work open. This does not change live-operation or delivered-code boundaries.
+
+## Solver changes
+
+Apply this procedure to changes that can affect solver behaviour, including small changes to candidate generation, search order, budgets, objectives or the mathematical model. Scale the experiments to the risks and trace indirect effects across the joint plan.
+
+1. **Define what must hold.** Identify the affected specifications and the general behaviour under review. Preserve joint EV, ESS and appliance planning, service and recovery priorities, physical and permission constraints, economic calibration, independent verification and retention of the best verified schedule. Bring any proposed change to these rules to the user for an explicit decision.
+2. **Research before implementation.** Keep the triggering example as a regression case. Compare plausible approaches across historical inputs, original V6 research cases and labelled synthetic variations. Include cases where the opposite choice should win. Check which alternatives the search actually generates as well as how it ranks supplied alternatives.
+3. **Compare like for like.** Follow [frozen comparisons](#frozen-ev-replays-and-comparisons) against the published baseline. Match inputs, prior state, budgets and environment. Record per-case service, cash, stock-adjusted cost, full score and components, EV delivery and transitions, ESS recovery and final stocks, grid peaks, appliance outcomes, time to first verified schedule, total time, memory and timeouts. Test restricted budgets and retention on interruption. Investigate every material regression individually, even when averages improve.
+4. **Review with the user.** Present the evidence, trade-offs, uncertainty and proposed acceptance criteria before choosing an approach. Research approval alone gives no implementation authority.
+5. **Requalify before adoption.** Map the change against [all 20 V6 cases](research/V6_F7_CASES.md#owners-and-status). Explain unaffected cases and rerun affected experiments, paired comparisons and the full application regression suite on the authorized integrated change. Record missing coverage, unresolved results and differences from baseline. Review results with the user before adoption. The [normal verification and release gates](#verification-sequence-and-stopping-rules) still apply.
 
 ## Verification sequence and stopping rules
 
@@ -88,9 +124,12 @@ complete, retaining compact hash/result evidence. Do not repeat a successful int
 unless a relevant change affects it. Keep full build/test output in external run logs
 and return concise results or the relevant failure excerpt to the chat.
 
-Finish when the authorized outcome and required checks pass. Do not add optional
-features, extra rounds of review or broader cleanup solely to continue polishing.
-Report genuine remaining limitations and hand off unresolved policy choices explicitly.
+Finish when the authorized outcome and required checks pass. If remote checks or
+external dependencies remain pending, record their status and end the turn instead of
+waiting. Do not mark the task complete, archive its chat or retire its worktree while
+required gates remain unresolved. Do not add optional features, extra rounds of review
+or broader cleanup solely to continue polishing. Report genuine remaining limitations
+and hand off unresolved policy choices explicitly.
 
 ## Local development workspace and completion-based cleanup
 
@@ -273,6 +312,14 @@ branch results, check the publication job explicitly. It was skipped on the
 [6.0.0 main push](https://github.com/Nxt-1/EnergyManager/actions/runs/49822617306).
 Verify the registry digest separately.
 
+After applicable local verification, initiate the authorized remote workflow and record
+the exact revision, workflow link, pending status and next gated action in the task
+checkpoint. Return control to the user without polling or waiting. On resumption,
+check the relevant outcome once for that revision before continuing. If the result is
+still pending, end the turn unless independent authorized work remains. If the user
+reports a failure, investigate the relevant evidence and repeat affected checks. Never
+treat a pending run as passed or bypass required CI, integration or publication gates.
+
 Keep application releases ordered on main. Integrate earlier releases and reconcile
 latest shared documents and announced drafts before publication; preserve unrelated
 changes. For an authorized application release, match the version in `config.yaml`,
@@ -295,8 +342,9 @@ Build locally with `--outdir` in an external run directory. Verify packaged runt
 code/assets/defaults against the intended source, and import the built wheel from an
 isolated location that cannot silently load the checkout. Linux container verification
 remains required when the local Windows host has no Docker. Capture source revision,
-package identity and substantive failures in the task checkpoint; later remote outcomes
-belong there and in the final report, without a verification-only follow-up commit.
+package identity and substantive failures in the task checkpoint. Record known remote
+outcomes and pending checks in the checkpoint and reply. Update them on resumption
+when confirmed, without a verification-only follow-up commit.
 Linux CI runs `bash energymanager/tools/verify_image.sh` on the release Dockerfile using the manifest version. After an authorized publication, supply the already pulled digest reference as its only argument to exercise the exact registry image without rebuilding. Check registry provenance separately. Public image publication does not authorize installation deployment.
 
 ## Backup, recovery and rollback

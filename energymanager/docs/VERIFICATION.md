@@ -4,6 +4,8 @@ Read the tested revision, scope and limitations before reusing an outcome. Curre
 
 ## 6.1.0 EV continuity
 
+In the 6.0.15 offline replay of the December export, the search produced seven Sunday charging starts even without the previous plan. Rounding power requests below the charger's 1.38 kW minimum produced intermittent 6 A commands. The search missed continuous alternatives that the existing scoring rules preferred. All 16 single-run alternatives tested on 20 or 25 December improved the total score while delivering the same EV energy and meeting all nine goals. Only three reduced stock-adjusted cost. See `checkpoints/ev-fragmentation-20261219.md` and `research/ev-fragmentation-20261219/comparisons.json`.
+
 The [interruption comparison](specifications/OPTIMIZATION_MODEL.md#provisional-search-sequence) was tested offline against 6.0.19 at `235e463`. The original three experimental proposals and the adaptive search were separate arms. All three used the same frozen inputs and time limits. The export retained its prior proposal. Reconstructed historical cases 001–004 used 0.93 AC efficiencies and a 4 kW automatic setting.
 
 | Input | Forecast interruptions before / after | EV delivery kWh | Cash change EUR | Stock-adjusted change EUR | Peak kW before / after |
@@ -19,6 +21,10 @@ Both experimental arms selected the same commands at 30 seconds and the original
 `tests/test_v6_continuity.py` covers the adaptive choices around running and queued appliances, trip boundaries, partial delivery, recovery order, peak certification and rejection. Two equal-cost merges were found while the tighter fixed deadline retained the split. The one-second recovery comparison still prefers an 18-second offset to 19 seconds despite later full restoration.
 
 In six five-minute rolling comparisons and four extensions there were no additional executed restarts. Two optional solar traces delivered 0.160 and 0.183 kWh more across replans. Forecast cash rose by 3.14 and 2.82 eurocents, with stock-adjusted changes of +0.25 and −0.48 eurocent. Equal delivery in one comparison does not fix later optional purchases. These are synthetic and historical observations. See external `runs/ev-continuity-610/review.md` and `checkpoints/ev-continuity-610.md` for the [20-case](research/V6_F7_CASES.md#owners-and-status) assessment and limits.
+
+## 6.0.15 referee departure reminders
+
+Offline checks covered delayed synchronization, retries, rescheduling and user overrides for outbound referee drives. [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50309086858) passed at `48f896f`. See `checkpoints/referee-reminder.md` for image provenance and test limits. Live Google notification delivery remains unverified.
 
 ## 6.0.2 ESS measurement gaps
 
@@ -44,6 +50,10 @@ Synthetic checks on a draft based on `1f8fafa` interleaved AC Solar, P1, EV and 
 
 See `checkpoints/live-measurement-settling.md` in the external development workspace for the checkout, actual checks and environment limits. The exercise used synthetic measurements and endpoints.
 
+## P1 quarter rollover
+
+At 00:30 on 2 December 2026 the controller carried 0.664 kWh from the previous quarter across the P1 reset. It used 0.865 kWh while P1 showed 0.201 kWh, triggering a false ESS peak override. The [fix](https://github.com/Nxt-1/EnergyManager/commit/19c7e6775737ee4ff11b6ca4dc7e599920c00803) passed [main CI](https://github.com/Nxt-1/EnergyManager/actions/runs/46908773655) and shipped in 5.0.11. See `checkpoints/p1-quarter-rollover.md` for offline checks and `checkpoints/ev-calendar-cutover.md` for publication evidence.
+
 ## V5 seed canonicalization and transfer
 
 The retained commissioning audit on 5.0.2 (`a1cca4b`) found 199 row violations after canonicalization and zero in the native seed. A bounded replay on the same revision and protocol-2 digest reproduced both counts. On HiGHS 1.15.1 the canonical hint was rejected and the raw hint was accepted. Both returned independently valid plans at EUR 82.957269. The original evidence is in external `runs/readiness-warm-start-seed-audit/` and `runs/readiness-warm-start-historical-20261130-221249/`. The repeat is in `runs/arch-038-protocol-2-replay/`.
@@ -65,17 +75,28 @@ Saved history was analyzable at 2,792 of 2,846 quarter boundaries. Six observed 
 
 User-operated testing on 15–16 November accepted the [working envelope](specifications/EV.md#ford-puma--go-e-operating-constraints) with stated limits. Larger current reductions caused persistent stops, including 2 A/5 s. One-amp reductions passed two 30-minute tests at 30 s and one at 5 s. Before later mixed runs, the phase-only sequence had 46 successful transitions and one failed three-phase start. Two mixed runs totaling about 119 min had 28/28 phase transitions, 480 one-amp drops and 48 direct 6→16 A increases, without reported faults or sampled delivery interruption after startup. Small negative samples preceded all 28 mixed restarts. Five-second sampling cannot exclude briefer interruptions. Keep the accepted three-phase extrapolation and hardware uncertainty distinct. Ford app/climate interventions recovered observed sessions without establishing device-side recovery policy or root cause. Original evidence is in `evidence/ev-error-investigation/`.
 
-The retained 15 November test logs show about 1–3 s for stop confirmation and 0–1 s from selector request to the test's start request at whole-second resolution. Successful mixed-run transitions took about 91–93 s overall with 6 A already configured. These traces leave application selector readiness, stopped current preparation and the split after the start request unmeasured. In the retained 8 November backup comparison, 6 A starts with no preceding selector write recorded had median request-to-sampled-delivery times of 34.9 s on one phase (26 successful starts) and 35.2 s on three phases (four successful starts). The force request and first sample bound these observations. The [EV forecast](specifications/EV.md#planning-forecast) records the approved defaults.
+The retained 15 November test logs show about 1–3 s for stop confirmation and 0–1 s from selector request to the test's start request at whole-second resolution.
+
+In the 16 November mixed runs (`20261116T160113` and `20261116T174202`), successful transitions took about 91–93 s overall with 6 A already configured. The first positive power samples appeared about 25–30 s into the block following the restart request. These traces leave application selector readiness, stopped current preparation and the split after the start request unmeasured. The EV charging errors architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` retains the analyses. The test automation is in `research/ev-error-investigation/ev-mixed-test.yaml`.
+
+In the retained 8 November backup comparison, 6 A starts with no preceding selector write recorded had median request-to-sampled-delivery times of 34.9 s on one phase (26 successful starts) and 35.2 s on three phases (four successful starts). The force request and first sample bound these observations. The [EV forecast](specifications/EV.md#planning-forecast) records the approved defaults.
 
 The separate incident `c29652d93af042009046da0f4315aff3` showed one-phase charging, a planned stop and failed three-phase 6 A delivery. Recovery did not reboot. Hours later manual acknowledgement preceded successful one-phase charging. It does not establish immediate or same-phase recovery. EV-A015 offline evidence in `checkpoints/ev-a015/implementation.md` uses fake device frames, delayed readback, both phase transitions and independent timing/source audit. No live validation of the delivered protocol follows.
 
+### EV forecast timing consolidation (ARCH-037)
+
+EnergyManager [5.0.4 was published](https://github.com/Nxt-1/EnergyManager/actions/runs/46508741819) at `c62a26b`. All 307 scoped tests passed. The configured and routed synthetic fixtures accepted their first plans in 117.004 s and 115.723 s respectively. See `checkpoints/arch-037-ev-timing.md` for the checks, image provenance and [forecast timing evidence](https://github.com/Nxt-1/EnergyManager/blob/c62a26b46547e5a47edaabd5e4e59f3a5bce7159/energymanager/docs/specifications/EV.md#planning-forecast). These checks did not verify installation or live behavior.
+
 ## Retained research and baselines
 
+- The synthetic protocol-1 fixture `runs/ev-a015-legacy-proof.json` was produced on 4.7.3 (`bb782b3`). Its provenance and checksum are in `checkpoints/ev-a015/legacy-proof-provenance.json`. Commit `bcbeebf` retained the 130 s phase-transition calculation for [historical replay and audit](https://github.com/Nxt-1/EnergyManager/blob/c62a26b46547e5a47edaabd5e4e59f3a5bce7159/energymanager/docs/specifications/PERSISTENCE.md#decision-evidence-and-activation) only.
 - [Forecast restoration (4.0.5)](research/forecast-restoration-verification.json) preserves original source hashes, parity and timing evidence. Its screenshots are retained in [Git at 51fe8c6](https://github.com/Nxt-1/EnergyManager/tree/51fe8c683d0ddb1157cfc5614f7361401b984506/energymanager/docs/screenshots). The public-provider probe used a Brussels reference location, not installation telemetry.
 - [Graph history load (4.2.2)](research/graph-history-load-verification.json) records a synthetic archive of 245,924 rows, 61,481 distinct samples and two concurrent queries with measured control heartbeat. This provides a workload and tail-latency reference, not a production latency guarantee.
 - `evidence/planner-datasets/` retains original archives and coverage/hash manifests. For the recorded month, `research/historical-battery-care-frequency-full-2026-11-22/` and `research/historical-battery-care-calibration-2026-11-22/` preserve known-stock coverage, historical selection bias, counterfactual assumptions and checked alternatives. The lower-value long-hold rejection boundary was not established. Use these studies without extrapolating annual frequency or realized bill savings. Retained published-4.7.4 comparison is in `research/planning-ha-474-2026-11-21/REPORT.md`.
 - Earlier continuity/stock cases and offline performance evidence are recoverable from Git and the migration inventory. A checked time-limited incumbent establishes feasible evaluated service within its scope, with a separate bound/gap. It does not establish optimality. A restricted result cannot prove full-model infeasibility.
 
 ## Historical Git references
+
+The [coordination record at 6.1.5](https://github.com/Nxt-1/EnergyManager/blob/6ba41bb1ba023397d20f384a4e01cbb519c8d98e/energymanager/docs/WORK_STATE.md) preserves earlier release commits, workflow links, registry digests and task ownership. For current status use [Work state](WORK_STATE.md).
 
 [4.7.4 report inventory](https://github.com/Nxt-1/EnergyManager/tree/51fe8c683d0ddb1157cfc5614f7361401b984506/energymanager/docs) contains the former browser, package, CI, benchmark and E2E reports. The [publication replay](https://github.com/Nxt-1/EnergyManager/blob/51fe8c683d0ddb1157cfc5614f7361401b984506/energymanager/docs/publication-replay.json) is a rejected diagnostic, not acceptance. The [pre-V4 candidate](https://github.com/Nxt-1/EnergyManager/tree/1d420848cdbb57e50169b552c178947343a5d494/energymanager/docs/history/standalone-candidate) and [V3 archive](https://github.com/Nxt-1/EnergyManager/tree/1d420848cdbb57e50169b552c178947343a5d494/docs) retain historical evidence. The old V4 design/handoff are recoverable at `fc9768e`.
