@@ -1,5 +1,5 @@
 <header><div><span class="brand">◉</span> <strong>EnergyManager</strong><span class="muted" id="app-version"> 4</span></div>
-<nav aria-label="Main navigation"><button id="overview" aria-selected="true">Overview</button><button id="planning" aria-selected="false">Planning</button><button id="ev" aria-selected="false">EV</button><button id="profiles" aria-selected="false">Appliances</button><button id="diagnostics-tab" aria-selected="false">Diagnostics</button><button id="settings" aria-selected="false">Settings</button></nav>
+<nav aria-label="Main navigation"><button id="overview" aria-selected="true">Overview</button><button id="ev" aria-selected="false">EV</button><button id="profiles" aria-selected="false">Appliances</button><button id="diagnostics-tab" aria-selected="false">Diagnostics</button><button id="settings" aria-selected="false">Settings</button></nav>
 <div id="connection" role="status">Connecting…</div></header>
 <main><section id="connection-error" class="connection-error" role="alert" hidden><span id="connection-error-message"></span><button id="copy-connection-error" type="button">Copy error</button><textarea id="connection-error-copy" aria-label="Error text to copy" readonly hidden></textarea></section>
 <div class="banner-wrap">
@@ -44,15 +44,20 @@
 <div id="status" role="status"></div>
 <div id="dashboard">
 <div id="live" class="live"></div>
-<div class="layout"><section class="charts">
-<article class="card"><div class="card-heading history-heading"><div><h2 id="power-title">Power viewer</h2><p id="period" class="muted"></p></div><div id="navigation"><button id="back" aria-label="Previous 6 hours">←</button><button id="now">Now</button><button id="forward" aria-label="Next 6 hours">→</button></div></div>
+<section class="charts">
+<article class="card"><div class="card-heading history-heading"><div><h2 id="power-title">Power viewer</h2><p id="period" class="muted"></p></div><div id="navigation" role="group" aria-label="Time range">
+  <button id="back" aria-label="Previous range">←</button>
+  <button id="now" aria-pressed="true">Now</button>
+  <button id="day" aria-pressed="false">24h</button>
+  <button id="week" aria-pressed="false">7d</button>
+  <button id="forward" aria-label="Next range">→</button>
+</div></div>
 <p id="graph-history-status" class="muted" role="status"></p>
 <div id="power" class="plot"></div><div class="legend"><span style="--series:#dc2626">Grid</span><span style="--series:#007ac2" title="ESS AC power: positive charging, negative discharging. Direct DC solar charging is separate.">ESS</span><span style="--series:#e4ac19">Solar</span><span style="--series:#8c65c8">House estimate</span><span style="--series:#16a34a">EV</span><small id="peak-forecast-warning" hidden>Peak forecast unavailable</small></div></article>
 <article class="card"><h2>Scheduled sessions</h2><div id="timeline"></div></article>
 <article class="card"><h2>Battery state of charge · %</h2><div id="soc" class="plot"></div><div class="legend"><span style="--series:#007ac2">ESS</span><span style="--series:#16a34a">EV</span></div></article>
-</section><aside><article class="card" id="goal-card" hidden><h2>Goals & progress</h2><div id="goals"></div></article>
-<article class="card" id="cost-card" hidden><h2>Forecast costs & energy assets</h2><div id="costs"></div></article>
-</aside></div>
+<article class="card" id="cost-card"><h2>Forecast costs & energy assets</h2><div id="costs"></div></article>
+</section>
 </div><section id="ev-panel" hidden aria-label="EV schedule"></section><section id="profiles-panel" hidden aria-label="Appliance power profiles"></section><section id="diagnostics-panel" hidden aria-label="Diagnostics"></section><section id="settings-panel" hidden aria-label="EnergyManager settings"></section>
 <section id="native-setup" class="card" hidden><h2>Native Home Assistant dashboard</h2>
 <p>Install the small dashboard loader once. Future layout and card updates come from the installed add-on after reloading Home Assistant.</p>

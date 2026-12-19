@@ -22,34 +22,58 @@ export function progressWarningMarkup(issue, state, {native = false} = {}) {
 const numeric = value => value !== null && value !== undefined && value !== '' &&
   Number.isFinite(Number(value)) ? Number(value) : null;
 
-export function evDiagnosisMarkup(state, model = evStatusModel(state), activity = evControlActivityMarkup(state)) {
+export function evDiagnosisMarkup(state, model = evStatusModel(state), control = evControlActivityModel(state)) {
   const incident = !state.demo && state.ev_incident;
   const active = incident && !['recovered', 'acknowledged'].includes(incident.status);
-  const control = evControlActivityModel(state);
   const progress = (state.display_issues || []).filter(issue => issue.kind === 'ev_progress');
-  const stamp = value => value ? evIncidentTime(value, state.policy?.timezone || 'UTC') : '—';
-  const field = (label, value) => `<div><dt>${esc(label)}</dt><dd>${esc(userMessage(String(value ?? '—')))}</dd></div>`;
-  const reason = active ? incident.reason : model.reason;
-  // A fault-stage controller card repeats the incident. Preserve any different
-  // controller evidence here; genuine sequence steps/timers keep their live view.
-  const faultActivity = control?.stage === 'fault';
-  const paused = progress.some(issue => issue.paused) && !active && !faultActivity &&
-    model.controlled && model.status === 'Stopped';
-  const stopPending = model.flowing && model.controlled && control?.stage === 'idle' && control.label === 'Stopped as requested';
-  const showReason = reason && !(paused && reason === 'Charger reports forced stop');
-  const repeatedStop = paused && control?.stage === 'idle' && control.detail === 'EV paused: charging progress unavailable';
-  return `<section class="ev-diagnosis" aria-label="EV diagnosis">
-    <strong>${esc(active ? state.ev_control?.requested === false ? 'EV fault recorded' : 'EV charging stopped' : paused ? 'Charging paused' : model.status)}</strong>
-    ${showReason ? `<p>${esc(userMessage(reason))}</p>` : ''}
-    ${active ? `<dl>${field('Detected', stamp(incident.detected_at))}${field('Began', stamp(incident.started_at))}
-      ${field('Delivery at detection', Number.isFinite(incident.observation?.ev_power_kw) ? `${watts(incident.observation.ev_power_kw)} W` : null)}
-      ${field('Recovery', `${incident.status} · ${incident.reboot_attempts ?? 0}/1 reboot attempts${incident.reboot_allowed === false ? ' · automatic reboot not eligible' : ''}`)}
-      ${field('Phone alert', incident.notification === 'delivered' ? 'Sent to Home Assistant' : incident.notification)}</dl>` : ''}
-    ${faultActivity && control.detail && ![reason, model.charger?.control].includes(control.detail) ? `<p><strong>Controller:</strong> ${esc(userMessage(control.detail))}</p>` : ''}
-    ${progress.map(issue => `<div class="ev-diagnosis-source">
-      <p>${esc(issue.title)}. ${esc(issue.action)}</p></div>`).join('')}
-    ${stopPending && !active ? '<p>Stop requested. Power is still flowing.</p>' : ''}
-    ${!stopPending && !repeatedStop && !faultActivity && (!active || control?.step >= 0 || control?.seconds !== null && control?.seconds !== undefined) ? activity : ''}
+  const pause = progress.find(issue => issue.paused);
+  const scheduleReason = 'Accepted schedule and measured balancing';
+  const planned = model.controlled && state.ev_plan_valid && model.requestedPower !== null &&
+    state.command?.reason === scheduleReason;
+  const stop = model.controlled && control?.stage === 'idle' && control.label === 'Stopped as requested';
+  const transition = control?.tone === 'active' || control?.stage === 'waiting';
+  const notes = new Set();
+  let title = model.status;
+  if (active || model.tone === 'fault' || control?.stage === 'fault') {
+    title = model.status === 'Recovering' ? 'Recovering' : 'EV charging fault';
+    if (active) notes.add(incident.reason);
+    else if (model.tone === 'fault') notes.add(model.reason);
+    if (control?.stage === 'fault') notes.add(control.detail || control.label);
+    if (transition) notes.add(control.label);
+  } else if (model.flowing && (stop || control?.stage === 'stopping')) {
+    title = 'Stop requested';
+    notes.add('Power is still flowing.');
+  } else if (model.status === 'Readings unavailable') {
+    notes.add(model.charger?.issue);
+  } else if (model.connected && model.controlled) {
+    if (transition) {
+      title = control.label;
+      if (control.stage === 'waiting' && control.detail) title = control.detail;
+    } else if (pause && model.status === 'Stopped') {
+      title = pause.title;
+    } else if (control?.stage === 'blocked') {
+      notes.add(control.label);
+    } else if (model.status === 'Stopped') {
+      if (stop && planned && model.requestedPower === 0) title = 'Stopped as planned';
+      else if (model.requestedPower > 0) title = 'Stopped despite charging request';
+      else if (stop && control.detail === 'Active EV task target reached') title = 'Target reached';
+      else if (stop && control.detail !== scheduleReason) notes.add(control.detail);
+    } else if (model.flowing && control?.stage === 'charging' && planned && model.requestedPower > 0) {
+      title = 'Charging as planned';
+    } else if (model.status === 'Waiting to charge') {
+      title = model.charger?.waiting || title;
+    }
+  }
+  for (const issue of progress) {
+    notes.add(title === issue.title ? issue.action : `${issue.title}. ${issue.action}`);
+  }
+  notes.delete(title);
+  const timer = control?.seconds != null ?
+    `<span role="timer">${esc(control.timerLabel)}${control.seconds ? ` · ${control.seconds}s` : ''}</span>` : '';
+  return `<section class="ev-diagnosis" aria-label="EV diagnosis"${control?.expired ? ' data-expired' : ''}>
+    <strong>${esc(title)}</strong>
+    ${[...notes].filter(Boolean).map(note => `<p>${esc(userMessage(note))}</p>`).join('')}
+    ${timer}
   </section>`;
 }
 
@@ -73,34 +97,16 @@ export function evControlActivityModel(state, elapsed = 0) {
   if (!activity) return null;
   const age = Math.max(0, (Date.parse(state.now) - Date.parse(activity.as_of)) / 1000) + elapsed;
   if (!Number.isFinite(age) || age > (state.policy?.measurement_max_age_seconds ?? 30))
-    return {stage: 'blocked', label: 'Controller status unavailable', detail: 'Waiting for an update.',
-      tone: 'neutral', seconds: null, offset: 0, step: -1, timerLabel: ''};
+    return {stage: 'blocked', expired: true, label: 'Controller status unavailable', detail: 'Waiting for an update.',
+      tone: 'neutral', seconds: null, timerLabel: ''};
   const until = Date.parse(activity.until), total = Number(activity.duration_seconds);
   const remaining = (until - Date.parse(activity.as_of)) / 1000 - age;
   const timed = Number.isFinite(remaining) && total > 0;
-  const stages = ['stopping', 'settings', 'settling', 'starting', 'power', 'charging'];
+  const stages = ['stopping', 'settings', 'settling', 'starting', 'power'];
   return {...activity, detail: userMessage(activity.detail, ''), tone: activity.stage === 'fault' ? 'error' : activity.stage === 'charging' ? 'good' :
     stages.includes(activity.stage) ? 'active' : 'neutral',
     seconds: timed ? Math.max(0, Math.ceil(remaining)) : null,
-    offset: timed ? 113.1 * Math.max(0, Math.min(1, remaining / total)) : 0,
-    timerLabel: timed && remaining <= 0 ? 'Awaiting control update' : timed ? `${activity.timer} · ${total} s` : '',
-    step: stages.indexOf(activity.stage)};
-}
-
-function evControlActivityMarkup(state) {
-  const model = evControlActivityModel(state);
-  if (!model) return '';
-  const steps = ['Stop', 'Settings', 'Wait', 'Start', 'Power'];
-  const step = Math.min(4, model.step);
-  return `<section class="ev-controller ev-controller-${model.tone}" data-ev-control aria-label="EnergyManager EV action">
-    <div class="ev-controller-action"><small>EnergyManager</small><strong data-control-label>${esc(model.label)}</strong><p data-control-detail>${esc(model.detail)}</p>
-    <ol class="ev-control-steps" aria-label="Restart sequence" ${model.step >= 0 ? '' : 'hidden'}>${steps.map((label, i) => `<li ${i === step ? 'aria-current="step"' : ''}>${label}</li>`).join('')}</ol></div>
-    <div class="ev-control-timer" ${model.seconds === null ? 'hidden' : ''}>
-      <div class="ev-countdown" role="timer" aria-label="${esc(model.timer)}" aria-live="off">
-        <svg viewBox="0 0 44 44" aria-hidden="true"><circle class="ev-countdown-track" cx="22" cy="22" r="18"/><circle data-control-ring cx="22" cy="22" r="18" stroke-dasharray="113.1" stroke-dashoffset="${model.offset}"/></svg>
-        <strong data-control-seconds>${model.seconds || '…'}<small>${model.seconds > 0 ? 's' : ''}</small></strong>
-      </div><small data-control-timer-label>${esc(model.timerLabel)}</small>
-    </div></section>`;
+    timerLabel: timed && remaining <= 0 ? 'Awaiting control update' : timed ? activity.timer : ''};
 }
 
 // Match the charging/waiting groups used by GoEReadings; permission is not power delivery.
@@ -213,7 +219,6 @@ export function evStatusModel(state) {
 
 export function evStatusMarkup(state, interaction = {}) {
   const model = evStatusModel(state);
-  const activity = evControlActivityMarkup(state);
   const number = value => value === null ? '—' : String(Math.round(value * 10) / 10);
   const time = value => value ? evIncidentTime(value, state.policy?.timezone || 'UTC') : '—';
   const historyValue = (key, content, label, identity = key) => {
@@ -279,7 +284,7 @@ export function evStatusMarkup(state, interaction = {}) {
         <div class="ev-annotation ev-on-phase"><span>Phase mode · ${historyValue('phase', selectedPhaseText, 'Phase mode', 'phase-mode')}</span><div class="ev-phase-options" role="group" aria-label="Charger phase mode" title="Guarded one-time phase change: stop, confirm 60 seconds stopped, select phase and restart at 6 A only with existing charging authority. Auto is unavailable.">${buttons}</div>${interaction.phaseChanging ? '<small role="status">Sending…</small>' : ''}</div>
         <div class="ev-annotation ev-on-request" title="EnergyManager command intent; no HA sensor history. Not confirmed charger output. Hardware control must be on to apply requests."><span>Controller request</span><strong>${watts(model.requestedPower)} <small>W</small></strong></div>
       </div>
-      <div class="ev-sensor-side">${evDiagnosisMarkup(state, model, activity)}<dl class="ev-diagnostic-readings">${diagnostics}<div><dt>Current setting</dt><dd>${historyValue('current', `${esc(model.states.current ?? '—')} A${!model.healthy ? ' · unverified' : ''}`, 'Current setting', 'current-setting')}</dd></div>${extraFields.map(([label, value, key]) => `<div><dt>${label}</dt><dd class="ev-reading-${label === 'Device frame' && model.healthy ? 'good' : 'neutral'}">${key ? historyValue(key, esc(value ?? '—'), label, 'detail-' + key) : `<span title="EnergyManager ${label === 'HA read' ? 'input read' : 'validated device frame'} timestamp; no HA sensor history.">${esc(value ?? '—')}</span>`}${!model.healthy ? ' · unverified' : ''}</dd></div>`).join('')}</dl></div>
+      <div class="ev-sensor-side">${evDiagnosisMarkup(state, model)}<dl class="ev-diagnostic-readings">${diagnostics}<div><dt>Current setting</dt><dd>${historyValue('current', `${esc(model.states.current ?? '—')} A${!model.healthy ? ' · unverified' : ''}`, 'Current setting', 'current-setting')}</dd></div>${extraFields.map(([label, value, key]) => `<div><dt>${label}</dt><dd class="ev-reading-${label === 'Device frame' && model.healthy ? 'good' : 'neutral'}">${key ? historyValue(key, esc(value ?? '—'), label, 'detail-' + key) : `<span title="EnergyManager ${label === 'HA read' ? 'input read' : 'validated device frame'} timestamp; no HA sensor history.">${esc(value ?? '—')}</span>`}${!model.healthy ? ' · unverified' : ''}</dd></div>`).join('')}</dl></div>
       </div>
       ${interaction.phaseError ? `<p class="error" role="alert">${esc(interaction.phaseError)}</p>` : ''}
       ${model.requestedPhases && model.requestedPhases !== model.phase ? `<p class="subtle">Requested phase mode: ${model.requestedPhases} φ · waiting for confirmation</p>` : ''}

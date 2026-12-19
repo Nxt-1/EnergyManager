@@ -14,14 +14,11 @@ main { max-width:none; padding:0; }
 .live-item[role=button]:focus-visible,.live-item [role=button]:focus-visible { outline:2px solid var(--accent); }
 .notice { background:var(--surface); border-color:var(--line); color:var(--muted); }
 .timeline-track,.meter { background:var(--divider-color,#e9eff4); }
-.issue,.badge.warning { background:color-mix(in srgb,var(--surface),#d97706 15%); color:var(--primary-text-color); }
+.issue { background:color-mix(in srgb,var(--surface),#d97706 15%); color:var(--primary-text-color); }
 .error { color:var(--error-color,#dc2626); }
 #connection { display:none; }
 #native-error { color:var(--error-color,#dc2626); }
 #native-error:empty { display:none; }
-:host(.planning) .layout { display:block; }
-:host(.planning) aside { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:18px; }
-@media(max-width:950px) { :host(.planning) aside { grid-template-columns:1fr; } }
 
 .profile-recorder-status[data-state="ready"] { color:var(--success-color,color-mix(in srgb,#16b46c 60%,var(--primary-text-color,#263440))); }
 .profile-recorder-status[data-state="unavailable"] { color:var(--warning-color,color-mix(in srgb,#d39725 60%,var(--primary-text-color,#263440))); }

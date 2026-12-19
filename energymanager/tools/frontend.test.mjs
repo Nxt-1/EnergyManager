@@ -9,7 +9,7 @@ import {clockValue, localDateTime, localInstant, localInstants, monthDays, valid
 import {EVSchedulePage, eventsOnDay, evSchedule, scheduleDays} from '../src/energymanager/assets/ev-schedule.js';
 import {TripCalendarPage} from '../src/energymanager/assets/trip-calendar.js';
 import {nativeLiveState, phaseSelector} from '../src/energymanager/assets/native-live.js';
-import {evControlActivityModel, evMeasuredPower, evStatusModel, evStatusMarkup, progressWarningMarkup} from '../src/energymanager/assets/ev-status.js';
+import {evControlActivityModel, evDiagnosisMarkup, evMeasuredPower, evStatusModel, evStatusMarkup, progressWarningMarkup} from '../src/energymanager/assets/ev-status.js';
 import {PlanningActivity, planningActivityModel} from '../src/energymanager/assets/planning-activity.js';
 
 test('planning activity reports real stages and elapsed time without a fabricated percentage', () => {
@@ -138,6 +138,33 @@ function syntheticEVStatus() {
       states: {phase: '2', current: '6', force: '2', ev_status: '2', charger_status: '3', charger_error: '0'}}};
 }
 
+test('EV diagnosis shows a single planned status only when the measurement and request agree', () => {
+  const state = syntheticEVStatus();
+  state.ev_plan_valid = true;
+  state.command.reason = 'Accepted schedule and measured balancing';
+  state.charger.activity = {stage:'charging', label:'Charging', as_of:state.now};
+  const text = () => evDiagnosisMarkup(state).replace(/<[^>]+>/g,' ').replace(/\s+/g,' ').trim();
+  assert.equal(text(), 'Charging as planned');
+  state.charger.states.charger_status = '4';
+  state.charger.waiting = 'Charger reports forced stop';
+  state.charger.activity = {stage:'idle', label:'Stopped as requested', as_of:state.now, detail:state.command.reason};
+  state.observation.ev_power_kw = 0;
+  assert.equal(text(), 'Stopped despite charging request');
+  state.command.ev_kw = 0;
+  state.command.current_a = 0;
+  assert.equal(text(), 'Stopped as planned');
+  state.ev_plan_valid = false;
+  assert.doesNotMatch(text(), /as planned/);
+  state.ev_plan_valid = true;
+  state.ev_control = {requested:false};
+  assert.equal(text(), 'Stopped');
+  state.ev_control.requested = true;
+  state.charger.activity.as_of = new Date(Date.parse(state.now)-31000).toISOString();
+  assert.doesNotMatch(text(), /as planned/);
+  state.charger.states.charger_error = '1';
+  assert.match(text(), /fault/i);
+});
+
 test('EV controller countdown uses the real deadline and never declares charging when it expires', () => {
   const state = syntheticEVStatus();
   state.observation.ev_power_kw = 0;
@@ -149,8 +176,8 @@ test('EV controller countdown uses the real deadline and never declares charging
   assert.equal(model.seconds, 13);
   assert.equal(model.stage, 'settling');
   assert.equal(model.tone, 'active');
-  assert.match(evStatusMarkup(state), /Stopped[\s\S]*Settling before restart[\s\S]*Restart hold/);
-  assert.match(evStatusMarkup(state), /data-control-seconds>18/);
+  assert.match(evStatusMarkup(state), /<strong>Settling before restart<\/strong>[\s\S]*Restart hold/);
+  assert.match(evStatusMarkup(state), /role="timer">Restart hold · 18s/);
   const expired = evControlActivityModel(state, 19);
   assert.equal(expired.seconds, 0);
   assert.equal(expired.timerLabel, 'Awaiting control update');
@@ -702,7 +729,7 @@ test('managed strategy generates actual HA cards and adopts new release layout w
   const manifest = {version: '4.2.0', demo: false, entities: {ev_soc: 'sensor.car', ess_soc: 'sensor.battery'}};
   const config = {type: 'custom:energymanager'};
   const layout = generateDashboard(config, manifest, {addon: 'synthetic_energy_manager', manifest});
-  assert.deepEqual(layout.views.map(view => view.path), ['overview', 'planning', 'ev', 'profiles', 'diagnostics', 'settings']);
+  assert.deepEqual(layout.views.map(view => view.path), ['overview', 'ev', 'profiles', 'diagnostics', 'settings']);
   assert.ok(layout.views.every(view => view.sections.every(section => section.cards.every(card => card.type !== 'tile'))));
   assert.ok(layout.views.every(view => view.sections.every(section => section.cards.every(card => card.type !== 'history-graph'))));
   assert.ok(!JSON.stringify(layout).includes('iframe'));
@@ -1542,6 +1569,20 @@ test('EV page mounts the trip calendar alongside the EV controls and forecast', 
     assert.match(root.innerHTML, /EV fault history/);
     assert.match(root.innerHTML, /Seven-day calendar/);
     assert.doesNotMatch(root.innerHTML, /data-ev-add|Next requirement|Planned EV charging/);
+    const goal = {kind:'manual', title:'Later <goal>', target_soc_percent:85};
+    state.schedule_goals.push({...goal,id:'boundary',deadline:'2026-10-31T10:00Z'},
+      {...goal,id:'later',deadline:'2026-12-10T11:00Z'}, {...goal,id:'near',deadline:'2026-10-27T11:00Z'});
+    page.render(state);
+    for (const id of ['boundary','later']) {
+      assert.ok(root.innerHTML.includes('data-ev-edit="'+id+'"'));
+      assert.ok(root.innerHTML.includes('data-ev-remove="'+id+'"'));
+    }
+    assert.doesNotMatch(root.innerHTML, /data-ev-edit="near"|Later <goal>/);
+    state.trip_calendar = {enabled:true};
+    page.render(state);
+    assert.match(root.innerHTML, /data-ev-edit="near"/);
+    assert.match(root.innerHTML, /Later &lt;goal&gt;/);
+    assert.doesNotMatch(root.innerHTML, /data-ev-remove="morning"/);
   } finally { page.dispose(); }
 });
 
@@ -2483,10 +2524,10 @@ test('EV pause gives one explanation, preserving a pending stop and independent 
   state.display_issues = [{kind:'ev_progress', paused:true, title:'Waiting for updated EV SoC',
     action:'Check the SoC sensor in Home Assistant.'}];
   const html = evStatusMarkup(state);
-  assert.match(html, /Charging paused[\s\S]*Waiting for updated EV SoC\. Check the SoC sensor/);
+  assert.match(html, /<strong>Waiting for updated EV SoC<\/strong>\s*<p>Check the SoC sensor/);
   assert.doesNotMatch(html, /Stopped as requested|Charger reports forced stop|reconciliation|EV paused:/);
   state.observation.ev_power_kw = 2;
-  assert.match(evStatusMarkup(state), /Stop requested\. Power is still flowing/);
+  assert.match(evStatusMarkup(state), /Stop requested<\/strong>\s*<p>Power is still flowing/);
   state.observation.ev_power_kw = 0;
   state.charger.activity = {stage:'fault', as_of:state.now, label:'Stopped', detail:'Charger fault'};
   assert.match(evStatusMarkup(state), /Charger fault/);
@@ -2515,7 +2556,8 @@ test('one full beside-sensors diagnosis retains independent evidence and real co
   state.charger.activity={stage:'settling',as_of:state.now,label:'Restart hold',detail:'Wait before starting',
     until:new Date(Date.parse(state.now)+30000).toISOString(),duration_seconds:30,timer:'Hold'};
   html=evStatusMarkup(state);
-  assert.match(html,/Restart sequence/);assert.match(html,/role="timer"/);assert.match(html,/30/);
+  assert.match(html, /Restart hold[\s\S]*role="timer">Hold · 30s/);
+  assert.doesNotMatch(html, /ev-controller|Restart sequence/);
 });
 
 

@@ -15,7 +15,6 @@ import {
   evFaultText,
   evIncidentTime,
   notificationStatus,
-  goalStatus,
   journeyEnergyKwh
 } from './display.js';
 import {
@@ -47,7 +46,7 @@ export async function mountApplication(root, options = {}) {
     "'": '&#39;'
   } [char]));
   let state, backendState, graphState, page = options.page || 'overview',
-    offset = 0,
+    preset = 'now',
     loading = false,
     pointerHeld = false,
     pointerUntil = 0,
@@ -65,7 +64,7 @@ export async function mountApplication(root, options = {}) {
     () => api('replan', 'POST', {}), () => viewLocked());
   let batterySegments = [];
   const graphHistory = new GraphHistory(api, () => {
-    if (state && !viewLocked() && ['overview', 'planning'].includes(page)) renderTimeRange(false);
+    if (state && !viewLocked() && page === 'overview') renderTimeRange(false);
   }, options.cache?.history);
   const colors = {
     grid: '#dc2626',
@@ -160,6 +159,7 @@ export async function mountApplication(root, options = {}) {
   }), colors, lifecycle.signal, {
     enabled: () => page === 'overview',
     changed: (nextRange, finished) => {
+      preset = null;
       selectedRange = nextRange;
       if (finished) { pointerHeld = false; pointerUntil = 0; }
       renderTimeRange(finished);
@@ -175,20 +175,22 @@ export async function mountApplication(root, options = {}) {
     const width = entries[0].contentRect.width;
     if (Math.abs(width - chartWidth) < 0.5) return;
     chartWidth = width;
-    if (!lifecycle.signal.aborted && state && !viewLocked() && ['overview', 'planning'].includes(page)) renderCharts();
+    if (!lifecycle.signal.aborted && state && !viewLocked() && page === 'overview') renderCharts();
   });
   resizeObserver.observe(charts);
   lifecycle.signal.addEventListener('abort', () => resizeObserver.disconnect(), {once: true});
 
   function range() {
-    const now = Date.parse(state.now);
-    if (page === 'planning') {
-      const plan = graphState.accepted;
-      return plan ? [Date.parse(plan.intervals[0].start), Date.parse(plan.intervals.at(-1).end)] :
-        [now, now + 168 * 3600000];
-    }
     if (selectedRange) return selectedRange;
-    return [now - 2 * 3600000 + offset * 3600000, now + 4 * 3600000 + offset * 3600000];
+    const now = Date.parse(state.now);
+    const hour = 3600000;
+    if (preset === 'day') return [now, now + 24 * hour];
+    if (preset === 'week') {
+      const intervals = graphState.accepted?.intervals;
+      return intervals?.length ? [Date.parse(intervals[0].start), Date.parse(intervals.at(-1).end)] :
+        [now, now + 168 * hour];
+    }
+    return [now - 2 * hour, now + 4 * hour];
   }
 
   function visibleSessions(plan) {
@@ -294,7 +296,7 @@ export async function mountApplication(root, options = {}) {
     for (let tick = 0; tick <= timeTicks; tick++) {
       const at = start + (end - start) * tick / timeTicks;
       svg +=
-        `<text class="axis" x="${x(at)}" y="${height-8}" text-anchor="${tick===0?'start':tick===timeTicks?'end':'middle'}">${esc(time(at,page==='planning'))}</text>`;
+        `<text class="axis" x="${x(at)}" y="${height-8}" text-anchor="${tick===0?'start':tick===timeTicks?'end':'middle'}">${esc(time(at, end - start >= 24 * 3600000))}</text>`;
     }
     for (const s of series)
       for (const kind of ['planned', 'observed']) {
@@ -388,6 +390,7 @@ export async function mountApplication(root, options = {}) {
     const [start, end] = range(), plan = graphState.accepted;
     const minutes = Math.round((end-start)/60000);
     const spanLabel = minutes % 60 ? `${minutes} minutes` : `${minutes/60} ${minutes === 60 ? 'hour' : 'hours'}`;
+    for (const id of ['now', 'day', 'week']) $(id).setAttribute('aria-pressed', String(preset === id));
     $('back').setAttribute('aria-label', `Previous ${spanLabel}`);
     $('forward').setAttribute('aria-label', `Next ${spanLabel}`);
     $('period').textContent = `${time(start)} — ${time(end)}`;
@@ -481,13 +484,12 @@ export async function mountApplication(root, options = {}) {
     $('ev-panel').hidden = page !== 'ev';
     $('settings-panel').hidden = page !== 'settings';
     $('native-setup').hidden = !!options.native || page !== 'settings';
-    for (const name of ['overview', 'planning', 'ev', 'profiles', 'settings', 'diagnostics']) {
+    for (const name of ['overview', 'ev', 'profiles', 'settings', 'diagnostics']) {
       $(name === 'diagnostics' ? 'diagnostics-tab' : name).setAttribute('aria-selected', String(page === name));
     }
     $('connection').textContent = state.provenance.startsWith('SYNTHETIC') ? 'SYNTHETIC · Connected' : 'Connected';
     root.querySelector('footer').textContent =
       `${state.control_enabled ? 'Hardware control enabled' : 'Hardware control disabled'} / Forecasts and planned costs are estimates.`;
-    (options.native ? root.host : document.body).classList.toggle('planning', page === 'planning');
     $('live').hidden = !!options.hideLive;
     if (['settings', 'profiles', 'diagnostics'].includes(page)) return;
     if (page === 'ev') {
@@ -500,51 +502,9 @@ export async function mountApplication(root, options = {}) {
       }
       return;
     }
-    const o = state.observation,
-      c = state.capabilities,
-      plan = state.accepted;
-    $('power-title').textContent = page === 'planning' ? '7 days · Power viewer' : 'Power viewer';
-    $('navigation').hidden = page === 'planning';
     renderLive();
     renderTimeRange();
-    const goals = [...state.goals.map(g => ({
-      ...((plan?.goals || []).find(p => p.id === g.id && p.revision === g.revision) || {}),
-      ...g
-    })), ...(plan?.goals || []).filter(g => g.kind === 'daily' && Date.parse(g.deadline) > Date.parse(state.now))]
-      .sort((a, b) => Date.parse(a.deadline) - Date.parse(b.deadline));
-    const nextGoal = goals.find(goal => Date.parse(goal.deadline) > Date.parse(state.now));
-    const observationAge = (Date.parse(state.now) - Date.parse(o.at)) / 1000;
-    const chargeKnown = o.ev_state_known && observationAge >= 0 &&
-      observationAge <= state.policy.measurement_max_age_seconds &&
-      !['unknown', 'stale', 'settling'].includes(o.quality);
-    const goalCard = goal => {
-      const tripEnergy = journeyEnergyKwh(goal, state.policy);
-      const target = goal.target_kwh ?? (goal.kind === 'trip' ?
-        Math.min(c.ev_capacity_kwh, tripEnergy + state.policy.arrival_reserve_km *
-          state.policy.consumption_kwh_per_100km / 100) : c.ev_capacity_kwh * goal.target_soc_percent / 100);
-      const requirement = goal.kind === 'trip' ?
-        `${num(goal.distance_km, 0)} km total · ${num(tripEnergy)} kWh driving · ${num(target / c.ev_capacity_kwh * 100, 0)}% departure target` :
-        `${num(goal.target_soc_percent, 0)}% SoC`;
-      const progress = target > 0 ? Math.max(0, Math.min(100, o.ev_kwh / target * 100)) : 100;
-      const meter = goal === nextGoal && chargeKnown ?
-        `<p class="subtle">${o.ev_progress ? 'Estimated charge' : 'Current charge'} / next goal target: ${measured(num(o.ev_kwh), o.ev_progress ? 'ev_progress' : 'ev_soc', o.ev_progress ? 'Estimated EV charge' : 'Current EV charge')} / ${num(target)} kWh</p>
-        <div class="meter" role="progressbar" aria-label="Current charge towards next goal" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${num(progress, 0)}"><i style="width:${progress}%;background:#16a34a"></i></div>` : '';
-      return `<section class="goal"><div class="goal-title"><strong>${esc(goal.title)}</strong><span class="badge ${goal.shortfall_kwh === null || goal.shortfall_kwh > 0.001 ? 'warning' : ''}">${goal.status === 'progress_unavailable' && state.ev_progress_usable ? 'Awaiting recalculation' : goalStatus(goal, state.now)}</span></div>
-        <p>${time(goal.deadline)} · ${requirement}</p>
-        <p>${goal.stock_kwh !== undefined && goal.stock_kwh !== null ? num(goal.stock_kwh / c.ev_capacity_kwh * 100, 1) + '% planned · ' : ''}${goal.shortfall_kwh === null ? 'Goal result unavailable' : goal.shortfall_kwh > .001 ? num(goal.shortfall_kwh) + ' kWh shortfall' : 'One shared battery trajectory'}</p>
-        ${goal.completion_margin_minutes !== undefined && goal.completion_margin_minutes !== null ? `<p>${goal.desired_margin_met ? `Ready at least ${state.policy.completion_margin_minutes} min early` : `Limited completion margin / ${num(goal.completion_margin_minutes, 0)} min`}</p>` : ''}
-        ${goal.external_charging_required ? '<p class="error">Charging away must be arranged. Return SoC is unknown.</p>' : ''}
-        ${meter}<div class="actions"><button data-detail="${esc(goal.id)}">Details</button>${goal.kind !== 'daily' && !goal.calendar ? `<button data-edit="${esc(goal.id)}">Edit</button><button data-delete="${esc(goal.id)}">Remove</button>` : ''}</div></section>`;
-    };
-    const now = Date.parse(state.now);
-    const overviewEnd = now + 24 * 3600000;
-    const visibleGoals = page === 'overview' ? goals.filter(goal =>
-      Date.parse(goal.deadline) > now && Date.parse(goal.deadline) <= overviewEnd) : goals;
-    $('goal-card').hidden = false;
-    $('goal-card').querySelector('h2').textContent = page === 'overview' ? 'Goals · next 24 hours' : 'Goals & progress';
-    $('goals').innerHTML = visibleGoals.map(goalCard).join('') || (page === 'overview' ?
-      '<p class="empty">No goals due in the next 24 hours.</p>' : '<p class="empty">Add a drive or timed SoC goal.</p>');
-    $('cost-card').hidden = page !== 'planning';
+    const plan = state.accepted;
     if (plan) {
       const v = plan.summary;
       $('costs').innerHTML = [
@@ -735,7 +695,7 @@ export async function mountApplication(root, options = {}) {
     const energyDate = new Intl.DateTimeFormat('en-CA', {timeZone: state.policy.timezone,
       year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date(state.now));
     const key = `${state.demo}/${state.policy.timezone}/${energyDate}`;
-    if (!['overview', 'planning'].includes(page) ||
+    if (page !== 'overview' ||
         (energy.key === key && Date.now() - energy.requested <= 30000)) return;
     energy.requested = Date.now();
     energy.key = key;
@@ -789,7 +749,7 @@ export async function mountApplication(root, options = {}) {
   }, {signal: lifecycle.signal});
 
   function bannerTitle() {
-    $('page-title').textContent = {overview: 'Overview', planning: 'Planning', ev: 'EV',
+    $('page-title').textContent = {overview: 'Overview', ev: 'EV',
       profiles: 'Appliances', diagnostics: 'Diagnostics', settings: 'Settings'}[page];
     tooltip.hidden = true;
   }
@@ -808,31 +768,24 @@ export async function mountApplication(root, options = {}) {
     render();
     if (name === 'settings') settingsPage.show();
   }
-  for (const name of ['overview', 'planning', 'ev', 'profiles', 'settings', 'diagnostics']) $(name === 'diagnostics' ? 'diagnostics-tab' : name).onclick = () => showPage(name);
-  $('back').onclick = () => {
+  for (const name of ['overview', 'ev', 'profiles', 'settings', 'diagnostics']) $(name === 'diagnostics' ? 'diagnostics-tab' : name).onclick = () => showPage(name);
+  function navigateRange(id) {
+    if (!state) return;
     graphCursor.cancelNavigation();
     pointerHeld = false;
     pointerUntil = 0;
-    if (selectedRange) { const span = selectedRange[1] - selectedRange[0]; selectedRange = selectedRange.map(at => at - span); }
-    else offset -= 6;
-    render()
-  };
-  $('forward').onclick = () => {
-    graphCursor.cancelNavigation();
-    pointerHeld = false;
-    pointerUntil = 0;
-    if (selectedRange) { const span = selectedRange[1] - selectedRange[0]; selectedRange = selectedRange.map(at => at + span); }
-    else offset += 6;
-    render()
-  };
-  $('now').onclick = () => {
-    graphCursor.cancelNavigation();
-    pointerHeld = false;
-    pointerUntil = 0;
-    offset = 0;
-    selectedRange = null;
-    render()
-  };
+    if (id === 'back' || id === 'forward') {
+      const [start, end] = range();
+      const shift = id === 'back' ? start - end : end - start;
+      selectedRange = [start + shift, end + shift];
+      preset = null;
+    } else {
+      selectedRange = null;
+      preset = id;
+    }
+    renderTimeRange();
+  }
+  for (const id of ['back', 'now', 'day', 'week', 'forward']) $(id).onclick = () => navigateRange(id);
   $('new-goal').onclick = () => openGoal();
   $('close-dialog').onclick = $('cancel-dialog').onclick = () => $('goal-dialog').close();
   $('close-detail').onclick = () => $('detail-dialog').close();
@@ -899,15 +852,6 @@ export async function mountApplication(root, options = {}) {
         link.href = url; link.download = `ev-incident-${incidentReport.incident.id}.json`; link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
-      if (button.dataset.edit) openGoal(state.goals.find(g => g.id === button.dataset.edit));
-      if (button.dataset.delete) {
-        await api(`goals/${encodeURIComponent(button.dataset.delete)}`, 'DELETE', {});
-        pointerUntil = 0;
-        await refresh(true)
-      }
-      if (button.dataset.detail) {
-        showGoalDetail(button.dataset.detail);
-      }
       if (button.hasAttribute('data-ess')) {
         const segment = batterySegments[Number(button.dataset.ess)];
         showDetailMarkup(essDetail(graphState, graphHistory.data, segment));
@@ -934,7 +878,7 @@ export async function mountApplication(root, options = {}) {
   }, {
     signal: lifecycle.signal
   });
-  if (!options.native) page = ['#planning', '#ev', '#profiles', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
+  if (!options.native) page = ['#ev', '#profiles', '#settings', '#diagnostics'].includes(location.hash) ? location.hash.slice(1) : 'overview';
   bannerTitle();
   const recent = statePoller.recent;
   if (recent) {
@@ -950,7 +894,7 @@ export async function mountApplication(root, options = {}) {
       if (!backendState || viewLocked()) return;
       const oldPeak = monthlyPeakWatts(state);
       applyLiveState();
-      if (page === 'overview' || page === 'planning') renderLive();
+      if (page === 'overview') renderLive();
       else if (page === 'ev') evPage.updateStatus(state);
       if (page === 'overview' && monthlyPeakWatts(state) !== oldPeak) renderCharts();
     },

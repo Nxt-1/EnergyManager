@@ -3,7 +3,7 @@ import {
   localInstants
 } from './date-time.js';
 import {journeyEnergyKwh, userMessage} from './display.js';
-import {evControlActivityModel, evStatusMarkup} from './ev-status.js';
+import {evControlActivityModel, evDiagnosisMarkup, evStatusMarkup} from './ev-status.js';
 import {hasTextSelection} from './text-selection.js';
 import {ManualSoC} from './manual-soc.js';
 import {TripCalendarPage} from './trip-calendar.js';
@@ -316,6 +316,15 @@ export class EVSchedulePage {
       <button class="ev-agenda-title" ${action(event)}>${esc(event.title)}</button><p>${esc(description(event))}</p>
       ${event.goal && ['trip', 'manual', 'daily'].includes(event.type) ? `<p>${event.goal.planned_kwh === undefined || event.goal.planned_kwh === null ? '' : `${number(event.goal.planned_kwh / state.capabilities.ev_capacity_kwh * 100)}% planned at deadline · `}${event.type === 'trip' ? `${number(event.goal.distance_km)} km total · ${number(journeyEnergyKwh(event.goal, state.policy))} kWh driving · ${state.policy.arrival_reserve_km} km arrival reserve` : 'No journey or battery withdrawal assumed'}</p>${event.goal.external_charging_required ? '<p class="error">Charging away must be arranged. Return SoC is unknown.</p>' : ''}${event.type === 'daily' ? '<button data-ev-settings="true">Daily readiness settings</button>' : ''}` : ''}${editActions(event)}
     </section>`).join('');
+    // The trip calendar replaces the week view, but it doesn't own timed SoC goals.
+    const extraGoals = schedule.goals.filter(goal => goal.kind === 'manual' &&
+      (state.trip_calendar?.enabled || Date.parse(goal.deadline) >= schedule.end))
+      .sort((a, b) => Date.parse(a.deadline) - Date.parse(b.deadline));
+    const timedGoals = extraGoals.map(goal => `<div class="card-heading">
+      <button class="ev-agenda-title" data-ev-goal="${esc(goal.id)}">${esc(goal.title)}</button>
+      <span>${esc(stamp(goal.deadline))} · ${number(goal.target_soc_percent)}% SoC</span>
+      ${editActions({type: goal.kind, goal})}
+    </div>`).join('');
     this.root.innerHTML = `
       <article class="card ev-status" id="ev-live-status">${evStatusMarkup(state, this)}</article>
       <p class="ev-message error" role="alert">${esc(this.error || '')}</p>
@@ -323,7 +332,8 @@ export class EVSchedulePage {
       <div class="ev-layout"><article class="card ev-calendar"><div class="card-heading"><div><h2>Seven-day calendar</h2><p class="subtle">Expected away · planned charging · minimum SoC / ↗ departure</p></div><button data-ev-today="true">Today</button></div>
       <div class="ev-calendar-scroll" tabindex="0" aria-label="Seven-day EV calendar; scroll horizontally for all hours"><div class="ev-calendar-days">${calendar}</div></div>
       <p class="subtle">Only the next 168 hours are shown. Away periods come from scheduled drives. An unknown return stays away; no routine driving or charging away is assumed.</p></article>
-      <aside class="card ev-agenda"><h2>${dateLabel(selectedDay.date)}</h2>${agenda || '<p class="empty">No drives, requirements or planned charging in this part of the day.</p>'}<p class="subtle">Charging uses the shared EV/ESS plan. Open an item for details.</p></aside></div>`;
+      <aside class="card ev-agenda"><h2>${dateLabel(selectedDay.date)}</h2>${agenda || '<p class="empty">No drives, requirements or planned charging in this part of the day.</p>'}<p class="subtle">Charging uses the shared EV/ESS plan. Open an item for details.</p></aside></div>
+      ${timedGoals ? `<article class="card"><h2>SoC goals</h2>${timedGoals}</article>` : ''}`;
     this.root.querySelector('.ev-status').after(this.tripCalendar.root);
     this.tripCalendar.update(state);
     if (calendarScroll.length) requestAnimationFrame(() => calendarScroll.forEach(({element,top,left}) => {
@@ -382,17 +392,12 @@ export class EVSchedulePage {
       this.activityStamp = stamp;
       this.activityReceivedAt = Date.now();
     }
-    const element = this.root.querySelector('[data-ev-control]');
-    const model = evControlActivityModel(this.state, (Date.now() - this.activityReceivedAt) / 1000);
-    if (!element || !model) return;
-    element.querySelector('[data-control-label]').textContent = model.label;
-    element.querySelector('[data-control-detail]').textContent = model.detail;
-    element.querySelector('.ev-control-steps').hidden = !(model.step >= 0);
-    element.querySelector('.ev-control-timer').hidden = model.seconds === null;
-    element.querySelector('[data-control-seconds]').textContent = model.seconds > 0 ? `${model.seconds}s` : '…';
-    element.querySelector('[data-control-timer-label]').textContent = model.timerLabel || '';
-    element.querySelector('[data-control-ring]').setAttribute('stroke-dashoffset', String(model.offset || 0));
-    element.className = `ev-controller ev-controller-${model.tone}`;
+    const element = this.root.querySelector('.ev-diagnosis');
+    if (!element || !stamp || element.hasAttribute('data-expired')) return;
+    const control = evControlActivityModel(this.state, (Date.now() - this.activityReceivedAt) / 1000);
+    if (control?.expired || element.querySelector('[role="timer"]')) {
+      element.outerHTML = evDiagnosisMarkup(this.state, undefined, control);
+    }
   }
 
   dispose() {

@@ -82,10 +82,6 @@ Identify measurement source, criteria and potential use of detection before impl
 
 ## Presentation and diagnostics
 
-### ARCH-012 — Broader goals and progress redesign
-
-The existing 24-hour Overview and full Planning behavior are in [Frontend](specifications/FRONTEND.md#overview-planning-and-ev). Defer further redesign until requirements are specified.
-
 ### ARCH-013 — Unsaved native Settings drafts
 
 General refresh behavior is specified in [Frontend](specifications/FRONTEND.md#native-and-standalone-clients). Review the reported native navigation/refresh loss across in-flight loads, saves, explicit discard and keyboard/scroll state. The full retrofit remains deferred.

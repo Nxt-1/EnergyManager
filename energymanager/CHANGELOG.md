@@ -1,3 +1,9 @@
+## 6.1.6 - Overview and EV status
+
+- Overview replaces Planning with Now, 24h and 7d views. Power, sessions and SoC share the same range. Seven-day costs stay at the bottom.
+- Removed both goal cards. Use EV to manage SoC goals, including deadlines beyond the next seven days.
+- Combined charger and controller status into one message. Live countdowns, faults and unexpected power flow remain visible.
+
 ## 6.1.5 - Heat pump power settings
 
 - Keep only indoor and outdoor unit power under Settings → Measurements. Ignore previous whole-unit and heat pump energy mappings on startup and remove them on the next settings save. Archived readings remain available.
