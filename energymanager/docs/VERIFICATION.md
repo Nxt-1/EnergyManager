@@ -2,6 +2,24 @@
 
 Read the tested revision, scope and limitations before reusing an outcome. Current requirements are in [Architecture](ARCHITECTURE.md). External references below are relative to the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). For moved artifacts use `checkpoints/storage-migration-2026-11-13/migration.json`. Keep supplied data there and preserve original evidence.
 
+## 6.1.0 EV continuity
+
+The [interruption comparison](specifications/OPTIMIZATION_MODEL.md#provisional-search-sequence) was tested offline against 6.0.19 at `235e463`. The original three experimental proposals and the adaptive search were separate arms. All three used the same frozen inputs and time limits. The export retained its prior proposal. Reconstructed historical cases 001–004 used 0.93 AC efficiencies and a 4 kW automatic setting.
+
+| Input | Forecast interruptions before / after | EV delivery kWh | Cash change EUR | Stock-adjusted change EUR | Peak kW before / after |
+|---|---|---:|---:|---:|---|
+| December export | 21 / 3 | 12.970 | −0.666 | −0.030 | 1.31 / 1.31 |
+| 001 | 15 / 0 | 11.143 | +0.003 | +0.003 | 5.15 / 3.25 |
+| 002 | 62 / 4 | 27.444 | −0.005 | −0.005 | 2.55 / 2.55 |
+| 003 | 68 / 4 | 23.134 | −0.002 | −0.002 | 2.37 / 2.37 |
+| 004 | 72 / 9 | 94.880 | −0.518 | −0.518 | 1.13 / 1.67 |
+
+Both experimental arms selected the same commands at 30 seconds and the original 120 or 240 seconds. All targets held and scores improved. The export's seven Sunday starts became one. Lower final ESS stock accounted for most of the export's cash difference. Case 001 cost about 0.27 eurocent more. Case 004's higher peak remained within existing authority. At five seconds all five retained verified plans, with continuity improvement on the export only. Under synthetic contention the export also kept its original plan at five seconds.
+
+`tests/test_v6_continuity.py` covers the adaptive choices around running and queued appliances, trip boundaries, partial delivery, recovery order, peak certification and rejection. Two equal-cost merges were found while the tighter fixed deadline retained the split. The one-second recovery comparison still prefers an 18-second offset to 19 seconds despite later full restoration.
+
+In six five-minute rolling comparisons and four extensions there were no additional executed restarts. Two optional solar traces delivered 0.160 and 0.183 kWh more across replans. Forecast cash rose by 3.14 and 2.82 eurocents, with stock-adjusted changes of +0.25 and −0.48 eurocent. Equal delivery in one comparison does not fix later optional purchases. These are synthetic and historical observations. See external `runs/ev-continuity-610/review.md` and `checkpoints/ev-continuity-610.md` for the [20-case](research/V6_F7_CASES.md#owners-and-status) assessment and limits.
+
 ## 6.0.2 ESS measurement gaps
 
 `tests/test_ess_gap_budget.py` extends the [directional delivery checks](research/V6_PACKAGE_1.md#f7-implementation-and-verification) with a timed outage, resumed demand, asymmetric AC limits, export, replacement, restart and exhaustion. Check that the gap remains unmeasured, only the affected overlap consumes each budget, and missing history or invalid bounds still block it. These are offline checks.

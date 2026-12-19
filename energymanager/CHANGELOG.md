@@ -1,3 +1,8 @@
+## 6.1.0 - Fewer EV charging interruptions
+
+- When a plan stops and restarts EV charging, the planner now checks whether it can deliver the same energy in longer runs. This also applies when daily goals are already met.
+- A pause can still win when it protects a deadline, reserve recovery or another appliance, or when the electricity savings justify restarting. Calculation budgets and peak permissions stay unchanged.
+
 ## 6.0.19 - Automatic dishwasher recordings
 
 - Complete Bosch cycles now join the program average without confirmation. Bosch reports the start and finish. The power meter records the entire cycle, including quiet drying phases.

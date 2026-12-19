@@ -39,6 +39,7 @@ from .authority import (
     validate_need,
 )
 from .chronology import Order
+from .continuity import Continuity
 from .decisions import response, alternatives
 from .evaluation import Verified, evaluate
 from .joint import Joint
@@ -81,6 +82,8 @@ class Search:
     summaries: list[tuple[Any, ...]] = field(default_factory=list)
     diagnostic: bool = True
     manual_trials: int = 0
+    continuity_trials: int = 0
+    continuity_notes: list[str] = field(default_factory=list)
     certificate: Certificate | None = None
     independent: tuple[Certificate, ...] = ()
     need: Need | None = None
@@ -106,6 +109,23 @@ class Search:
     def rating(self, result: Verified) -> Score:
         return rating(self.request, result.audit, self.limits)
 
+    @staticmethod
+    def dominates(a: Verified, b: Verified) -> bool:
+        return all(
+            x.identity == y.identity
+            and (y.shortfall is None or x.shortfall is not None and x.shortfall <= y.shortfall + 1e-9)
+            for x, y in zip(a.audit.goals, b.audit.goals, strict=True)
+        )
+
+    def prefers(self, result: Verified, old: Verified, limits: dict[datetime, float]) -> bool:
+        if result.audit.priority and old.audit.priority:
+            rank = earlier(result.audit.priority, old.audit.priority, self.request.start)
+            if rank:
+                return rank > 0
+        return (
+            rating(self.request, result.audit, limits).total < rating(self.request, old.audit, limits).total
+        )
+
     def record(self, result: Verified) -> None:
         if self.scope.partial:
             if self.diagnostic:
@@ -121,26 +141,16 @@ class Search:
                     )
                 )
 
-        def dominates(a: Verified, b: Verified) -> bool:
-            return all(
-                x.identity == y.identity
-                and (y.shortfall is None or x.shortfall is not None and x.shortfall <= y.shortfall + 1e-9)
-                for x, y in zip(a.audit.goals, b.audit.goals, strict=True)
-            )
-
         for old in self.frontier:
-            if dominates(old, result):
-                if not dominates(result, old):
+            if self.dominates(old, result):
+                if not self.dominates(result, old):
                     return
-                rank = 0
-                if result.audit.priority and old.audit.priority:
-                    rank = earlier(result.audit.priority, old.audit.priority, self.request.start)
-                if rank < 0 or (rank == 0 and self.rating(result).total >= self.rating(old).total):
+                if not self.prefers(result, old, self.limits):
                     if not self.rival or self.rating(result).total < self.rating(self.rival).total:
                         self.rival = result
                     return
                 self.rival = old
-        self.frontier = [old for old in self.frontier if not dominates(result, old)]
+        self.frontier = [old for old in self.frontier if not self.dominates(result, old)]
         self.frontier.append(result)
         self.best = result if len(self.frontier) == 1 else None
         if self.best:
@@ -181,11 +191,13 @@ class Search:
                         )
         return monotonic() + (self.longest if self.best else 0.0) < limit
 
-    def trial(self, order: Order, stage: str) -> None:
+    def trial(self, order: Order, stage: str, *, continuity: bool = False) -> None:
         fingerprint = sha256(encode((self.scope, order)).encode()).digest()
         if fingerprint in self.seen or not self.open():
             return
         self.seen.add(fingerprint)
+        if continuity:
+            self.continuity_trials += 1
         started = monotonic()
         self.progress(stage)
         try:
@@ -210,7 +222,82 @@ class Search:
             self.longest = max(self.longest, monotonic() - started)
         if monotonic() >= self.cutoff:
             return
+        if continuity and self.best and not self.dominates(result, self.best):
+            self.continuity_notes.append("Would lose required service")
+            return
         self.record(result)
+
+    def smooth(self, certified: Certificate | None = None) -> None:
+        kept = certified.witness if certified else self.best
+        scope = Scope.capture(self.request) if certified else self.scope
+        if not kept or not kept.audit.preferences.interruptions or not self.allow_peak:
+            return
+        if scope.manual or scope.household or scope.unknown or self.independent:
+            self.continuity_notes.append("Restricted service or independent proof")
+            return
+        # A new certificate needs both the peak and the fixed excess evaluation.
+        cost = 2 if certified else 1
+
+        def available() -> bool:
+            return self.continuity_trials + cost <= 3 and self.open()
+
+        if not available():
+            self.continuity_notes.append("No remaining comparison budget")
+            return
+        proposals = Continuity(self.request, kept, available)
+        for label, order in proposals.proposals(
+            scope, bool(certified or self.grants), self.continuity_notes.append
+        ):
+            if not available():
+                break
+            if certified:
+                self.compare_witness(certified, order)
+            else:
+                before = self.continuity_trials
+                self.trial(order, "continuity " + label, continuity=True)
+                if self.continuity_trials == before:
+                    self.continuity_notes.append(label + " duplicate or cutoff")
+
+    def compare_witness(self, previous: Certificate, order: Order) -> None:
+        req = self.request
+        self.continuity_trials += 2
+        self.progress("continuity proof")
+        try:
+            peer = certify(
+                req,
+                Scope.capture(req),
+                previous.need,
+                order,
+                self.cutoff,
+                self.grants,
+                evidence=self.rejected,
+            )
+            if peer.identity != previous.identity:
+                raise Miss("Changed conditional support, caps or expiry")
+            decision = self.decision
+            if self.mode == "review":
+                decision = Decision(
+                    peer.identity, req.revision, peer.support, True, req.caps.grid_connection_kw, peer.expires
+                )
+            authorized(req, peer, peer.witness, decision, self.grants)
+            if self.mode == "review":
+                # A review-only peer must never enter the lower-authority frontier.
+                active = self.grants + (grant(req, peer, decision, self.grants),)
+                limits = dict(existing_ledger(req, active))
+                if monotonic() < self.cutoff and self.prefers(peer.witness, previous.witness, limits):
+                    self.certificate = peer
+                return
+        except (Miss, ValueError) as err:
+            self.continuity_notes.append(str(err))
+            return
+        if monotonic() >= self.cutoff:
+            return
+        # The checked fallback and each candidate sent to the parent must carry
+        # their own proof, even when both use the same permission.
+        self.certificate = peer
+        self.record(peer.witness)
+        if self.best is not peer.witness:
+            self.certificate = previous
 
     def combine(self, order: Order) -> None:
         # Keep each verified prefix as a proposal only, reopening its suffix.
@@ -474,6 +561,9 @@ class Search:
             if monotonic() < self.cutoff:
                 self.limits = dict(existing_ledger(req, active))
                 self.record(cert.witness)
+                self.smooth(cert)
+                assert self.certificate
+                cert = self.certificate
                 # A changes electrical allocation only. No timing windows,
                 # new manual dose, service change or transfer of LP bounds.
                 if self.open():
@@ -604,6 +694,10 @@ class Search:
         ):
             self.seek_witness()
             self.lower_service()
+            if self.mode == "review" and self.certificate and not self.decision:
+                self.smooth(self.certificate)
+        if self.mode not in ("automatic", "consented"):
+            self.smooth()
 
     def ordinary(self) -> None:
         self.request.validate()
@@ -883,6 +977,7 @@ def calculate(
         need=search.need,
         peak_status=search.mode,
         attempts=len(search.seen),
+        continuity=search.continuity_notes,
         rival=search.rival,
         status=search.disposition(),
         proof=search.proof,
