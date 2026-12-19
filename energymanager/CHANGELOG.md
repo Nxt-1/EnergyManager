@@ -1,3 +1,8 @@
+## 6.0.17 - Keep planning during dishwasher recordings
+
+- When a dishwasher programme runs without a reviewed power profile, EV and battery planning continues. The household forecast can adapt to sustained measured demand. The dishwasher panel explains how the load is handled.
+- Recording continues for review. Automatic scheduling still requires a reviewed profile.
+
 ## 6.0.16 - Diagnostics dates and dataset downloads
 
 - Type installation-local dates and times as DD/MM/YYYY HH:mm or use the calendar and clock. Each dataset keeps its own period, duration and coverage download when you change the selection.

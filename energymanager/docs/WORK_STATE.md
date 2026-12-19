@@ -4,9 +4,11 @@ Scope, owners, authority and next actions only. See [Architecture](ARCHITECTURE.
 
 ## Release in progress
 
-**6.0.16** [Diagnostics date entry and export summary](specifications/DIAGNOSTICS.md#workflow). **Investigate failed schedule** `01a28928-84d7-7183-911f-c50691c56539` (architecture) and **Implementation - Diagnostics UI 6.0.16** `01a28e05-41bd-74f3-bc6f-45509ef329ac` (implementation), both local. User authorized items 1, 2 and 4 and direct release to main on 19 December 2026. Implementation owns verification and publication follow-up. See external `checkpoints/diagnostics-ui-6016.md`.
+**6.0.17** [Dishwasher household load fallback](specifications/APPLIANCES.md#guarded-bosch-execution). **Investigate failed schedule** `01a28928-84d7-7183-911f-c50691c56539` (local). User authorized implementation and direct release to main on 19 December 2026. Verification and publication evidence in external `checkpoints/dishwasher-6017.md`.
 
 ## Published baseline
+
+EnergyManager **6.0.16**, `f1369479d5e8e0ffd8b8f60ae82be04b424591b9`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50483106738). Verified linux/amd64 provenance at GHCR index `sha256:9089b94798353b6bd16354337662cebdd7542751160e6e3aece8233db288ad1a`. See external `checkpoints/diagnostics-ui-6016.md`.
 
 EnergyManager **6.0.15**, `48f896f67221cce204b951fa0bf55940704bf5e1`, passed [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/50309086858). Verified linux/amd64 provenance at GHCR index `sha256:3bcebfab9e36a37dd4cc2e20952709c6a65137ac0a52ff2fa5584ab860864164`. See external `checkpoints/referee-reminder.md`.
 

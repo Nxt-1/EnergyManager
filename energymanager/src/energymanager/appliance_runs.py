@@ -41,11 +41,27 @@ class ApplianceRuns:
         if type(body.get("revision")) is not int or body["revision"] != self.saved["revision"]:
             raise ValueError("Dishwasher request changed; refresh before editing")
 
+    def active_run(self) -> dict[str, Any] | None:
+        if self.run and self.run["phase"] in ("queued", "starting", "running", "attention"):
+            return self.run
+        return self.manual
+
+    def unprofiled_run(self) -> dict[str, Any] | None:
+        run = self.active_run()
+        if not run or run["phase"] != "running" or run.get("profile") is not None:
+            return None
+        bosch = self.app.appliance_profiles.bosch
+        if (self.reconciled and bosch.enabled and bosch.at and (self.app.now() - instant(bosch.at)).total_seconds() <= 15
+                and bosch.value("operation") == "run" and bosch.value("active_program") == run["program"]):
+            return run
+        return None
+
     def view(self) -> dict[str,Any]:
         row = deepcopy(self.run)
         if row:
             row.pop("profile",None)
         return {"revision":self.saved["revision"],"run":row,"error":self.error,
+                "unprofiled_running": self.unprofiled_run() is not None,
                 "reconciled":self.reconciled,"idle":self.saved["idle"],
                 "notification":"phone configured" if self.app.notifications.target else "phone not configured"}
 
@@ -143,7 +159,7 @@ class ApplianceRuns:
         entity = bosch.profiles.settings["machines"]["dishwasher"]["entity_id"]
         if not idle or idle["entity"] != entity:
             raise ValueError("No measured dishwasher idle/standby evidence is available")
-        run = self.run if self.run and self.run["phase"] in ("queued","starting","running","attention") else self.manual
+        run = self.active_run()
         if not run:
             if bosch.value("operation") not in ("ready","inactive","finished"):
                 raise ValueError("Dishwasher operation/remaining demand is unknown")
@@ -156,7 +172,9 @@ class ApplianceRuns:
             raise ValueError(run.get("blocked") or "Dishwasher execution requires reconciliation")
         profile = run.get("profile")
         if not profile:
-            raise ValueError("Running dishwasher has no reviewed remaining-power estimate")
+            if self.unprofiled_run():
+                return {"id": None, "idle_w": idle["power_w"], "points": [], "unprofiled_program": run["program"]}
+            raise ValueError("Dishwasher operation/remaining demand is unknown")
         if run.get("timing_known") is False:
             raise ValueError("Dishwasher was already running when observation began; elapsed phase is unknown")
         summary = profile["summary"]
@@ -193,6 +211,7 @@ class ApplianceRuns:
                     if run["program"] != program:
                         run["approved_peak_kw"] = None
                         run["profile"] = await self.profile(program)
+                        run.update(planned_start=None, estimated_finish=None, plan_id=None)
                     run.update(program=program,phase="running",started_at=started,timing_known=timing_known,blocked=None,conflict=None)
                     self.changed("dishwasher_execution_observed")
             elif not self.manual or self.manual["program"] != program:

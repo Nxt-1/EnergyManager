@@ -1853,6 +1853,21 @@ test('appliance cards expand in place, opening another collapses the previous on
   assert.ok(cards.every(card=>card.detail.hidden));
 });
 
+test('An unprofiled running dishwasher shows household accounting instead of a start prompt', () => {
+  const elements = {};
+  const root = {querySelector: key => elements[key] ??= {}};
+  const managed = {run:null, unprofiled_running:true};
+  const page = {root, library:{managed, profiles:{}}, deadlinePicker:{value:'synthetic'}};
+  ApplianceProfilesPage.prototype.renderManaged.call(page);
+  const warning = elements['[data-managed-warning]'];
+  assert.match(warning.textContent, /running without a reviewed profile.*household load/i);
+  assert.doesNotMatch(warning.textContent, /Start now/);
+  assert.equal(elements['[data-profile-command="run-ready"]'].disabled, true);
+  managed.unprofiled_running = false;
+  ApplianceProfilesPage.prototype.renderManaged.call(page);
+  assert.match(warning.textContent, /Start now and record/);
+});
+
 test('Bosch refresh retains an explicit choice, adopts device changes and never sends commands', () => {
   const elements = new Map();
   const root = {querySelector(selector) {

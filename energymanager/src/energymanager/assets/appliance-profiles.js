@@ -346,10 +346,12 @@ export class ApplianceProfilesPage {
     const known=!!this.library.profiles[`dishwasher/${program}`];
     const ready=this.root.querySelector('[data-profile-command="run-ready"]');
     ready.textContent=queued?'Update deadline':this.readyPreview?.asap?'Ready · start as soon as possible':'Ready';
-    ready.disabled=this.busy || this.library.mode==='demo' || !known || !this.deadlinePicker.value || !this.readyPreview || active&&!queued;
+    ready.disabled=this.busy || managed.unprofiled_running || this.library.mode==='demo' || !known || !this.deadlinePicker.value || !this.readyPreview || active&&!queued;
     const cancel=this.root.querySelector('[data-profile-command="run-cancel"]');cancel.hidden=!active;cancel.disabled=this.busy || ['starting','running'].includes(run?.phase);
     const warning=this.root.querySelector('[data-managed-warning]');
-    warning.textContent=(!known?'No usable reviewed profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+(managed.error || '');
+    warning.textContent=managed.unprofiled_running
+      ? 'Dishwasher running without a reviewed profile. Planning treats its consumption as household load.'
+      : (!known?'No usable reviewed profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+(managed.error || '');
     const panel=this.root.querySelector('[data-managed-state]');
     const markup=run?`<p><strong>${escapeHTML(programLabel(run.phase))}</strong> · ${escapeHTML(programLabel(run.program))} · latest finish ${this.managedTime(run.deadline)}</p>
       <p>${run.planned_start?'Planned start: '+this.managedTime(run.planned_start):''}${run.estimated_finish?' · estimated finish: '+this.managedTime(run.estimated_finish):''}</p>

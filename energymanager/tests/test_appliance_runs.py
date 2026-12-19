@@ -11,7 +11,7 @@ from energymanager.domain import Policy, instant
 from energymanager.execution import freeze_execution
 from energymanager.planner import Planner
 from energymanager.publication import admit
-from test_bosch import bosch as bosch_fixture, cycle, ECO, INTENSIVE
+from test_bosch import bosch as bosch_fixture, cycle, ECO, INTENSIVE, tick
 from test_first_slice import tiny
 
 
@@ -276,6 +276,99 @@ async def test_standby_is_counted_once_and_missing_measurements_do_not_establish
     before=app.now()
     app.now=lambda:before+timedelta(seconds=20)
     assert background.matched(replace(app.observation,at=app.now())) is None
+
+
+async def test_unprofiled_panel_run_plans_ev_and_storage_and_keeps_recording(managed):
+    import asyncio
+    from energymanager.domain import Goal
+    from test_first_slice import week
+
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await tick(bosch, 35, program=INTENSIVE, power=1517)
+    identity = bosch.capture
+    assert managed.view()["unprofiled_running"] and managed.manual["program"] == INTENSIVE
+    at = app.now()
+    base = tiny(planning_budget_seconds=4)
+    shift = at - base.observation.at
+    snapshot = replace(base, observation=replace(app.observation, at=at, house_kw=2.004),
+                       forecast_at=at, revision=app.revision, appliance=managed.context(),
+                       goals=(Goal("shared", "SYNTHETIC", at + timedelta(hours=1), 42.),),
+                       intervals=tuple(replace(i, start=i.start + shift, end=i.end + shift) for i in base.intervals))
+    snapshot = week(freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()},
+                                     carry_ev_acknowledgements=True))
+    plan = await asyncio.to_thread(Planner().plan, snapshot)
+    accepted, errors = admit(snapshot, plan, snapshot.observation, at)
+    assert not errors and accepted["admission"]["passed"]
+    assert not accepted["appliance"] and max(accepted["flows"]["ev_kw"]) > 0
+    assert accepted["flows"]["ess_energy"]
+    assert accepted["intervals"][0]["house_kw"] == pytest.approx(.405)
+    assert accepted["intervals"][0]["dishwasher_kw"] == 0
+    await tick(bosch, 40, program=INTENSIVE)
+    await tick(bosch, 45, "finished", INTENSIVE, power=5)
+    assert bosch.profiles.get(identity)["status"] == "review"
+    assert not managed.view()["unprofiled_running"] and app.ha.calls == []
+
+
+async def test_unprofiled_measured_load_corrects_only_the_running_cycle(managed):
+    from energymanager.domain import json_data
+    from energymanager.forecast_service import InstallationForecast
+    from energymanager.service import Application
+    from energymanager.v6.capture import capture
+
+    fake = managed.app
+    bosch = fake.appliance_profiles.bosch
+    await ready(managed)
+    accept(managed, seconds=100)
+    await tick(bosch, 35, program=INTENSIVE, power=1517)
+    assert managed.run["phase"] == "running" and managed.run["estimated_finish"] is None
+    assert managed.context()["unprofiled_program"] == INTENSIVE
+    start = fake.now()
+    base = tiny(hours=1)
+    shift = start - base.observation.at
+    source = replace(base, forecast_at=start, observation=replace(base.observation, at=start),
+                     intervals=tuple(replace(i, start=i.start + shift, end=i.end + shift) for i in base.intervals))
+    forecast = InstallationForecast(fake.ha, fake.store, weather_url="http://localhost/weather")
+    app = Application(fake.store, snapshot=source, forecast=forecast, demo=False)
+    app.appliance_runs = managed
+    forecast.background.bosch = bosch
+    app.now = lambda: fake.now()
+    app.forecast_data = dict(issued_at=start.isoformat(), revision=source.forecast_id, provenance="SYNTHETIC",
+                             background_meter=forecast.background.meter,
+                             intervals=json_data([replace(source.intervals[0], end=start+timedelta(days=8))]))
+    # 1.4 kW ordinary demand, 1.517 kW on the separated meter including 5 W standby.
+    for t in range(0, 901, 5):
+        fake.now = lambda: start + timedelta(seconds=t)
+        bosch.at = fake.now().isoformat()
+        app.observation = replace(source.observation, at=fake.now(), house_kw=2.917)
+        correction = app.observe_forecast(app.observation, source)
+        if t < 900:
+            assert correction is None
+    assert correction["house_kw"] == pytest.approx(2.512)
+    assert forecast.background.matched(app.observation) == pytest.approx(1.4)
+    snapshot = app.build_snapshot()
+    request = capture(snapshot, "SYNTHETIC", 0.)
+    assert not request.appliances and snapshot.observation.house_kw == 2.917
+    house = next(s for s in request.series if s.kind == "house")
+    assert house.periods[0].value == pytest.approx(2.917)
+    assert house.periods[-1].value == pytest.approx(.405)
+    # Finish before another forecast read. The separate 1 kW household correction survives.
+    await tick(bosch, 936, "finished", INTENSIVE, power=5)
+    assert app.build_snapshot().intervals[0].house_kw == pytest.approx(1.4)
+    assert not managed.view()["unprofiled_running"] and not fake.ha.calls
+
+
+async def test_unprofiled_run_still_requires_feedback_and_standby(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await tick(bosch, 35, program=INTENSIVE)
+    bosch.readings["active_program"]["state"] = None
+    with pytest.raises(ValueError, match="unknown"):
+        managed.context()
+    bosch.readings["active_program"]["state"] = INTENSIVE
+    managed.saved["idle"] = None
+    with pytest.raises(ValueError, match="standby"):
+        managed.context()
 
 
 async def test_first_seen_running_never_fabricates_elapsed_profile_phase(managed):

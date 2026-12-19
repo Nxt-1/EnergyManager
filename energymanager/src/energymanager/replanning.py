@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import copy
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -20,6 +21,12 @@ class ReplanningEvidence:
         self.previous: tuple[datetime, tuple[float, ...]] | None = None
         self.bias: tuple[float, ...] = (0.0, 0.0, 0.0)
         self.bias_at: datetime | None = None
+
+    def fork(self) -> ReplanningEvidence:
+        """Share immutable observations but accumulate a separate rolling correction for one run."""
+        evidence = copy(self)
+        evidence.samples = self.samples.copy()
+        return evidence
 
     def forecast(self, observation: Observation, snapshot: Snapshot) -> dict[str, Any] | None:
         """Require a covered fifteen-minute energy discrepancy, separately tracking house and PV."""

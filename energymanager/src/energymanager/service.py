@@ -133,6 +133,7 @@ class Application:
         self.demo_origin = self.observation.at
         self.control_replan_key: tuple[str | None, str] | None = None
         self.replanning = ReplanningEvidence()
+        self.run_correction: tuple[tuple[str, str], ReplanningEvidence] | None = None
         self.notifications = Notifications(store)
         self.measured_peaks = MeasuredPeaks(self)
         self.hardware: HardwareControl | None = None
@@ -335,7 +336,7 @@ class Application:
                 self.snapshot, id=uuid4().hex, revision=self.revision, observation=self.observation
             )
         native_digest=prepared.digest
-        prepared = self.replanning.adjusted(prepared)
+        prepared = self.planning_evidence().adjusted(prepared)
         if not self.observation.ev_state_known:
             prepared = replace(prepared, intervals=tuple(replace(i, available=False,
                 withdrawal_kwh=0.0, ev_state_known=False) for i in prepared.intervals))
@@ -498,6 +499,35 @@ class Application:
         self.ev_inputs_changed = False
         self.last_ev_sample = at
 
+    def planning_evidence(self) -> ReplanningEvidence:
+        """Select evidence at capture time too, since a cycle can finish between forecast reads."""
+        run = self.appliance_runs.unprofiled_run()
+        if not run or not isinstance(self.forecast, InstallationForecast) or not self.forecast.background.meter:
+            self.run_correction = None
+            return self.replanning
+        key = (run["id"], run["program"])
+        if self.run_correction is None or self.run_correction[0] != key:
+            self.run_correction = (key, self.replanning.fork())
+        return self.run_correction[1]
+
+    def observe_forecast(self, observation: Observation, prepared: Snapshot) -> dict[str, Any] | None:
+        if not isinstance(self.forecast, InstallationForecast) or not self.forecast.background.meter:
+            return self.replanning.forecast(observation, prepared)
+        evidence = self.planning_evidence()
+        background = self.forecast.background.matched(observation)
+        separated = (replace(observation, house_kw=background) if background is not None
+                     else replace(observation, quality="unknown"))
+        # Keep the ordinary correction current so finishing a cycle drops only its contribution.
+        correction = self.replanning.forecast(separated, prepared)
+        if evidence is self.replanning:
+            return correction
+        idle = self.appliance_runs.saved["idle"]
+        if background is None or not idle or idle["entity"] != self.forecast.background.meter:
+            return evidence.forecast(replace(observation, quality="unknown"), prepared)
+        # Capture adds measured standby once outside the background series.
+        house_kw = max(background, observation.house_kw - idle["power_w"] / 1000)
+        return evidence.forecast(replace(observation, house_kw=house_kw), prepared)
+
     async def forecast_loop(self) -> None:
         assert self.forecast
         last_forecast = None
@@ -545,13 +575,8 @@ class Application:
                 if data["revision"] != last_forecast:
                     await asyncio.to_thread(self.store.record_forecast, data)
                 self.forecast_data = data
-                correction_observation = observation
-                if isinstance(self.forecast, InstallationForecast) and self.forecast.background.meter:
-                    background = self.forecast.background.matched(observation)
-                    correction_observation = (replace(observation, house_kw=background) if background is not None
-                                              else replace(observation, quality="unknown"))
-                correction = self.replanning.forecast(correction_observation, prepared)
-                self.snapshot = self.replanning.adjusted(prepared)
+                correction = self.observe_forecast(observation, prepared)
+                self.snapshot = self.planning_evidence().adjusted(prepared)
                 recovered = self.status == "forecast_unavailable"
                 if recovered:
                     self.error = None
