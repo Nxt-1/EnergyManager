@@ -379,7 +379,7 @@ the exact installation and keep control off until commissioning is authorized.
 
 ### Market history checks
 
-On a configured PostgreSQL installation, confirm the combined cumulative import and export sensors in Settings → Measurements. Check go-e Total energy. For two heat pump clamps, select indoor unit power and cumulative energy from the indoor clamp and outdoor unit power and cumulative energy from the outdoor clamp. Leave unavailable fields blank. Reserve the whole heat pump fields for a separate meter covering both units. Save and restart to apply mappings. No API key is needed. The installed app allows Elia access. Standalone requires existing remote authorization. Look under Diagnostics → Belgian market data after the first cycle. Tomorrow can be pending before publication.
+On a configured PostgreSQL installation, confirm the combined cumulative import and export sensors in Settings → Measurements. Check go-e Total energy. Select the W or kW power sensor from each heat pump clamp under its corresponding indoor or outdoor unit. Leave unavailable fields blank. Save and restart to apply mappings. No API key is needed. The installed app allows Elia access. Standalone requires existing remote authorization. Look under Diagnostics → Belgian market data after the first cycle. Tomorrow can be pending before publication.
 
 Use the application owner or grant the analysis reader schema usage, SELECT on `energy_analysis.meters_v1` and EXECUTE on `energy_analysis.market_v1(timestamptz,timestamptz,timestamptz)` after initialization. For a synthetic example of a decision at noon UTC, inspect:
 

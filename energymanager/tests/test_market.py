@@ -136,7 +136,8 @@ def test_postgres_replay_and_recovery(database, tmp_path, monkeypatch):
     assert store.market and not store.market.workers
     app.ha.subscribed = True
     app.configure_input_entities()
-    assert "sensor.pump" in app.ha.subscription.entities and "heat_pump_kw" not in app.ha.entities
+    assert {"sensor.pump", "sensor.heat"}.isdisjoint(app.ha.subscription.entities)
+    assert not app.archive_meters
     market.migrate(db)
     market.schedule(db, day)
     collector = market.Collector(database)
@@ -225,20 +226,25 @@ def test_heat_pump_units_archive_independent_changes(database, tmp_path):
     config = tmp_path / "synthetic.json"
     create_configuration_if_missing(config)
     settings = json.loads(config.read_bytes())
-    samples = {"heat_pump_indoor_kw": ("0", "W"), "heat_pump_indoor_kwh": ("1350", "Wh"),
-               "heat_pump_outdoor_kw": ("1.6", "kW"), "heat_pump_outdoor_kwh": ("89", "kWh")}
+    samples = {"heat_pump_indoor_kw": ("0", "W"), "heat_pump_outdoor_kw": ("1.6", "kW")}
+    retired = {"heat_pump_kw", "heat_pump_kwh", "heat_pump_indoor_kwh", "heat_pump_outdoor_kwh"}
+    settings["measurements"].update({key: f"sensor.{key}" for key in retired})
     meters = {key: f"sensor.{key}" for key in samples}
     settings["measurements"].update(meters)
     config.write_text(json.dumps(settings), encoding="utf-8")
     at = elia.bounds(date(2026, 12, 19))[0]
     store = PostgresStore(database, tmp_path / "synthetic")
+    old_readings = {"heat_pump_kwh": {"value": 89, "entity_id": "sensor.heat_pump_kwh"}}
     try:
+        store.event("meter_readings", {"at": at - timedelta(days=1), "source_readings": old_readings})
         market.migrate(store.connection)
         app = configured_application(config, store, addon=True)
         app.ha.subscribed = app.ha.subscription.ready = True
         app.configure_input_entities()
         subscription = app.ha.subscription
         assert set(meters.values()) <= subscription.entities
+        assert app.archive_meters == meters
+        assert {f"sensor.{key}" for key in retired}.isdisjoint(subscription.entities)
         assert not meters.keys() & app.ha.entities.keys()
         for key, (state, unit) in samples.items():
             subscription.rows[meters[key]] = {"state": state, "last_updated": at,
@@ -252,12 +258,12 @@ def test_heat_pump_units_archive_independent_changes(database, tmp_path):
         store.close()
     db = PostgresSession(database, 5)
     try:
-        first, second = [row[0] for row in db.execute(
+        previous, first, second = [row[0] for row in db.execute(
             "SELECT readings FROM energy_analysis.meters_v1 ORDER BY event_id").fetchall()]
+        assert previous == old_readings
         assert {k: v["entity_id"] for k, v in first.items()} == meters
         assert {k: v["value"] for k, v in first.items()} == {
-            "heat_pump_indoor_kw": 0, "heat_pump_indoor_kwh": 1.35,
-            "heat_pump_outdoor_kw": 1.6, "heat_pump_outdoor_kwh": 89}
+            "heat_pump_indoor_kw": 0, "heat_pump_outdoor_kw": 1.6}
         assert set(second) == {"heat_pump_indoor_kw", "heat_pump_outdoor_kw"}
         assert second["heat_pump_indoor_kw"]["error"] and second["heat_pump_indoor_kw"]["value"] is None
         assert second["heat_pump_outdoor_kw"]["value"] == 2

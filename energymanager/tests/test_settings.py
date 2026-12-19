@@ -352,25 +352,33 @@ def test_retired_calendar_configuration_opens_and_saves_without_validating_old_l
     assert (editor.path.parent / result["backup"]).read_bytes() == original
 
 
-def test_heat_pump_unit_settings_preserve_existing_whole_unit_mapping(tmp_path):
+def test_heat_pump_settings_upgrade_keeps_only_unit_power(tmp_path):
     editor = configuration_file(tmp_path)
     document = json.loads(editor.path.read_bytes())
-    for key in list(document["measurements"]):
-        if key.startswith(("heat_pump_indoor_", "heat_pump_outdoor_")):
-            del document["measurements"][key]
-    document["measurements"]["heat_pump_kw"] = "sensor.whole"
-    editor.path.write_text(json.dumps(document), encoding="utf-8")
+    retired = {"heat_pump_kw", "heat_pump_kwh", "heat_pump_indoor_kwh", "heat_pump_outdoor_kwh"}
+    assert retired.isdisjoint(document["measurements"])
+    document["measurements"].update({key: "sensor." + key for key in retired})
+    document["measurements"].update(heat_pump_indoor_kw="sensor.inside", future_sensor="sensor.future")
+    original = json.dumps(document).encode()
+    editor.path.write_bytes(original)
     loaded = editor.read()
-    fields = {field["path"]: field for field in loaded["fields"]}
+    fields = {f["path"]: f for f in loaded["fields"] if f["path"].startswith("measurements.heat_pump_")}
+    assert set(fields) == {"measurements.heat_pump_indoor_kw", "measurements.heat_pump_outdoor_kw"}
     for unit in ("indoor", "outdoor"):
-        for suffix, units in (("kw", ("W", "kW")), ("kwh", ("Wh", "kWh"))):
-            field = fields[f"measurements.heat_pump_{unit}_{suffix}"]
-            assert f"{unit} unit" in field["label"].lower()
-            assert field["units"] == units and not field["required"]
+        field = fields[f"measurements.heat_pump_{unit}_kw"]
+        assert f"{unit} unit" in field["label"].lower()
+        assert field["units"] == ("W", "kW") and not field["required"]
+    assert not any(f"measurements.{key}" in loaded["values"] for key in retired)
+    assert editor.path.read_bytes() == original
+    with pytest.raises(ValueError, match="Unknown configuration fields"):
+        editor.save(loaded["revision"], {"measurements.heat_pump_kw": "sensor.whole"})
     saved = editor.save(loaded["revision"], {"measurements.heat_pump_outdoor_kw": "sensor.outside"})
     assert saved["restart_required"]
-    assert saved["values"]["measurements.heat_pump_kw"] == "sensor.whole"
-    assert not saved["values"]["measurements.heat_pump_indoor_kw"]
+    assert (editor.path.parent / saved["backup"]).read_bytes() == original
+    mapped = json.loads(editor.path.read_bytes())["measurements"]
+    assert retired.isdisjoint(mapped) and mapped["future_sensor"] == "sensor.future"
+    assert mapped["heat_pump_indoor_kw"] == "sensor.inside"
+    assert mapped["heat_pump_outdoor_kw"] == "sensor.outside"
     store = Store(tmp_path / "synthetic.sqlite")
     try:
         app = configured_application(editor.path, store)

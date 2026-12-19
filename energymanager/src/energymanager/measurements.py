@@ -24,6 +24,9 @@ def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
             # Migrating a single floor does not grant new reserve authority.
             capabilities.setdefault("ess_lower_soc_percent", capabilities["ess_automatic_soc_percent"])
     measurements = prepared.setdefault("measurements", {})
+    # Retired mappings must not fall through into the control subscription on upgrade.
+    for key in ("heat_pump_kw", "heat_pump_kwh", "heat_pump_indoor_kwh", "heat_pump_outdoor_kwh"):
+        measurements.pop(key, None)
     for key, entity in (
         ("grid_import_kw", "sensor.p1_dongle_momentary_active_import"),
         ("grid_export_kw", "sensor.p1_dongle_momentary_active_export"),

@@ -42,11 +42,7 @@ class SettingField:
 
 HEAT_PUMP_METERS = (
     ("heat_pump_indoor_kw", "Heat pump indoor unit power (PostgreSQL)", ("W", "kW")),
-    ("heat_pump_indoor_kwh", "Heat pump indoor unit cumulative energy (PostgreSQL)", ("Wh", "kWh")),
     ("heat_pump_outdoor_kw", "Heat pump outdoor unit power (PostgreSQL)", ("W", "kW")),
-    ("heat_pump_outdoor_kwh", "Heat pump outdoor unit cumulative energy (PostgreSQL)", ("Wh", "kWh")),
-    ("heat_pump_kw", "Whole heat pump power (PostgreSQL)", ("W", "kW")),
-    ("heat_pump_kwh", "Whole heat pump cumulative energy (PostgreSQL)", ("Wh", "kWh")),
 )
 HEAT_PUMP_KEYS = tuple(key for key, _, _ in HEAT_PUMP_METERS)
 

@@ -1,3 +1,7 @@
+## 6.1.5 - Heat pump power settings
+
+- Keep only indoor and outdoor unit power under Settings → Measurements. Ignore previous whole-unit and heat pump energy mappings on startup and remove them on the next settings save. Archived readings remain available.
+
 ## 6.1.4 - Indoor and outdoor heat pump measurements
 
 - PostgreSQL installations can record electrical power and cumulative energy separately for the indoor and outdoor heat pump units. Existing whole-unit mappings keep their original meaning. Map the sensors under Settings → Measurements and restart.

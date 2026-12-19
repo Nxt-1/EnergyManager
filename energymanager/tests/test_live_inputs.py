@@ -366,7 +366,7 @@ async def test_synthetic_meter_archive_does_not_trigger_control(inputs, tmp_path
     events = []
     store.event = lambda kind, body: events.append((kind, json_data(body)))
     store.postgres = True  # Synthetic event sink. Real PostgreSQL persistence is tested separately.
-    app.archive_meters = {"heat_pump_kw": "sensor.pump", "heat_pump_kwh": "sensor.heat"}
+    app.archive_meters = {"heat_pump_indoor_kw": "sensor.pump", "heat_pump_outdoor_kw": "sensor.heat"}
     for key in ("grid_import_kwh", "grid_export_kwh"):
         adapter.entities[key] = "sensor." + key
         rows[key] = {"state": "12500", "attributes": {"unit_of_measurement": "Wh"}}
@@ -379,12 +379,12 @@ async def test_synthetic_meter_archive_does_not_trigger_control(inputs, tmp_path
         house = adapter.inputs.house_power(at)
         app.control_changed.clear()
         adapter.subscription.rows["sensor.pump"] = {"state": value, "attributes": {"unit_of_measurement": unit}}
-        adapter.subscription.rows["sensor.heat"] = {"state": "1250", "attributes": {"unit_of_measurement": "Wh"}}
+        adapter.subscription.rows["sensor.heat"] = {"state": "1250", "attributes": {"unit_of_measurement": "W"}}
         app.inputs_changed({"sensor.pump", "sensor.heat"}, at)
         readings = events[-1][1]["source_readings"]
-        assert readings["heat_pump_kw"]["value"] == expected
-        assert bool(readings["heat_pump_kw"]["error"]) == (expected is None)
-        assert readings["heat_pump_kwh"]["value"] == 1.25
+        assert readings["heat_pump_indoor_kw"]["value"] == expected
+        assert bool(readings["heat_pump_indoor_kw"]["error"]) == (expected is None)
+        assert readings["heat_pump_outdoor_kw"]["value"] == 1.25
         assert adapter.inputs.house_power(at) == house and not app.control_changed.is_set()
     finally:
         store.close()
