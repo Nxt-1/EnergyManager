@@ -1,5 +1,6 @@
 name: Energy Manager
-# Keep this version in sync with Dockerfile ARG BUILD_VERSION and the Python package.
+# Before pushing, match this version in Dockerfile ARG BUILD_VERSION, pyproject.toml and src/energymanager/__init__.py.
+# tools/verify_image.sh checks the Dockerfile default before starting the build.
 # Changes to this manifest on main request image publication after CI passes.
 version: "6.0.16"
 slug: energy_manager
