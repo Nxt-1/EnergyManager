@@ -49,7 +49,7 @@ class EVFeedback:
 
     def incident(self, cause: str, at: datetime) -> None:
         if self.state.get("incident"):
-            priority = {"stuck_soc": 3, "vehicle_unavailable": 2, "post_trip": 2}
+            priority = {"stuck_soc": 4, "vehicle_unavailable": 3, "post_trip": 2}
             if priority.get(cause, 1) >= priority.get(self.state["incident"]["cause"], 1):
                 self.state["incident"]["cause"] = cause
             return
@@ -118,6 +118,8 @@ class EVFeedback:
                 and not manual.get("enabled") and automatic.ev_state_known
                 and automatic.ev_progress and automatic.ev_progress.get("usable")):
             s.pop("incident", None)
+            if issue["cause"] == "post_trip":
+                s.get("notices", {}).pop("ev-feedback:" + issue["id"], None)
             self.notice("ev-feedback-recovered:" + issue["id"], "EV readings restored. Automatic planning can resume.")
         if manual.get("enabled"):
             if not raw.connected:
@@ -169,7 +171,8 @@ class EVFeedback:
                             valid_until=valid_until)
         elif s.get("automatic_reference_suspended") or s.get("incident", {}).get("cause") in ("stuck_soc", "vehicle_unavailable", "post_trip"):
             known = False
-            progress.update(usable=False, cause="vehicle_feedback", issue="Vehicle feedback needs attention", valid_until=None)
+            progress.update(usable=False, uncertain=True, cause="vehicle_feedback",
+                            issue="Vehicle feedback needs attention", valid_until=None)
         progress.update(feedback_incident=s.get("incident"), feedback_delivery_kwh=s.get("delivery_kwh", 0),
                         feedback_threshold_at=s.get("threshold_at"), manual=dict(manual) if manual else None)
         return replace(automatic, ev_kwh=energy, ev_state_known=known, ev_progress=progress)

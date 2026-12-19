@@ -37,13 +37,15 @@ def test_unchanged_soc_replans_reconnections_and_restart_keep_each_increment_onc
     update(progress, 0, 100)
     for seconds, total in ((5, 100.1), (10, 100.2), (15, 100.2)):
         o = update(progress, seconds, total, connected=seconds != 10)
-    assert o.ev_kwh == pytest.approx(23.112)
+    assert o.ev_state_known and o.ev_kwh == 22.932
+    assert o.ev_progress["credited_kwh"] == pytest.approx(.18)
     assert o.ev_progress["reported_kwh"] == 22.932
     assert o.ev_observed_at is None
     store.close()
     store = Store(tmp_path / "progress.sqlite")
     o = update(EVProgress(store), 20, 100.3)
-    assert o.ev_kwh == pytest.approx(23.202)
+    assert o.ev_kwh == pytest.approx(23.022)
+    assert o.ev_progress["baseline_revision"] == 1
     assert o.ev_progress["credited_kwh"] == pytest.approx(.27)
     store.close()
 
@@ -193,7 +195,8 @@ def test_progress_watchdog_stops_only_ev_and_keeps_the_task_for_recovery(tmp_pat
     store.close()
 
 
-def test_stationary_total_is_valid_at_rest_but_stalled_delivery_requires_real_recovery(tmp_path):
+@pytest.mark.parametrize("reconnect", [False, True])
+def test_stationary_total_is_valid_at_rest_but_stalled_delivery_requires_real_recovery(tmp_path, reconnect):
     store = Store(tmp_path / "progress.sqlite")
     progress = EVProgress(store)
     update(progress, 0, 100)
@@ -205,13 +208,19 @@ def test_stationary_total_is_valid_at_rest_but_stalled_delivery_requires_real_re
     assert not stalled.ev_progress["usable"]
     assert "not advancing" in stalled.ev_progress["issue"]
     assert not update(progress, 100, 100).ev_progress["usable"]  # Stopping alone is not recovery.
+    if reconnect:
+        update(progress, 101, 100, connected=False)
+        returned = update(progress, 102, 100)
+        assert not returned.ev_state_known and returned.ev_progress["counter_stalled"]
+        assert returned.ev_progress["baseline_revision"] == 0
     recovered = update(progress, 105, 100.1)
-    assert recovered.ev_progress["usable"] and recovered.ev_kwh == pytest.approx(23.022)
+    assert recovered.ev_progress["usable"] and recovered.ev_kwh == pytest.approx(22.932 if reconnect else 23.022)
+    assert recovered.ev_progress["credited_kwh"] == pytest.approx(.09)
     store.close()
 
 
 @pytest.mark.parametrize("scheduled", [False, True])
-def test_every_return_needs_new_stock_evidence_without_erasing_the_counter_ledger(tmp_path, scheduled):
+def test_return_uses_unchanged_soc_once_without_erasing_the_counter_ledger(tmp_path, scheduled):
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
     goal = Goal("trip", "SYNTHETIC trip", AT + timedelta(seconds=10), kind="trip", distance_km=20)
@@ -223,11 +232,12 @@ def test_every_return_needs_new_stock_evidence_without_erasing_the_counter_ledge
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
     returned = progress.update(sample(20), meter(20, 100.2), "sensor.synthetic_eto", C, P, goals)
-    assert not returned.ev_state_known and returned.ev_progress["reconciliation_required"]
-    assert returned.ev_kwh == pytest.approx(23.112)
+    assert returned.ev_state_known and not returned.ev_progress["reconciliation_required"]
+    assert returned.ev_kwh == 22.932 and returned.ev_progress["uncertain"]
     assert returned.ev_progress["credited_kwh"] == pytest.approx(.18)
-    # Neither another poll nor counter advancement proves the pre-drive stock.
-    assert not update(progress, 25, 100.3).ev_state_known
+    delivered = update(progress, 25, 100.3)
+    assert delivered.ev_state_known and delivered.ev_kwh == pytest.approx(23.022)
+    assert delivered.ev_progress["baseline_revision"] == 1
     new = update(progress, 30, 100.3, soc=7.956)
     assert new.ev_state_known and new.ev_kwh == 7.956
     assert new.ev_observed_at is None and new.ev_progress["uncertain"]
@@ -262,7 +272,7 @@ def test_new_lower_untimed_soc_corrects_the_frozen_incident_without_counting_old
     store.close()
 
 
-def test_lower_untimed_soc_waits_for_counter_while_repeated_old_values_cannot_recover_return(tmp_path):
+def test_lower_untimed_soc_and_return_with_missing_counter_or_pre_departure_sample(tmp_path):
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
     update(progress, 0, 100)
@@ -274,9 +284,9 @@ def test_lower_untimed_soc_waits_for_counter_while_repeated_old_values_cannot_re
     recovered = update(progress, 15, 100.5, soc=7.956)
     assert recovered.ev_state_known and recovered.ev_kwh == 7.956
     update(progress, 20, 100.5, soc=7.956, connected=False)
-    assert not update(progress, 25, 100.5, soc=7.956).ev_state_known
+    assert not update(progress, 25, None, soc=7.956).ev_state_known
     assert not update(progress, 30, 100.5, soc=7.956, vehicle_at=AT).ev_state_known
-    # Same rounded stock is sufficient only with an actual new post-away sample.
+    # An explicit pre-departure sample remains ineligible.
     fresh = update(progress, 35, 100.5, soc=7.956, vehicle_at=AT + timedelta(seconds=35))
     assert fresh.ev_state_known and fresh.ev_kwh == 7.956
     store.close()
@@ -304,4 +314,72 @@ def test_stale_physical_sample_is_not_changed_value_evidence(tmp_path):
     o = update(progress, 5, 100.1, soc=7.956, vehicle_at=AT - timedelta(hours=1))
     assert o.ev_kwh == pytest.approx(23.022) and o.ev_state_known
     assert o.ev_progress["baseline_revision"] == 0
+    store.close()
+
+
+@pytest.mark.parametrize("upgrade", [False, True])
+def test_synthetic_ford_return_and_persisted_post_trip_recover_without_a_new_sample(tmp_path, upgrade):
+    from energymanager.adapters import HomeAssistantAdapter
+    from energymanager.ev_progress import progress_warning
+    from energymanager.service import Application
+    from test_first_slice import tiny
+
+    away = datetime.fromisoformat("2026-12-19T12:37:24+01:00")
+    back = datetime.fromisoformat("2026-12-19T12:40:10+01:00")
+    entities = {key: "sensor.synthetic_" + key for key in ("connected", "ev_soc", "ev_total_kwh", "ev_phases")}
+    ha = HomeAssistantAdapter("http://127.0.0.1/api", entities)
+    store = Store(tmp_path / "synthetic.sqlite")
+    snapshot = replace(tiny(), capabilities=C)
+    app = Application(store, snapshot=snapshot, ha=ha, demo=False)
+    ford = {"state": "78.5", "attributes": {"unit_of_measurement": "%"}, "last_updated": (away - timedelta(hours=1)).isoformat()}
+    ha.inputs.update({"ev_soc": ford, "ev_phases": {"state": "1"},
+                      "ev_total_kwh": {"state": "1139.181", "attributes": {"unit_of_measurement": "kWh"}}},
+                     away - timedelta(seconds=1), pushed=True)
+
+    def observe(at, connected):
+        app.now = lambda: at
+        ha.inputs.update({"connected": {"state": connected}}, at, pushed=True)
+        app.observe(ha.with_ev_readings(replace(sample(), at=at), C, ford), live=True)
+        return app.observation
+
+    observe(away - timedelta(seconds=1), "on")
+    assert not observe(away, "off").connected
+    if upgrade:
+        # 6.1.0 already saw the return and persisted both halves of the pause.
+        state = store.get("ev_progress")
+        state.update(unknown_return=True, reconcile_after=state.pop("away_since"), uncertain=True)
+        store.save_ev_progress(state)
+        app.ev_progress.feedback.incident("post_trip", back)
+        app.ev_progress.feedback.save()
+        app = Application(store, snapshot=snapshot, ha=ha, demo=False)
+    o = observe(back, "on")
+    assert o.connected and o.ev_state_known and o.ev_kwh == pytest.approx(36.738)
+    assert o.ev_observed_at is None and o.ev_progress["vehicle_observed_at"] is None
+    assert o.ev_progress["usable"] and o.ev_progress["uncertain"]
+    assert not o.ev_progress["manual"] and not o.ev_progress["feedback_incident"]
+    assert progress_warning(o, back, ()) is None
+    assert app.ev_progress.state["reconciled_counter_kwh"] == 1139.181
+    assert "report_changed_at" not in app.ev_progress.state
+    repeat = observe(back + timedelta(seconds=5), "on")
+    assert repeat.ev_progress["baseline_revision"] == 1
+    assert repeat.ev_progress["credited_kwh"] == 0
+    assert not store.get("ev_feedback").get("incident")
+    notices = store.get("ev_feedback").get("notices", {})
+    assert not any(key.startswith("ev-feedback:") for key in notices)
+    assert len(notices) == int(upgrade)
+    store.close()
+
+
+@pytest.mark.parametrize("bad_total", [None, -1, "unavailable"])
+def test_untimed_return_waits_for_a_valid_counter_then_anchors_once(tmp_path, bad_total):
+    store = Store(tmp_path / "synthetic.sqlite")
+    progress = EVProgress(store)
+    update(progress, 0, 100)
+    update(progress, 5, 100, connected=False)
+    blocked = update(progress, 10, bad_total)
+    assert not blocked.ev_state_known and blocked.ev_progress["reconciliation_required"]
+    recovered = update(progress, 15, 100.2)
+    assert recovered.ev_state_known and recovered.ev_kwh == 22.932
+    assert recovered.ev_progress["credited_kwh"] == pytest.approx(.18)
+    assert update(progress, 20, 100.3).ev_kwh == pytest.approx(23.022)
     store.close()

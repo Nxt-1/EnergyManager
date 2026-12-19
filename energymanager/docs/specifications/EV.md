@@ -68,7 +68,9 @@ The [published cutover](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e1
 
 ## Delivered energy, return stock and reconciliation
 
-At actual return reconcile with fresh evidence under the rules below. A future return projection cannot serve as a measurement. Reconcile only the affected scope and preserve independently valid progress.
+Use go-e Car connected to detect the actual home return. A future return projection cannot serve as a measurement. Reconcile only the affected scope and preserve independently valid progress.
+
+On return, accept the current valid, available vehicle SoC as the starting estimate even if Ford reports the same percentage without a physical sample time. For this untimed, unchanged reading require a usable go-e total counter. Anchor the estimate once at the current total, mark timing uncertain and add only later increments to that estimate. Apply the same rule to a persisted pending return (`post_trip`) on upgrade. Preserve source validation and reject known stale or pre-departure samples. An unchanged return cannot renew a manual reference, clear independent feedback faults or reset the stuck-SoC test.
 
 The configured go-e cumulative Total energy (`eto`) counter is the delivery source. Use declared Wh/kWh and a persisted counter baseline. Apply charging efficiency to later positive increments once. Restart/replan or ordinary disconnect never re-credits the counter. A temporary gap can be recovered with continuous compatible cumulative evidence. Counter reset/source change starts a new segment while retaining credited history. Leave uncertain gap energy uncredited. No power-integration substitute for the progress ledger. Distinguish estimated gain from reported vehicle stock.
 
@@ -78,7 +80,7 @@ A usable stock correction can trigger a calculation without automatically revoki
 
 ## Unreliable feedback and bounded manual recovery
 
-Flag suspected stuck SoC when measured delivery since the last changed vehicle report reaches battery-equivalent three percentage points and feedback remains unchanged for a further 15 elapsed minutes. Replans, pauses, process restart and repeated HA reads do not reset the evidence or grace. Handle stale, missing, near-full, contradictory and unknown-return readings explicitly. Unknown counter energy cannot prove the threshold. These are provisional evidence thresholds, not an installation calibration. Persist one issue and deduplicate phone/in-app notifications.
+Flag suspected stuck SoC when measured delivery since the last changed vehicle report reaches battery-equivalent three percentage points and feedback remains unchanged for a further 15 elapsed minutes. Mark the estimate uncertain and warn that the vehicle may have stopped reporting SoC. Replans, pauses, process restart and repeated HA reads do not reset the evidence or grace. Handle stale, missing, near-full, contradictory and unknown-return readings explicitly. Unknown counter energy cannot prove the threshold. These are provisional evidence thresholds, not an installation calibration. Persist one issue and deduplicate phone/in-app notifications.
 
 The user can confirm an actual current manual reference for the existing next goal after a feedback issue. On alone is insufficient. A valid edited percentage commits once on Enter or blur. At `/api/ev/manual-soc`, require confirmation and `reference_context` from the current EV manual view. Validate goal/revision/deadline/target, reference and counter segment/source, connection, capacity and efficiency. Ordinary counter increments do not stale a draft. A changed physical reference or other scope change can invalidate a late edit. Programmatic estimate updates and an untouched field never submit.
 

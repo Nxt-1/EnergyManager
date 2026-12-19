@@ -99,6 +99,39 @@ def test_counter_gaps_resets_and_source_changes_never_manufacture_threshold_ener
     store.close()
 
 
+def test_return_cannot_reset_delivery_grace_or_unblock_stuck_soc(tmp_path):
+    store = Store(tmp_path / "synthetic.sqlite")
+    progress = EVProgress(store)
+    update(progress, 0, 100)
+    threshold = update(progress, 10, 101.56).ev_progress["feedback_threshold_at"]
+    update(progress, 50, 101.56, connected=False)
+    assert update(progress, 909, 101.56).ev_state_known
+    failed = update(progress, 910, 101.56)
+    assert failed.ev_progress["feedback_threshold_at"] == threshold
+    assert failed.ev_progress["feedback_incident"]["cause"] == "stuck_soc"
+    update(progress, 915, 101.56, connected=False)
+    blocked = update(progress, 920, 101.56)
+    assert not blocked.ev_state_known and blocked.ev_progress["uncertain"]
+    assert "may have stopped" in progress_warning(blocked, blocked.at, ())["title"]
+    assert update(progress, 925, 101.56, soc=18).ev_kwh == 18
+    store.close()
+
+
+def test_unavailable_vehicle_on_return_still_requires_feedback_recovery(tmp_path):
+    store = Store(tmp_path / "synthetic.sqlite")
+    progress = EVProgress(store)
+    update(progress, 0, 100)
+    update(progress, 5, 100, connected=False)
+    invalid = progress.update(replace(sample(10), ev_state_known=False), meter(10, 100),
+                              "sensor.synthetic_eto", C, P)
+    assert not invalid.ev_state_known and invalid.ev_progress["reconciliation_required"]
+    assert invalid.ev_progress["feedback_incident"]["cause"] == "vehicle_unavailable"
+    assert not update(progress, 15, None).ev_state_known
+    assert not update(progress, 20, 100).ev_state_known
+    assert update(progress, 25, 100, soc=20).ev_state_known
+    store.close()
+
+
 def test_manual_reference_is_bounded_persistent_and_unchanged_vehicle_reads_are_not_recovery(tmp_path):
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
@@ -150,6 +183,8 @@ def test_manual_scope_and_measurement_failures_require_confirmation_without_auto
     g = confirm(progress)
     if change == "unplug":
         o = manual_update(progress, 5, 100, g, connected=False)
+        o = manual_update(progress, 10, 100, g)
+        assert o.ev_progress["manual"]["status"] == "unplugged"
     elif change == "edit":
         o = manual_update(progress, 5, 100, replace(g, revision=2, target_soc_percent=80))
     elif change == "expired":

@@ -66,7 +66,7 @@ def test_failure_stall_and_true_return_have_different_source_causes_and_actions(
     assert progress_warning(stalled, stalled.at, ())['cause'] == 'counter_stalled'
     trip = Goal('trip', 'SYNTHETIC departure', AT + timedelta(seconds=80), kind='trip', distance_km=20)
     progress.update(sample(75, connected=False), meter(75, 100), 'sensor.synthetic_eto', C, P, (trip,))
-    returned = progress.update(sample(85), meter(85, 100), 'sensor.synthetic_eto', C, P, (trip,))
+    returned = progress.update(sample(85, vehicle_at=AT), meter(85, 100.1), 'sensor.synthetic_eto', C, P, (trip,))
     warning = progress_warning(returned, returned.at, ())
     assert warning['cause'] == 'post_trip' and warning['paused']
     assert warning['title'] == 'Waiting for updated EV SoC'

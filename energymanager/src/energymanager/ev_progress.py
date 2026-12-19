@@ -43,7 +43,7 @@ class EVProgress:
         elif s.get("away_since"):
             away = instant(s.pop("away_since"))
             # A charging counter cannot account for driving, registered or otherwise.
-            # Keep its ledger, but require new stock evidence after every observed return.
+            # Keep the delivery ledger separate from the returning vehicle's stock.
             s["unknown_return"] = True
             s["reconcile_after"] = away.isoformat()
             s["uncertain"] = True
@@ -106,7 +106,11 @@ class EVProgress:
         timed_change = (fresh_soc and o.ev_observed_at is not None and (soc_changed or s.get("unknown_return"))
                         and (s.get("vehicle_at") is None
                              or o.ev_observed_at > instant(s["vehicle_at"])))
-        if o.connected and (timed_change or untimed_change or new_report):
+        # A pending return (including one saved before upgrade) can use the current
+        # untimed percentage once. It is not a changed report or a fresh sample.
+        return_estimate = (s.get("unknown_return") and reported is not None
+                           and o.ev_observed_at is None and valid and not s.get("counter_stalled"))
+        if o.connected and (timed_change or untimed_change or new_report or return_estimate):
             assert reported is not None
             before = next((r for r in reversed(history)
                            if o.ev_observed_at is not None and instant(r["at"]) <= o.ev_observed_at), None)
@@ -133,6 +137,7 @@ class EVProgress:
                          baseline_revision=s.get("baseline_revision", 0) + 1,
                          reconciliation_basis="vehicle sample" if aligned and valid else
                                               "changed SoC; sample timing unknown" if untimed_change else
+                                              "return estimate; sample timing unknown" if return_estimate else
                                               "vehicle sample; counter overlap omitted")
                 if vehicle_only:
                     s["counter_rebase_pending"] = True
@@ -231,6 +236,8 @@ def progress_warning(observation: Observation, at: datetime, goals: tuple[Goal, 
         "manual_reference": ("Update Manual SoC", "Enter the current SoC for the next goal on the EV tab."),
         "vehicle_baseline": ("Waiting for EV SoC", "Check the SoC sensor in Home Assistant."),
     }[cause]
+    if incident and incident["cause"] == "stuck_soc" and cause == "vehicle_feedback":
+        title = "The vehicle may have stopped reporting SoC"
     manual_usable = bool(manual.get("enabled") and progress.get("usable") and progress.get("valid_until")
                          and at <= instant(progress["valid_until"]))
     if manual_usable:

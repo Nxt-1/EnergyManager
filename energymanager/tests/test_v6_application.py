@@ -946,9 +946,11 @@ async def test_05_06_08_18_measured_return_refill_and_daily_replacement(app, mon
     trip = Goal("trip", "SYNTHETIC", AT + timedelta(seconds=10), kind="trip", distance_km=5)
     ledger.update(sample(10, connected=False), meter(10, 100.002), "sensor.synthetic_eto", C, P, (trip,))
     returned = update(ledger, 1810, 100.002)
-    assert not returned.ev_state_known
+    assert returned.ev_state_known and returned.ev_kwh == sample().ev_kwh
+    assert returned.ev_progress["uncertain"] and returned.ev_progress["credited_kwh"] == pytest.approx(.0018)
     observed = update(ledger, 1815, 100.002, soc=20.0)
     assert observed.ev_state_known and observed.ev_kwh == 20.0
+    assert observed.ev_progress["baseline_revision"] == returned.ev_progress["baseline_revision"] + 1
     first = observed.at
     used = first - timedelta(minutes=165)
     reserve = app.controller.ess_reserve

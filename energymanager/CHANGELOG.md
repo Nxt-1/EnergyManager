@@ -1,3 +1,8 @@
+## 6.1.1 - EV SoC on reconnection
+
+- When go-e reports the car plugged back in, a valid Ford battery percentage can start the estimate even if it hasn't changed. With a healthy energy counter, this also clears an existing pause caused by the unchanged reading.
+- EnergyManager keeps measured charging progress and warns if the vehicle may have stopped reporting SoC. Manual charging limits still apply.
+
 ## 6.1.0 - Fewer EV charging interruptions
 
 - When a plan stops and restarts EV charging, the planner now checks whether it can deliver the same energy in longer runs. This also applies when daily goals are already met.
