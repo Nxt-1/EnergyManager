@@ -1,4 +1,4 @@
-"""Manual and Bosch-feedback captures with reviewed per-capture profile averages."""
+"""Manual and Bosch-feedback captures with per-program profile averages."""
 
 from __future__ import annotations
 
@@ -211,6 +211,8 @@ class ApplianceProfiles:
         key = f"{machine}/{program}"
         identities = self.members(key)
         if not identities:
+            if machine == "dishwasher" and self.bosch.enabled:
+                raise ValueError("No recordings are included in this profile")
             raise ValueError("No reviewed recordings are included in this profile")
         revision = self.settings["revision"]
         # The read-only worker has its own SQLite connection; large curves cannot block control.
@@ -243,10 +245,11 @@ class ApplianceProfiles:
             if entity and any(key != machine and value["entity_id"] == entity
                               for key, value in self.settings["machines"].items()):
                 raise ValueError("Each machine needs its own dedicated power sensor")
-            threshold = number(body.get("start_threshold_w"), "Start threshold W", 0.1, 100000)
-            timeout = number(body.get("idle_timeout_minutes"), "Idle timeout minutes", 1, 120)
-            settings["machines"][machine] = {"entity_id": entity, "start_threshold_w": threshold,
-                                                   "idle_timeout_minutes": timeout}
+            sensor = {**settings["machines"][machine], "entity_id": entity}
+            if machine != "dishwasher" or not self.bosch.enabled:
+                sensor["start_threshold_w"] = number(body.get("start_threshold_w"), "Start threshold W", 0.1, 100000)
+                sensor["idle_timeout_minutes"] = number(body.get("idle_timeout_minutes"), "Idle timeout minutes", 1, 120)
+            settings["machines"][machine] = sensor
         self._persist_settings(settings)
         return self.library()
 
@@ -275,7 +278,7 @@ class ApplianceProfiles:
 
     def begin_automatic(self, program: str, observed_start: bool, *, at: datetime | None = None) -> str:
         recording = self._arm({"machine": "dishwasher", "program": program,
-                               "notes": "Automatic Bosch capture; review modifiers and cycle before inclusion"}, automatic=True)
+                               "notes": "Automatic Bosch capture"}, automatic=True)
         modifiers = {key: self.bosch.value(key) for key in ("extra_dry", "half_load", "vario_speed")}
         started_at = (at or self.app.now()).isoformat()
         recording.update(status="recording", source="bosch", started_at=started_at, armed_at=started_at,
@@ -291,12 +294,21 @@ class ApplianceProfiles:
             recording.update(interrupted=True, interruption_reason=reason)
             self._save(recording)
 
-    def end_automatic(self, identity: str, reason: str | None) -> None:
+    def end_automatic(self, identity: str, at: datetime, reason: str | None) -> None:
         rows = self._rows("id=?", (identity,))
         if not rows or rows[0]["status"] != "recording":
             return
         recording = rows[0]
-        recording.update(status="review", finished_at=self.app.now().isoformat())
+        recording.update(status="review", finished_at=at.isoformat())
+        if not reason and not recording["interrupted"]:
+            # Only the full interval from observed Run to Finished can enter the average.
+            if recording["sample_count"] >= 2 and recording["last_at"] == recording["finished_at"]:
+                summary = self.preview(identity, {})
+                if summary["complete"] and not recording["invalid_samples"]:
+                    recording.update(status="saved", summary=summary, saved_at=self.app.now().isoformat())
+                    self._save(recording, select=True)
+                    return
+            reason = "Dishwasher recording has missing measurements. Excluded from the average."
         if reason:
             recording.update(interrupted=True, interruption_reason=reason, error=reason)
         self._save(recording)

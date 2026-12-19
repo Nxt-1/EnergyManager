@@ -22,7 +22,7 @@ bosch = bosch_fixture
 async def managed(bosch):
     identity=await cycle(bosch)
     profiles=bosch.profiles
-    profiles.accept(identity,{"revision":profiles.settings["revision"],"reviewed":True})
+    assert profiles.members("dishwasher/"+ECO) == [identity]
     app=bosch.app
     app.appliance_profiles=profiles
     app.policy=Policy(control_enabled=True)
@@ -306,7 +306,7 @@ async def test_unprofiled_panel_run_plans_ev_and_storage_and_keeps_recording(man
     assert accepted["intervals"][0]["dishwasher_kw"] == 0
     await tick(bosch, 40, program=INTENSIVE)
     await tick(bosch, 45, "finished", INTENSIVE, power=5)
-    assert bosch.profiles.get(identity)["status"] == "review"
+    assert bosch.profiles.members("dishwasher/" + INTENSIVE) == [identity]
     assert not managed.view()["unprofiled_running"] and app.ha.calls == []
 
 

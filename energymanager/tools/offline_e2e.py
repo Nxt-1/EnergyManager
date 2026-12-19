@@ -648,9 +648,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                             for seconds in range(0, 65, 5):
                                 profiles.ingest(identity, beginning + timedelta(seconds=seconds), 1800 if seconds < 20 else 100)
                             with patch.object(application, "now", return_value=beginning + timedelta(seconds=60)):
-                                profiles.end_automatic(identity, None)
-                            if cycle == 0:
-                                profiles.accept(identity, {"revision": profiles.settings["revision"], "reviewed": True})
+                                profiles.end_automatic(identity, application.now(), None)
+                            if cycle == 1:
+                                profiles.select(identity, {"revision": profiles.settings["revision"], "included": False})
                     if ev_fault_fixture:
                         from energymanager.control import Command
 

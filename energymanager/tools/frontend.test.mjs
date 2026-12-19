@@ -1840,6 +1840,16 @@ test('an already saved recording opens editable trim controls and uses the retur
   assert.match(panel.innerHTML,/Save revised trim/);
   assert.match(panel.innerHTML,/name="start_seconds"/);
   assert.match(panel.innerHTML,/name="end_seconds"/);
+  recording.source = 'bosch';
+  await ApplianceProfilesPage.prototype.review.call(page,recording.id);
+  assert.match(panel.innerHTML,/Inspect .*<details><summary>Adjust trim<\/summary>.*data-profile-form="revise"/s);
+  recording.status = 'review';
+  recording.interrupted = true;
+  delete recording.summary;
+  page.mountChart = (row,selection,canEdit) => assert.equal(canEdit,false);
+  await ApplianceProfilesPage.prototype.review.call(page,recording.id);
+  assert.match(panel.innerHTML,/Excluded from the program average/);
+  assert.doesNotMatch(panel.innerHTML,/name="reviewed"|Save and add/);
 });
 
 
@@ -1868,7 +1878,7 @@ test('An unprofiled running dishwasher shows household accounting instead of a s
   const page = {root, library:{managed, profiles:{}}, deadlinePicker:{value:'synthetic'}};
   ApplianceProfilesPage.prototype.renderManaged.call(page);
   const warning = elements['[data-managed-warning]'];
-  assert.match(warning.textContent, /running.*household use.*no reviewed profile/i);
+  assert.match(warning.textContent, /running.*household use.*no power profile/i);
   assert.doesNotMatch(warning.textContent, /Start now/);
   assert.equal(elements['[data-profile-command="run-ready"]'].disabled, true);
   managed.unprofiled_running = false;
@@ -1882,6 +1892,14 @@ test('Bosch refresh retains an explicit choice, adopts device changes and never 
     if (!elements.has(selector)) elements.set(selector,{value:'',innerHTML:'',textContent:'',disabled:false});
     return elements.get(selector);
   }};
+  const dishwasher = root.querySelector('[data-appliance-detail="dishwasher"]');
+  dishwasher.querySelector = root.querySelector;
+  const inputs = ['start_threshold_w','idle_timeout_minutes'].map(name => {
+    const input = dishwasher.querySelector(`[name="${name}"]`);
+    const label = {};
+    input.closest = () => label;
+    return input;
+  });
   const readings = {operation:{state:'ready'},selected_program:{state:'synthetic_eco_50',
     options:['synthetic_eco_50','synthetic_intensive_70']},active_program:{state:'synthetic_eco_50'}};
   const page = {root,library:{bosch:{enabled:true,readings,fields:{extra_dry:{label:'Extra dry'},
@@ -1898,6 +1916,10 @@ test('Bosch refresh retains an explicit choice, adopts device changes and never 
   ApplianceProfilesPage.prototype.renderBosch.call(page);
   assert.equal(select.value,'synthetic_intensive_70');
   assert.equal(root.querySelector('[data-dishwasher-arm]').hidden,true);
+  assert.ok(inputs.every(input => input.disabled && input.closest('label').hidden));
+  page.library.bosch.enabled = false;
+  page.renderBosch();
+  assert.ok(inputs.every(input => !input.disabled && !input.closest('label').hidden));
 });
 
 test('Start now is a single explicit Bosch request; it never arms or invents a running capture', async () => {

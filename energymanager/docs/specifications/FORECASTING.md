@@ -126,7 +126,7 @@ covered evidence; gaps clear corrections, which require a fresh successful read.
 This correction is provisional short-term persistence, not appliance prediction or
 PV calibration.
 
-During a confirmed dishwasher run without a reviewed profile, include measured draw
+During a confirmed dishwasher run without a usable profile, include measured draw
 above the separately counted standby in the ordinary house correction. Apply the same
 matching, coverage, persistence and fade rules. Keep the separated correction current
 in parallel and resume it immediately when the run ends, including before the next

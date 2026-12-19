@@ -166,7 +166,7 @@ class BoschDishwasher:
             if not rows or rows[0]["status"] != "recording":
                 self.capture = None  # User finished/deleted it; do not recapture the same run.
             elif program and program != rows[0]["program"] and operation == "run":
-                self.profiles.end_automatic(self.capture, "Program changed during execution")
+                self.profiles.end_automatic(self.capture, now, "Program changed during execution")
                 self.capture, self.seen_run = None, False
                 prior = None
         if operation == "run" and not self.seen_run:
@@ -182,7 +182,7 @@ class BoschDishwasher:
             meter = self.readings.get("meter", {})
             self.profiles.ingest(self.capture, now, meter.get("power_w"), meter.get("error"))
             if operation != "run":
-                self.profiles.end_automatic(self.capture, None if operation == "finished" else
+                self.profiles.end_automatic(self.capture, now, None if operation == "finished" else
                                             f"Execution ended in {operation}, not finished")
                 self.capture = None
         if operation != "run":

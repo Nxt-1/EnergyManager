@@ -80,7 +80,7 @@ async def cycle(bosch):
 
 
 @pytest.mark.asyncio
-async def test_panel_run_captures_silent_phases_finishes_and_requires_review(bosch):
+async def test_panel_run_includes_silent_phases_and_automatically_saves_on_finish(bosch):
     bosch.app.hardware.enabled = False  # Observation never requires command authority.
     await tick(bosch, 0, "delayedstart")
     assert bosch.profiles.library()["recordings"] == []
@@ -90,15 +90,56 @@ async def test_panel_run_captures_silent_phases_finishes_and_requires_review(bos
     assert bosch.profiles.get(identity)["status"] == "recording"  # No idle-timeout finish.
     await tick(bosch, 95, "finished", power=0)
     row = bosch.profiles.detail(identity)
-    assert row["status"] == "review" and not row["interrupted"]
+    assert row["status"] == "saved" and not row["interrupted"]
+    assert row["summary"]["duration_seconds"] == 90
+    assert row["summary"]["energy_kwh"] == 0
     assert row["program"] == ECO and row["source"] == "bosch"
     assert row["modifiers"]["half_load"] == "off"
-    assert bosch.profiles.library()["profiles"] == {}
-    bosch.profiles.accept(identity, {"revision": bosch.profiles.settings["revision"], "reviewed": True})
+    assert bosch.profiles.members("dishwasher/" + ECO) == [identity]
     assert bosch.profiles.library()["profiles"]["dishwasher/" + ECO]["recording_count"] == 1
     assert bosch.app.ha.calls == []
     assert "heavy" in bosch.profiles.library()["programs"]["dishwasher"]
     assert INTENSIVE in bosch.profiles.library()["programs"]["dishwasher"]
+
+
+@pytest.mark.asyncio
+async def test_automatic_cycles_persist_once_and_can_be_excluded(bosch):
+    profiles = bosch.profiles
+    first = await cycle(bosch)
+    await tick(bosch, 35, "finished")
+    await tick(bosch, 40, power=2000)
+    second = bosch.capture
+    await tick(bosch, 55, "finished", power=0)
+    assert profiles.members("dishwasher/" + ECO) == [first, second]
+    profile = await profiles.profile_detail("dishwasher", ECO)
+    assert profile["summary"]["mean_duration_seconds"] == 20
+    assert profile["summary"]["energy_kwh"] == pytest.approx((100 * 25 + 2000 * 15) / 7200000)
+    profiles.select(first, {"revision": profiles.settings["revision"], "included": False})
+    restored = ApplianceProfiles(bosch.app)
+    assert restored.members("dishwasher/" + ECO) == [second]
+    assert len(restored.detail(first)["points"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_gap_cannot_be_trimmed_into_a_complete_automatic_cycle(bosch):
+    await tick(bosch, 0, "ready")
+    await tick(bosch, 5)
+    identity = bosch.capture
+    await tick(bosch, 10)
+    await tick(bosch, 26, "finished")
+    profiles = bosch.profiles
+    assert profiles.members("dishwasher/" + ECO) == []
+    assert profiles.get(identity)["interrupted"]
+    with pytest.raises(ValueError, match="interrupted"):
+        profiles.accept(identity, {"reviewed": True, "revision": profiles.settings["revision"], "end_seconds": 5})
+
+
+def test_mapped_dishwasher_sensor_edit_preserves_manual_settings(bosch):
+    profiles = bosch.profiles
+    before = profiles.settings["machines"]["dishwasher"]
+    library = profiles.configure({"revision": profiles.settings["revision"], "machine": "dishwasher",
+                                  "entity_id": "sensor.synthetic_replacement"})
+    assert library["machines"]["dishwasher"] == {**before, "entity_id": "sensor.synthetic_replacement"}
 
 
 @pytest.mark.asyncio
@@ -151,6 +192,8 @@ async def test_missing_power_remains_a_gap_not_zero(bosch):
     await tick(bosch, 15)
     await tick(bosch, 20, "finished")
     assert bosch.profiles.detail(identity)["points"][1]["power_w"] is None
+    assert bosch.profiles.members("dishwasher/" + ECO) == []
+    assert bosch.profiles.get(identity)["interrupted"]
     with pytest.raises(ValueError, match="missing"):
         bosch.profiles.accept(identity, {"revision": bosch.profiles.settings["revision"], "reviewed": True})
 
@@ -231,7 +274,7 @@ async def test_failed_service_is_visible_and_never_replayed_on_restart(bosch):
 async def test_delete_removes_samples_membership_and_survives_restart(bosch):
     identity = await cycle(bosch)
     profiles = bosch.profiles
-    profiles.accept(identity, {"revision": profiles.settings["revision"], "reviewed": True})
+    assert profiles.get(identity)["status"] == "saved"
     before = profiles.settings["revision"]
     with pytest.raises(ValueError, match="Confirm"):
         profiles.delete(identity, {"revision": before})
@@ -249,7 +292,7 @@ async def test_delete_removes_samples_membership_and_survives_restart(bosch):
 async def test_delete_transaction_rolls_back_membership_and_samples(bosch):
     identity = await cycle(bosch)
     profiles = bosch.profiles
-    profiles.accept(identity, {"revision": profiles.settings["revision"], "reviewed": True})
+    assert profiles.get(identity)["status"] == "saved"
     before = deepcopy(profiles.library())
     profiles.store.connection.execute("CREATE TRIGGER synthetic_delete_failure BEFORE DELETE ON appliance_recordings BEGIN SELECT RAISE(ABORT,'synthetic'); END")
     import sqlite3
@@ -291,7 +334,7 @@ async def test_api_commands_and_permanent_delete_keep_same_origin_and_confirmati
 
     identity = await cycle(bosch)
     profiles = bosch.profiles
-    profiles.accept(identity, {"revision": profiles.settings["revision"], "reviewed": True})
+    assert profiles.get(identity)["status"] == "saved"
     app = Application(profiles.store, snapshot=tiny())
     app.appliance_profiles = profiles
     async def no_lifecycle():
@@ -318,7 +361,7 @@ async def test_api_commands_and_permanent_delete_keep_same_origin_and_confirmati
 async def test_deleting_a_retrimmed_capture_removes_its_single_physical_recording(bosch):
     identity = await cycle(bosch)
     profiles = bosch.profiles
-    profiles.accept(identity, {"revision": profiles.settings["revision"], "reviewed": True})
+    assert profiles.get(identity)["status"] == "saved"
     revised = profiles.revise(identity, {"reviewed": True, "revision": profiles.settings["revision"],
                                        "start_seconds": 5, "end_seconds": 20})
     assert revised["id"] == identity and len(profiles.detail(identity)["points"]) == 6

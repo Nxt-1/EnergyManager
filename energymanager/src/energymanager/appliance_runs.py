@@ -276,7 +276,7 @@ class ApplianceRuns:
         if bosch.value("remote_start") != "on" or bosch.value("remote_control") != "on":
             return "Waiting for remote permissions"
         if not self.run or not self.run.get("profile"):
-            return "No usable reviewed profile; use Start now and record"
+            return "No usable profile. Use Start now and record"
         if bosch.value("selected_program") != self.run["program"]:
             return "Waiting for confirmed selected program"
         try:

@@ -1,3 +1,9 @@
+## 6.0.19 - Automatic dishwasher recordings
+
+- Complete Bosch cycles now join the program average without confirmation. Bosch reports the start and finish. The power meter records the entire cycle, including quiet drying phases.
+- You can inspect recordings and remove them from the average. Interrupted cycles and recordings with missing measurements stay out of the average.
+- Connecting Bosch hides manual idle settings for the dishwasher. Washing machine recording is unchanged.
+
 ## 6.0.18 - Clearer messages and notifications
 
 - EV and Diagnostics explain why charging paused and which reading to check. The EV tab combines repeated stop messages. Manual SoC now distinguishes a missing goal from an invalid percentage.
