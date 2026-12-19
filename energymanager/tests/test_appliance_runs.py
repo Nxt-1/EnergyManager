@@ -74,7 +74,7 @@ async def test_ready_persists_without_operating_and_native_delay_or_unseen_asap_
         await ready(manager,deadline=preview["deadline"])
     assert manager.run is None
     app.ha.set("delay","60")
-    with pytest.raises(ValueError,match="native"):
+    with pytest.raises(ValueError,match="Turn off delayed start"):
         await ready(manager)
     app.ha.set("delay","0")
     await ready(manager,deadline=preview["deadline"],accept_asap=True)
@@ -367,7 +367,7 @@ async def test_unprofiled_run_still_requires_feedback_and_standby(managed):
         managed.context()
     bosch.readings["active_program"]["state"] = INTENSIVE
     managed.saved["idle"] = None
-    with pytest.raises(ValueError, match="standby"):
+    with pytest.raises(ValueError, match="idle power reading"):
         managed.context()
 
 
@@ -378,7 +378,7 @@ async def test_first_seen_running_never_fabricates_elapsed_profile_phase(managed
     app.ha.set("operation", "run")
     await bosch.poll()
     assert managed.manual["timing_known"] is False
-    with pytest.raises(ValueError, match="elapsed phase is unknown"):
+    with pytest.raises(ValueError, match="Start time unknown"):
         managed.context()
     assert app.ha.calls == []
     app.ha.set("operation", "finished")

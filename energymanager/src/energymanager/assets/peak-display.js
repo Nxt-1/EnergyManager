@@ -12,7 +12,7 @@ function gridTimeline(state) {
   const append = (plan, left, right, authority) => {
     if (!(right > left)) return;
     if (!plan?.intervals?.length) {
-      timeline.push({start:left,end:right,power:NaN,issue:'Accepted execution coverage unavailable'}); return;
+      timeline.push({start:left,end:right,power:NaN,issue:'Plan data missing for this period'}); return;
     }
     const age = (now - Date.parse(plan.forecast_at)) / 1000;
     const expired = !Number.isFinite(age) || age < 0 || age > state.policy.forecast_max_age_seconds;
@@ -33,12 +33,12 @@ function gridTimeline(state) {
           && typeof task.planned_start === 'string' && task.planned_start === run.planned_start
           || run.phase === 'running' && run.timing_known !== false
           && typeof task.started_at === 'string' && task.started_at === run.started_at);
-      const issue = plan.valid === false ? 'Accepted plan is invalid' : expired ? 'Accepted forecast unavailable or stale' :
-        malformed || missing ? 'Accepted resource coverage unavailable' : !authority ? 'Resource authority unavailable' :
+      const issue = plan.valid === false ? 'The plan is no longer valid' : expired ? 'Forecast missing or out of date' :
+        malformed || missing ? 'Device plan data missing' : !authority ? 'Device permissions unknown' :
         ev && authority.ev !== true ? 'EV instructions are no longer authorized' :
         ess && authority.ess !== true ? 'ESS instructions are no longer authorized' :
         conditional && authority.conditional !== true ? 'Conditional instructions are no longer authorized' : '';
-      const unavailable = issue || (!applianceUsable ? 'Appliance execution coverage unavailable' : '');
+      const unavailable = issue || (!applianceUsable ? 'Appliance schedule unconfirmed' : '');
       const power = unavailable ? NaN : Math.max(0,values.import_kw);
       timeline.push({start:Math.max(left,start),end:Math.min(right,end),power,issue:unavailable});
     }
@@ -101,19 +101,19 @@ export function peakDisplay(state) {
   const now = Date.parse(state.now), zone = state.policy.timezone, quarter = quarterMeasurement(state);
   const {start, end, readAt} = quarter, energy = quarter.measuredWatts / 4000;
   const result = {quarter, predicted: [], reason: ''};
-  if (quarter.measuredWatts === null) { result.reason = 'Current-quarter meter unavailable or stale'; return result; }
+  if (quarter.measuredWatts === null) { result.reason = 'Meter reading missing or out of date for this 15-minute period'; return result; }
   const plan = state.accepted;
   if (!plan?.intervals?.length || plan.valid === false) {
     result.reason = 'No usable accepted plan'; return result;
   }
   const forecastAge = (now - Date.parse(plan.forecast_at)) / 1000;
   if (!Number.isFinite(forecastAge) || forecastAge < 0 || forecastAge > state.policy.forecast_max_age_seconds) {
-    result.reason = 'Accepted forecast unavailable or stale'; return result;
+    result.reason = 'Forecast missing or out of date'; return result;
   }
   const timeline = gridTimeline(state);
   const unavailable = (left,right,fallback) => timeline.find(i=>i.end>left && i.start<right && i.issue)?.issue || fallback;
   const remaining = plannedImport(timeline, readAt, end);
-  if (remaining === null) { result.reason = unavailable(readAt,end,'Accepted plan does not cover the remaining quarter'); return result; }
+  if (remaining === null) { result.reason = unavailable(readAt,end,'Plan ends before this 15-minute period is over'); return result; }
   quarter.remainingWatts = remaining * 4000;
   quarter.projectedWatts = quarter.measuredWatts + quarter.remainingWatts;
   let peak = monthlyPeakWatts(state);
@@ -124,7 +124,7 @@ export function peakDisplay(state) {
   for (let left = start; left + quarterMs <= horizon; left += quarterMs) {
     const right = left + quarterMs;
     const imported = left === start ? energy + remaining : plannedImport(timeline, left, right);
-    if (imported === null) { result.reason = unavailable(left,right,'Accepted plan has a gap in quarter coverage'); break; }
+    if (imported === null) { result.reason = unavailable(left,right,'Plan data missing for part of this 15-minute period'); break; }
     const previous = peak;
     peak = Math.max(peak, imported * 4000);
     // Preserve steps at the exact boundary; a following month starts a new forecast.

@@ -26,6 +26,24 @@ export function powerText(text) {
     (_, value) => `${watts(value)} W`);
 }
 
+// Keep raw readings and exceptions in evidence. Only format the text shown on screen.
+export function userMessage(value, fallback = 'Something went wrong. Check Diagnostics.') {
+  const text = String(value ?? '').trim();
+  if (!text) return fallback;
+  if (/^Forecast (unavailable|rejected):/.test(text)) return 'Forecast unavailable. Check the forecast sources.';
+  if (/actuator unavailable:/i.test(text)) return 'Device control unavailable. Check the connection in Home Assistant.';
+  if (/^Daily energy unavailable:/.test(text)) return 'Daily totals unavailable.';
+  if (/^Archive history unavailable:/.test(text)) return 'Couldn’t load older readings.';
+  if (/^(.+?): .+ \(state=.*read_at=/.test(text)) {
+    const sensor = text.split(':')[0].split(' ').at(-1);
+    const reason = text.includes('watchdog limit') ? 'Reading out of date' : 'Reading unavailable';
+    return `${reason}. Check ${sensor} in Home Assistant.`;
+  }
+  if (/^(\w*(Error|Exception)|StorageUnavailable|Traceback|HTTP \d{3})\b|^<(!doctype|html)|^['"]\w+['"]$/i.test(text)
+      || /[A-Z]:\\|https?:\/\/|\/(?:config|data|usr|tmp)\/|sqlite3\.|JSON object|invalid JSON/i.test(text)) return fallback;
+  return powerText(text);
+}
+
 export function dailyEnergyRows(summary, key, state) {
   const {now, policy: {timezone}} = state;
   const date = new Intl.DateTimeFormat('en-CA', {timeZone: timezone,
@@ -65,17 +83,17 @@ export function evIncidentTime(value, timezone) {
 
 export function notificationStatus(value) {
   return {delivered: 'Phone alert sent to Home Assistant',
-    local_only: 'Local notice only; no phone destination configured',
-    retrying: 'Phone alert delivery retrying',
+    local_only: 'No phone set up for alerts',
+    retrying: 'Retrying phone alert',
     waiting_for_retry: 'Phone alert if recalculation fails'}[value] || '';
 }
 
 export function evFaultText(incident, timezone) {
   if (!incident || ['recovered', 'acknowledged'].includes(incident.status)) return '';
   const at = evIncidentTime(incident.detected_at, timezone);
-  const status = {pending: 'EV delivery fault · stopped', rebooting: 'EV recovery · reboot wait',
-    verifying: 'EV recovery · checking charging', unresolved: 'EV delivery fault · stopped; attention needed'}[incident.status];
-  return `${status || 'EV incident'} · ${at} · ${incident.reason}`;
+  const status = {pending: 'EV charging stopped', rebooting: 'Waiting for the charger to restart',
+    verifying: 'Checking whether charging resumed', unresolved: 'EV charging stopped · check the charger'}[incident.status];
+  return `${status || 'EV incident'} · ${at} · ${userMessage(incident.reason, 'Check the charger.')}`;
 }
 
 export function entityState(entity) {
@@ -112,12 +130,12 @@ function scaleDecimal(value, scale) {
 
 
 export function goalStatus(goal, now) {
-  if (goal.status === 'reference_required') return 'Manual reference required';
+  if (goal.status === 'reference_required') return 'Update Manual SoC';
   if (goal.kind === 'trip' && Date.parse(goal.deadline) <= Date.parse(now)) {
     return goal.return_at && Date.parse(goal.return_at) > Date.parse(now) ? 'Underway' : 'Awaiting return';
   }
   return goal.shortfall_kwh > .001 ? 'Shortfall' : goal.status === 'met' ? 'Scheduled' :
-    goal.status === 'unknown' ? 'Unknown state' :
+    goal.status === 'unknown' ? 'EV SoC unknown' :
     goal.status === 'progress_unavailable' ? 'Progress unavailable' : 'Waiting';
 }
 

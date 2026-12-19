@@ -57,8 +57,7 @@ class EVFeedback:
         self.state["incident"] = issue
         self.store.event("ev_feedback_problem", issue)
         self.notice("ev-feedback:" + issue["id"],
-                    "EV battery feedback needs attention. Automatic charging is paused without a trustworthy reference. "
-                    "Open the EV tab to restore feedback or confirm an actual current Manual SoC for the next goal. ESS continues.")
+                    "Automatic EV charging paused. Check the SoC and energy readings on the EV tab. ESS is unaffected.")
 
     def update(self, raw: Observation, automatic: Observation, counter: Reading | None, source: str,
                capabilities: Capabilities, policy: Policy, goals: tuple[Goal, ...]) -> Observation:
@@ -91,7 +90,7 @@ class EVFeedback:
             self.clear_refresh()
             if recovery_id:
                 self.notice("ev-feedback-recovered:" + recovery_id,
-                            "New vehicle SoC received. Battery stock is corrected and normal EV planning can resume under its usual guards.")
+                            "EV SoC updated. Automatic planning can resume.")
                 self.store.event("ev_feedback_recovered", {"id": recovery_id, "reported_kwh": value, "at": at})
         if value is not None:
             if "vehicle_kwh" not in s or changed:
@@ -119,7 +118,7 @@ class EVFeedback:
                 and not manual.get("enabled") and automatic.ev_state_known
                 and automatic.ev_progress and automatic.ev_progress.get("usable")):
             s.pop("incident", None)
-            self.notice("ev-feedback-recovered:" + issue["id"], "EV progress source restored. Normal charging can resume under the existing guards.")
+            self.notice("ev-feedback-recovered:" + issue["id"], "EV readings restored. Automatic planning can resume.")
         if manual.get("enabled"):
             if not raw.connected:
                 manual["status"] = "unplugged"
@@ -179,14 +178,14 @@ class EVFeedback:
                 source: str, capabilities: Capabilities, policy: Policy, at: datetime) -> None:
         if (type(soc_percent) not in (int, float) or not math.isfinite(soc_percent)
                 or not 0 <= soc_percent <= 100):
-            raise ValueError("Enter the actual current SoC between 0 and 100%")
+            raise ValueError("Enter the current SoC from 0 to 100%")
         if not observation.connected or observation.quality == "unknown" or (at - observation.at).total_seconds() > policy.measurement_max_age_seconds:
-            raise ValueError("A current connected vehicle observation is required")
+            raise ValueError("Check that the car is plugged in and Home Assistant shows it as connected")
         if (counter is None or counter.issue(at) is not None or not isinstance(counter.value, float)
                 or counter.value < 0 or (observation.ev_progress or {}).get("counter_stalled")):
-            raise ValueError("Restore a usable charging counter before confirming Manual SoC")
+            raise ValueError("Manual SoC needs a working go-e Total energy sensor")
         if goal.deadline <= at:
-            raise ValueError("Confirm a current future charging goal")
+            raise ValueError("Choose an upcoming charging goal")
         reference = soc_percent / 100 * capabilities.ev_capacity_kwh
         target = goal.target(capabilities, policy)
         self.state["counter"] = {"source": source, "kwh": counter.value, "at": counter.received_at.isoformat()}
@@ -217,5 +216,5 @@ class EVFeedback:
             return
         self.state["refresh"] = {"id": uuid4().hex, "at": at.isoformat(), "demand": demand}
         self.notice("ev-manual-refresh:" + self.state["refresh"]["id"],
-                    "Another EV charge now needs a new battery reference. Open the EV tab and confirm the actual current Manual SoC and next goal. Extra charging remains paused; ESS continues.")
+                    "Further EV charging paused. Enter the current SoC for the next goal on the EV tab. ESS is unaffected.")
         self.save()

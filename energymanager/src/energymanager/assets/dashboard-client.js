@@ -1,13 +1,17 @@
 // Shared by the standalone UI and versioned HA card; installed loaders stay compatible.
+import {userMessage} from './display.js';
+
 export function requestError(error, path, method = 'GET') {
-  const operation = `${method} ${path.split('?')[0]}`;
   const timedOut = error.name === 'TimeoutError' || error.name === 'AbortError';
-  const reason = timedOut ? 'timed out after 15 seconds' : error instanceof TypeError ?
-    'could not reach EnergyManager' : error.message || 'request failed';
   const interrupted = timedOut || error instanceof TypeError || error instanceof SyntaxError;
+  const reason = timedOut ? 'EnergyManager didn’t respond within 15 seconds.' :
+    error instanceof TypeError ? 'Can’t reach EnergyManager.' :
+    error instanceof SyntaxError ? 'Couldn’t read the reply from EnergyManager.' :
+    userMessage(error.message, 'Request failed. Check Diagnostics.');
   const uncertain = method !== 'GET' && interrupted ?
-    ' The action may have been applied; check its current state before retrying.' : '';
-  const result = new Error(`${operation}: ${reason}.${uncertain}`, {cause: error});
+    ' The change may already have taken effect. Check before trying again.' : '';
+  const result = new Error(reason + uncertain, {cause: error});
+  result.details = `${method} ${path.split('?')[0]} · ${error.message || error.name}`;
   result.fields = error.fields;
   return result;
 }
@@ -62,7 +66,7 @@ export class StatePoller {
       if (this.cache.pending !== pending) return null;
       if (next.accepted_unchanged) {
         if (!plan || plan.id !== next.accepted_plan_id)
-          throw new Error('Dashboard plan cache is out of sync; reload this dashboard');
+          throw new Error('The plan has changed. Reload the dashboard.');
         next.accepted = plan;
       }
       this.cache.state = next;

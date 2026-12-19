@@ -6,6 +6,7 @@ import {
 } from './settings.js';
 import {
   powerText,
+  userMessage,
   monthlyPeakWatts,
   essDisplayPower,
   watts,
@@ -347,7 +348,7 @@ export async function mountApplication(root, options = {}) {
   function renderConnectionError() {
     if (viewLocked()) return;
     const message = $('connection-error-message');
-    const text = connectionError ? `${evIncidentTime(connectionError.at, state?.policy.timezone)} · ${connectionError.message} Automatic retry will continue.` : '';
+    const text = connectionError ? `${evIncidentTime(connectionError.at, state?.policy.timezone)} · ${connectionError.message} Retrying automatically.` : '';
     if (message.textContent !== text) {
       message.textContent = text;
       $('copy-connection-error').textContent = 'Copy error';
@@ -359,7 +360,7 @@ export async function mountApplication(root, options = {}) {
   }
 
   $('copy-connection-error').onclick = async () => {
-    const text = $('connection-error-message').textContent;
+    const text = [$('connection-error-message').textContent, connectionError?.details].filter(Boolean).join('\n');
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard requires a secure connection');
       await navigator.clipboard.writeText(text);
@@ -370,7 +371,7 @@ export async function mountApplication(root, options = {}) {
       field.hidden = false;
       field.focus();
       field.select();
-      $('copy-connection-error').textContent = 'Selected — copy with your device';
+      $('copy-connection-error').textContent = 'Text selected. Copy to continue.';
     }
   };
 
@@ -379,7 +380,7 @@ export async function mountApplication(root, options = {}) {
     $('soc').innerHTML = chart(true);
     graphCursor.update(graphModels);
     $('graph-history-status').hidden = !graphHistory.error;
-    $('graph-history-status').textContent = graphHistory.error ? 'Archive history unavailable' : '';
+    $('graph-history-status').textContent = graphHistory.error ? 'Couldn’t load older readings' : '';
     $('graph-history-status').title = graphHistory.error || '';
   }
 
@@ -428,7 +429,8 @@ export async function mountApplication(root, options = {}) {
     const issues = state.display_issues ?? state.issues;
     // The failed attempt and its download already appear with the current schedule.
     const displayIssues = issues.filter(issue => issue.kind !== 'planning');
-    const error = state.error && !issues.some(issue => issue.kind === 'planning' && issue.reason === state.error);
+    const error = state.error && state.error !== state.planning_failure?.reason &&
+      !issues.some(issue => issue.kind === 'planning' && issue.reason === state.error);
     $('approval-card').hidden = !displayIssues.length && !error;
     const goalTitle = id => state.goals.find(g => g.id === id)?.title ||
       state.accepted?.goals.find(g => g.id === id)?.title || 'EV goal';
@@ -440,11 +442,11 @@ export async function mountApplication(root, options = {}) {
       return text;
     };
     const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
-    const message = error ? `<p class="error">${esc(powerText(state.error))}</p>` : '';
+    const message = error ? `<p class="error">${esc(userMessage(state.error))}</p>` : '';
     $('approvals').innerHTML = message + displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
-      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(choiceText(i))}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Approve scoped peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
+      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(choiceText(i))}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Allow higher peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
       progressWarningMarkup(i, state, options) :
-      `<section class="issue"><strong>${esc(i.title||goalTitle(i.goal_id))}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Vehicle energy reconciliation required':num(i.shortfall_kwh)+' kWh short'} · ${esc(i.state)}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
+      `<section class="issue"><strong>${esc(i.title||goalTitle(i.goal_id))}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Waiting for updated EV SoC':num(i.shortfall_kwh)+' kWh short'}${i.state && i.state !== 'reconciliation_required' ? ' · ' + esc(i.state.replaceAll('_', ' ')) : ''}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
     ).join('');
     for (const item of $('approvals').querySelectorAll('[data-progress-warning]')) item.open = expandedProgress.has(item.dataset.progressWarning);
   }
@@ -458,11 +460,11 @@ export async function mountApplication(root, options = {}) {
     const chargerMessage = charger?.issue || (state.control_enabled &&
       !['EV stopped', 'Charging command confirmed'].includes(charger?.control) ? charger?.control : '');
     $('charger-status').hidden = !chargerMessage || Boolean(evFaultText(fault, state.policy.timezone));
-    $('charger-status').title = chargerMessage ? `EV · ${chargerMessage}` : '';
+    $('charger-status').title = chargerMessage ? `EV · ${userMessage(chargerMessage)}` : '';
     $('charger-status').querySelector('span').textContent = $('charger-status').title;
     const faultText = evFaultText(fault, state.policy.timezone);
     $('ev-fault-banner').hidden = !faultText;
-    $('ev-fault-banner').innerHTML = faultText ? `<strong>${['pending','rebooting','verifying'].includes(fault.status) ? 'EV recovery in progress' : 'EV charging needs attention'}</strong><button data-incident="${esc(fault.id)}">Incident details & logs</button>${fault.status === 'unresolved' ? ` <button data-ack-incident="${esc(fault.id)}">Acknowledge after diagnosis</button>` : ''}` : '';
+    $('ev-fault-banner').innerHTML = faultText ? `<strong>${['pending','rebooting','verifying'].includes(fault.status) ? 'EV recovery in progress' : 'EV charging needs attention'}</strong><button data-incident="${esc(fault.id)}">Incident details & logs</button>${fault.status === 'unresolved' ? ` <button data-ack-incident="${esc(fault.id)}">Acknowledge after checking</button>` : ''}` : '';
     $('new-goal').disabled = false;
     $('app-version').textContent = ` ${state.version}`;
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
@@ -678,7 +680,7 @@ export async function mountApplication(root, options = {}) {
 
   async function showFaultHistory() {
     const incidents = await api('ev-incidents');
-    detail('EV fault history', incidents.map(item => `<p><button data-incident="${esc(item.id)}">${evIncidentTime(item.detected_at,state.policy.timezone)} · ${esc(item.status)}</button> ${esc(item.reason)}</p>`).join('') || '<p>No recorded EV incidents.</p>');
+    detail('EV fault history', incidents.map(item => `<p><button data-incident="${esc(item.id)}">${evIncidentTime(item.detected_at,state.policy.timezone)} · ${esc(item.status.replaceAll('_', ' '))}</button> ${esc(item.reason)}</p>`).join('') || '<p>No recorded EV incidents.</p>');
   }
 
   async function showIncident(id) {
@@ -721,7 +723,7 @@ export async function mountApplication(root, options = {}) {
     } catch (error) {
       if (lifecycle.signal.aborted) return;
       if (connectionError?.message !== error.message)
-        connectionError = {message: error.message, at: new Date().toISOString()};
+        connectionError = {message: error.message, details: error.details, at: new Date().toISOString()};
       renderConnectionError();
       $('connection').textContent = 'Connection unavailable · retrying';
     } finally {

@@ -205,7 +205,7 @@ export function essDetail(state, archive, segment) {
   const prefix = planned ? 'Planned · ' : source === 'history' ? 'History · ' : '';
   let body = `<p class="ess-period muted">${prefix}${when}</p>`;
   if (!source) return body + strategyList([{key, reason: segment.issue}]);
-  const missingReview = 'The battery strategy review is incomplete or missing.';
+  const missingReview = 'Battery strategy unavailable for this period.';
   if (planned) {
     const described = new Set();
     const items = keys.map(purpose => {

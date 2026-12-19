@@ -89,9 +89,9 @@ export class GraphHistory {
   }
 
   get status() {
-    if (this.error) return `Archive history unavailable · ${this.data ? 'retaining loaded history' : 'recent samples only'} · ${this.error}`;
+    if (this.error) return `Couldn’t load older readings · ${this.data ? 'showing previously loaded readings' : 'recent samples only'} · ${this.error}`;
     if (this.loading && !this.data) return 'Loading recorded graph history…';
-    if (!this.data?.sample_count) return 'No archived measurements in this period. Missing history remains blank.';
+    if (!this.data?.sample_count) return 'No readings saved for this period.';
     const detail = Math.ceil(this.data.bucket_seconds);
     return `Recorded history · up to ${detail}s detail · gaps indicate missing data${
       this.data.capacity_fallback ? ' · older battery percentages use current configured capacities' : ''}`;

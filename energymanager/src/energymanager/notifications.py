@@ -71,4 +71,4 @@ class Notifications:
         if body.get("kind") == "peak_precharge":
             return (f"Battery charging is planned with a {float(body['peak_kw']):.1f} kW import peak "
                     f"to avoid an estimated {float(body['avoided_peak_kw']):.1f} kW peak later.")
-        return str(body.get("message", "A new EnergyManager decision needs your attention."))
+        return str(body.get("message", "Open Diagnostics to review a pending decision."))

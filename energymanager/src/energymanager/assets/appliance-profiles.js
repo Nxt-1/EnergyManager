@@ -1,3 +1,4 @@
+import {userMessage} from './display.js';
 import {historyReading} from './ha-history.js';
 import {ProfileChart} from './profile-chart.js';
 import {ApplianceDeadline} from './appliance-deadline.js';
@@ -285,7 +286,7 @@ export class ApplianceProfilesPage {
     state.title = bosch.at ? `Read ${new Date(bosch.at).toLocaleString('en-GB',{timeZone:this.timezone || 'Europe/Brussels'})}` : '';
     if (bosch.capture_error) state.innerHTML += ' · '+escapeHTML(bosch.capture_error);
     const feedback = this.root.querySelector('[data-bosch-command]');
-    feedback.textContent = [bosch.control_error,bosch.command?.message].filter(Boolean).join(' · ');
+    feedback.textContent = [bosch.control_error,bosch.command?.message].filter(Boolean).map(value => userMessage(value)).join(' · ');
     const select = this.root.querySelector('[data-bosch-program]');
     const options = readings.selected_program?.options || [];
     const actual = reading(reading('operation') === 'run' ? 'active_program' : 'selected_program');
@@ -350,12 +351,12 @@ export class ApplianceProfilesPage {
     const cancel=this.root.querySelector('[data-profile-command="run-cancel"]');cancel.hidden=!active;cancel.disabled=this.busy || ['starting','running'].includes(run?.phase);
     const warning=this.root.querySelector('[data-managed-warning]');
     warning.textContent=managed.unprofiled_running
-      ? 'Dishwasher running without a reviewed profile. Planning treats its consumption as household load.'
+      ? 'Dishwasher running. Power use is included in household use because this program has no reviewed profile.'
       : (!known?'No usable reviewed profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+(managed.error || '');
     const panel=this.root.querySelector('[data-managed-state]');
     const markup=run?`<p><strong>${escapeHTML(programLabel(run.phase))}</strong> · ${escapeHTML(programLabel(run.program))} · latest finish ${this.managedTime(run.deadline)}</p>
       <p>${run.planned_start?'Planned start: '+this.managedTime(run.planned_start):''}${run.estimated_finish?' · estimated finish: '+this.managedTime(run.estimated_finish):''}</p>
-      ${run.blocked?`<p class="notice">${escapeHTML(run.blocked)}</p>`:''}
+      ${run.blocked?`<p class="notice">${escapeHTML(userMessage(run.blocked))}</p>`:''}
       `:'';
     if(this.managedMarkup!==markup){panel.innerHTML=markup;this.managedMarkup=markup;}
   }
@@ -510,10 +511,10 @@ export class ApplianceProfilesPage {
       const revision = Number(form.dataset.revision);
       this.library = await this.api('profiles/bosch-configure','POST',{revision,entities:values});
       this.advanceRevision(revision,this.library.revision);
-      this.message('Bosch mappings saved. Automatic collection begins when actual execution is observed.');
+      this.message('Bosch settings saved. Recording starts when the dishwasher runs.');
     } else if (action === 'bosch-select') {
       await this.api('profiles/bosch-command','POST',{command:'select',program:values.program});
-      this.message('Selection submitted; awaiting appliance feedback. No start command was sent.');
+      this.message('Program sent. Waiting for confirmation. No start requested.');
     } else if (action === 'arm') {
       const recording = await this.api('profiles/arm', 'POST', {...values, machine: form.dataset.machine});
       this.library = {...this.library, now:recording.armed_at,
@@ -528,14 +529,14 @@ export class ApplianceProfilesPage {
       this.library = await this.api('profiles/configure', 'POST', body);
       // Refresh this form's revision; other unsaved forms retain their original conflict guard.
       this.advanceRevision(body.revision, this.library.revision);
-      this.message(action === 'mazak' ? 'Provisional Mazak average loads saved.' : 'Saved. Recording settings apply to the next armed cycle.');
+      this.message(action === 'mazak' ? 'Provisional Mazak average loads saved.' : 'Saved. Changes apply to the next recording.');
     } else if (action === 'accept' || action === 'revise') {
       const body = {reviewed: values.reviewed === 'on', revision: Number(form.dataset.revision),
         start_seconds: Number(values.start_seconds), end_seconds: Number(values.end_seconds)};
       const saved = await this.api(`profile-recordings/${form.dataset.id}/${action}`, 'POST', body);
       this.advanceRevision(body.revision, saved.library_revision);
       await this.review(saved.id,saved.library_revision);
-      this.message(action === 'revise' ? 'Selection updated for this recording. Original measurements and inclusion are retained.' : 'Reviewed cycle saved and added to the program average. Original recordings are retained.');
+      this.message(action === 'revise' ? 'Trim saved. Original readings and inclusion in the average are unchanged.' : 'Cycle added to the program average. Original recordings kept.');
     }
     await this.refresh();
   }
@@ -567,7 +568,7 @@ export class ApplianceProfilesPage {
         {command:'modifier',modifier:button.dataset.modifier,enabled:button.dataset.enabled === 'true'};
       await this.api('profiles/bosch-command','POST',body);
       await this.refresh();
-      this.message('Command submitted to HA. Actual execution is established by Bosch feedback.');
+      this.message('Request sent. Waiting for the dishwasher to confirm.');
       return;
     }
     if (command === 'entities') {
@@ -711,15 +712,15 @@ export class ApplianceProfilesPage {
     panel.hidden = false;
     panel.innerHTML = `<h2 data-profile-review-title>Review · ${machineName(recording.machine)} · ${escapeHTML(recording.machine==='washing_machine' ? (this.library.programs[recording.machine][recording.program] ?? recording.program) : programLabel(this.library.programs[recording.machine][recording.program] ?? recording.program))}</h2>
       <p>${escapeHTML(recording.notes)} · ${historyReading(escapeHTML(recording.entity_id || 'History'),[recording.entity_id],{native:this.interaction?.native,demo:this.library.mode==='demo',label:'Recording source'})} · ${escapeHTML(recording.status)}${recording.interruption_reason ? ' · ' + escapeHTML(recording.interruption_reason) : ''}</p>
-      ${saved ? '<p class="notice">You can adjust this saved trim. Saving updates this recording in place, preserving raw measurements and its inclusion in the average.</p>' : ''}
+      ${saved ? '<p class="notice">Changing the trim keeps the original readings and the current inclusion setting.</p>' : ''}
       <div data-profile-graph></div>
       <p class="muted">Gaps are unknown; short measured peaks remain visible. Trim seconds are relative to the detected start.</p>
-      ${recording.interrupted ? '<p class="error">Interrupted recording. Inspect it for diagnosis and record a complete cycle before saving a profile.</p>' : ''}
+      ${recording.interrupted ? '<p class="error">Recording interrupted. Record a complete cycle before saving a profile.</p>' : ''}
       ${editable ? `<form data-profile-trim data-profile-form="${saved ? 'revise' : 'accept'}" data-id="${id}" data-revision="${revision}" class="profile-form">
       <label>Start (seconds)<input name="start_seconds" type="number" min="0" max="${duration}" step="any" value="${selection.start_seconds}" required></label>
       <label>End (seconds)<input name="end_seconds" type="number" min="0" max="${duration}" step="any" value="${selection.end_seconds}" required></label>
       <button type="button" data-profile-command="preview">Preview selection</button><p data-profile-summary></p>
-      <label class="profile-check"><input name="reviewed" type="checkbox" required>${saved ? 'I reviewed this selection as a complete cycle.' : 'I reviewed a complete cycle and want to include it in this program’s average.'}</label>
+      <label class="profile-check"><input name="reviewed" type="checkbox" required>${saved ? 'Confirm this selection is a complete cycle.' : 'Confirm this is a complete cycle and include it in the program average.'}</label>
       <button type="submit">${saved ? 'Save revised trim' : 'Save and add to average'}</button></form>` : recording.summary ?
       `<p>${escapeHTML(this.summaryText(recording.summary))} · Selected ${selection.start_seconds}–${selection.end_seconds} seconds (shaded)</p>` :
       '<p>Finish the recording before saving a profile.</p>'}`;

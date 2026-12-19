@@ -317,7 +317,7 @@ async def test_shared_recovery_waits_for_bosch_then_rejects_a_different_applianc
     profiles.settings["machines"]["dishwasher"]["entity_id"] = "sensor.synthetic_dishwasher"
     try:
         assert not app.plan_recovery.attempt()
-        assert "fresh dishwasher feedback" in app.plan_recovery.reason
+        assert "dishwasher to report its status" in app.plan_recovery.reason
         assert app.plan_recovery.pending and not app.ev_valid
         app.appliance_runs.reconciled = True
         assert not app.plan_recovery.attempt()

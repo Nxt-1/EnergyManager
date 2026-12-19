@@ -2,6 +2,8 @@ import {
   localDateTime
 } from './date-time.js';
 
+import {userMessage} from './display.js';
+
 const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
   '&': '&amp;',
   '<': '&lt;',
@@ -16,12 +18,12 @@ const localCalendar = '';
 
 function syncLabel(info) {
   const labels = {
-    synchronizing: 'Synchronizing Google Calendar',
+    synchronizing: 'Syncing Google Calendar',
     synchronized: 'Google Calendar up to date',
-    disconnected: 'Google Calendar disconnected · local trips retained',
-    unavailable: 'Calendar temporarily unavailable · local edits retained',
+    disconnected: 'Google Calendar disconnected · local trips kept',
+    unavailable: 'Calendar temporarily unavailable · changes saved locally',
     reauthorization_required: 'Reconnect Google Calendar',
-    push_unavailable_reconciling: 'Push updates unavailable · periodic synchronization continues. Check the webhook and proxy setup.',
+    push_unavailable_reconciling: 'Instant updates unavailable. EnergyManager will keep checking for changes.',
     needs_correction: 'A drive needs correction'
   };
   const referee = info.referee_sync === 'unavailable' ? ' \u00b7 Referee calendars unavailable. Saved matches retained.' : '';
@@ -30,20 +32,20 @@ function syncLabel(info) {
 
 function routeDiagnosis(issue, expired = false) {
   if (!issue && expired) return 'The cause was not recorded.';
-  if (!issue) return 'Stage and reason unknown. A fresh attempt is needed to diagnose this match.';
+  if (!issue) return 'The cause wasn’t recorded. Try calculating the route again.';
   const stage = {home: 'Home Assistant', venue: 'Venue', routes: 'Routes', places: 'Places', timing: 'Timing'};
   const leg = issue.leg === 'return' ? 'Return' : 'Outbound';
   const status = issue.http_status ? ' (HTTP ' + issue.http_status + ')' : '';
   const reasons = {
     home_location: ['Home coordinates unavailable.', 'Check zone.home in Home Assistant.'],
-    credentials: ['Missing credentials.', 'Check the Google Maps key in Settings.'],
+    credentials: ['Google Maps key missing.', 'Check the Google Maps key in Settings.'],
     destination: ['Missing venue.', 'Check the source calendar location.'],
     no_route: ['No driving route.', 'Check the source calendar location.'],
     access_denied: ['Access denied.', 'Check the key restrictions, API access and billing.'],
     quota: ['Rate or quota limit reached.', 'Check the Google Maps quota.'],
     request_rejected: ['Request rejected.', 'Check the source location, times and Maps settings.'],
     timeout: ['Request timed out.', 'Try again later.'],
-    connection: ['Connection failed.', 'Check connectivity.'],
+    connection: ['Connection failed.', 'Check the internet connection.'],
     provider: ['Service unavailable.', 'Try again later.'],
     invalid_response: ['Invalid response.', 'Try again later.'],
     invalid_journey: ['Invalid journey.', 'Check the fixture times and venue.'],
@@ -385,7 +387,7 @@ export class TripCalendarPage {
     try {
       await action();
     } catch (error) {
-      target.textContent = error.message || 'The action failed. Try again.';
+      target.textContent = error.message || 'Change unconfirmed. Check the calendar before trying again.';
     } finally {
       this.pending = false;
     }
@@ -551,19 +553,19 @@ export class TripCalendarPage {
       const lastGood = !drive.deleted && route?.distance_km != null;
       if (exports.has(drive.id)) issues.push({
         kind: 'sync', label: 'Sync failed',
-        detail: 'The change is saved locally and its Google export is pending.' +
-          (lastGood ? ' The drive still has valid planning data.' : ''),
+        detail: 'Saved in EnergyManager. Google Calendar hasn’t updated yet.' +
+          (lastGood ? ' The plan still includes this drive.' : ''),
         retry: true
       });
       if (Object.hasOwn(blockedImports, drive.id)) issues.push({
         kind: 'sync', label: 'Google edit needs correction',
-        detail: lastGood ? 'EnergyManager retained the last valid planning data.' :
+        detail: lastGood ? 'The plan still uses the previous trip estimate.' :
           'Correct the Google event or edit the drive in EnergyManager.'
       });
       if (!drive.deleted && !drive.series_master && (route?.error || route?.warning)) issues.push({
-        kind: 'route', label: route.error ? 'Route unresolved' : 'Travel time warning',
-        detail: route.error ? route.error + (lastGood ?
-          '. Last valid planning data is retained.' : '. No new planning projection is available.') :
+        kind: 'route', label: route.error ? 'Couldn’t calculate the route' : 'Travel time warning',
+        detail: route.error ? userMessage(route.error, 'Route unavailable').replace(/\.$/, '') + (lastGood ?
+          '. The plan still uses the previous trip estimate.' : '. No new trip estimate is available.') :
           'Travel time exceeds the allotted duration by more than 10 minutes.',
         retry: Boolean(route.error)
       });
@@ -589,7 +591,7 @@ export class TripCalendarPage {
       const update = updates.get(match.id);
       if (match.missing) issues.push({kind: 'source', label: 'Source match missing',
         detail: 'Keep its drives or remove them.'});
-      else if (match.error && !match.expired) issues.push({kind: 'route', label: 'Route unresolved',
+      else if (match.error && !match.expired) issues.push({kind: 'route', label: 'Couldn’t calculate the route',
         detail: routeDiagnosis(match.failure)});
       else if (match.place_warning) issues.push({kind: 'route', label: 'Place name unavailable',
         detail: routeDiagnosis(match.place_warning, match.expired) + ' Using the saved city or venue label.'});
@@ -726,7 +728,7 @@ export class TripCalendarPage {
     if (match && !match.removed && !match.missing) {
       const message = match.queued ? 'Regeneration queued.' :
         match.expired ? 'Regeneration ends three hours after kickoff.' :
-        match.error ? 'Route unresolved.' : match.last_attempt ? 'Both drives regenerated.' : '';
+        match.error ? 'Couldn’t calculate the route.' : match.last_attempt ? 'Both drives regenerated.' : '';
       if (reviewStatus.textContent !== message) reviewStatus.textContent = message;
     }
     detail.hidden = !current;
@@ -760,16 +762,16 @@ export class TripCalendarPage {
 
   matchDetails(match, drive) {
     const legs = match.projected_legs || [];
-    const projection = legs.length === 2 ? 'Both drives have valid planning projections.' :
-      legs.length ? 'Only the ' + legs[0] + ' drive has a planning projection.' :
-      match.legacy_projection ? 'The previous planning projection is retained.' :
-        'No new planning projection is available.';
-    const retry = match.expired ? 'No retry. The regeneration window has closed.' :
-      match.queued ? 'Awaiting the worker result.' :
+    const projection = legs.length === 2 ? 'Both drives have trip estimates.' :
+      legs.length ? 'Only the ' + legs[0] + ' drive has a trip estimate.' :
+      match.legacy_projection ? 'The plan still uses the previous trip estimate.' :
+        'No new trip estimate is available.';
+    const retry = match.expired ? 'No more retries. The three-hour limit after kickoff has passed.' :
+      match.queued ? 'Waiting for the route calculation.' :
       match.retry_at ? 'Next retry ' + this.eventTime(match.retry_at) + '.' :
       match.error ? 'No retry scheduled before the three-hour cutoff.' :
       match.place_warning ? 'No retry scheduled for the optional name lookup.' :
-        'No retry needed. Routing succeeded.';
+        'Route calculated.';
     let diagnosis = '';
     if (match.expired && match.error) {
       diagnosis = '<p>Routing failed. ' + esc(routeDiagnosis(match.failure, true)) + '</p>';

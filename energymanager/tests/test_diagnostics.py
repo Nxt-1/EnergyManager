@@ -153,7 +153,7 @@ def test_disk_failure_and_download_expiry_protection(tmp_path, monkeypatch):
     monkeypatch.setattr(module, 'RESERVE_BYTES', 10**30)
     manager.start('coverage', {})
     failed = wait(manager)
-    assert failed['state'] == 'failed' and 'headroom' in failed['stage']
+    assert failed['state'] == 'failed' and 'Not enough space' in failed['stage']
     assert not (manager.root / failed['id']).exists()
     manager.executor.shutdown()
 

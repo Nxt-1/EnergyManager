@@ -27,7 +27,7 @@ test('planning activity reports real stages and elapsed time without a fabricate
   assert.equal(planningActivityModel({state: 'waiting'}).label, 'Waiting for inputs');
   assert.equal(planningActivityModel({state: 'error'}).tone, 'error');
   assert.equal(planningActivityModel({state: 'unresolved'}, {status: 'planning_overrun'}).label, 'Planning time limit reached');
-  assert.equal(planningActivityModel({state: 'unresolved'}).label, 'No verified plan found');
+  assert.equal(planningActivityModel({state: 'unresolved'}).label, 'No new plan confirmed');
 });
 
 test('plan status stays visible and reports actual acceptance across later requests', () => {
@@ -179,7 +179,7 @@ test('EV visualization distinguishes measured power, command intent and selector
   assert.equal(model.flowing, true);
   state.charger.states.phase = '1';
   assert.equal(evStatusModel(state).phase, 1);
-  assert.match(evStatusMarkup(state), /Requested phase mode: 3 φ · awaiting readback/);
+  assert.match(evStatusMarkup(state), /Requested phase mode: 3 φ · waiting for confirmation/);
   assert.match(evStatusMarkup(state), /Measured power[\s\S]*4100[\s\S]*Controller request[\s\S]*4140/);
   state.observation.ev_power_kw = 0;
   assert.equal(evStatusModel(state).status, 'Waiting to charge');
@@ -353,8 +353,8 @@ test('EV progress distinguishes the reported vehicle sample and actual total-ene
   let markup = evStatusMarkup(state,{entities:{ev_soc:'sensor.synthetic_soc'}});
   assert.match(markup,/Estimated SoC[\s\S]*23.3 kWh/);
   assert.match(markup,/Charging counter[\s\S]*data-ha-entities="sensor.synthetic_eto"/);
-  assert.match(markup,/Vehicle reported[\s\S]*Vehicle sample/);
-  assert.match(markup,/Historical credited gain[\s\S]*0.318 kWh/);
+  assert.match(markup,/Vehicle reported[\s\S]*Last EV SoC reading/);
+  assert.match(markup,/Energy added so far[\s\S]*0.318 kWh/);
   assert.match(evStatusMarkup(state,{sourcesOpen:true}),/role="dialog" aria-label="Battery sources" >/);
   assert.doesNotMatch(markup,/Progress unavailable/);
   state.now = '2099-01-01T00:00:00Z';
@@ -456,8 +456,8 @@ test('power display preserves signs, missing values and energy units', () => {
 
 test('EV incident text includes local seconds and recovery phase without offsets', () => {
   const incident = {detected_at: '2026-10-25T12:01:30Z', status:'unresolved', reason:'No delivery'};
-  assert.match(evFaultText(incident,'Europe/Brussels'), /stopped; attention needed.*13:01:30 · No delivery/);
-  assert.match(evFaultText({...incident,status:'verifying'},'Europe/Brussels'), /checking charging/);
+  assert.match(evFaultText(incident,'Europe/Brussels'), /stopped · check the charger.*13:01:30 · No delivery/);
+  assert.match(evFaultText({...incident,status:'verifying'},'Europe/Brussels'), /Checking whether charging resumed/);
   assert.equal(evFaultText(null,'Europe/Brussels'), '');
   assert.equal(evFaultText({...incident,status:'recovered'},'Europe/Brussels'), '');
   for (const instant of ['2026-10-25T00:30Z', '2026-10-25T01:30Z'])
@@ -792,15 +792,23 @@ const {GraphCursor, valueAt, clipSeries} = await import('../src/energymanager/as
 const {dashboardCache, graphDisplay, requestError, StatePoller} = await import('../src/energymanager/assets/dashboard-client.js');
 const {hasTextSelection} = await import('../src/energymanager/assets/text-selection.js');
 
-test('request failures name the endpoint and never imply a timed-out mutation was not applied', () => {
+test('request errors keep technical details separate and preserve uncertain action outcomes', () => {
   const timeout = new DOMException('signal timed out', 'TimeoutError');
-  assert.match(requestError(timeout, 'state?plan_id=private').message, /GET state: timed out after 15 seconds/);
-  assert.doesNotMatch(requestError(timeout, 'state?plan_id=private').message, /private|may have been applied/);
-  assert.match(requestError(timeout, 'goals', 'POST').message, /POST goals.*may have been applied/);
-  assert.match(requestError(new TypeError('Failed to fetch'), 'state').message, /could not reach EnergyManager/);
+  assert.match(requestError(timeout, 'state?plan_id=private').message, /didn’t respond within 15 seconds/);
+  assert.doesNotMatch(requestError(timeout, 'state?plan_id=private').message, /GET|state|private|may already/);
+  assert.match(requestError(timeout, 'goals', 'POST').message, /may already have taken effect.*Check before trying again/);
+  assert.match(requestError(new TypeError('Failed to fetch'), 'state').message, /Can’t reach EnergyManager/);
+  const diagnostic = requestError(timeout, 'state?plan_id=private');
+  assert.match(diagnostic.details, /GET state · signal timed out/);
+  assert.doesNotMatch(diagnostic.details, /private/);
+  const unreadable = requestError(new SyntaxError('Unexpected token <'), 'control', 'POST');
+  assert.match(unreadable.message, /Check before trying again/);
+  assert.doesNotMatch(unreadable.message, /token|POST|SyntaxError/);
+  assert.equal(requestError(new Error('TypeError: internal details'), 'state').message,
+    'Request failed. Check Diagnostics.');
   const invalid = Object.assign(new Error('Invalid settings'), {fields: {power: 'Invalid'}});
   assert.deepEqual(requestError(invalid, 'settings', 'POST').fields, invalid.fields);
-  assert.doesNotMatch(requestError(invalid, 'settings', 'POST').message, /may have been applied/);
+  assert.doesNotMatch(requestError(invalid, 'settings', 'POST').message, /may already/);
 });
 
 test('state polling reuses only the matching immutable plan and clears removed plans', async () => {
@@ -814,7 +822,7 @@ test('state polling reuses only the matching immutable plan and clears removed p
   assert.match(paths[1], /compact=1&plan_id=one/);
   assert.equal((await poller.poll()).accepted.id, 'two');
   assert.equal((await poller.poll()).accepted, null);
-  await assert.rejects(poller.poll(), /out of sync/);
+  await assert.rejects(poller.poll(), /plan has changed/);
 });
 
 test('native tabs share only same-session state and validate expired snapshots by plan ID', async () => {
@@ -1221,8 +1229,8 @@ test('ESS partial review limits uncertainty to uncovered periods in the matching
   const segments = run(0,120);
   assert.deepEqual(keys(segments), [['normal',0,5],['preparation',5,15],['normal',15,40],
     ['unavailable',40,50],['normal',50,120]]);
-  for (const i of [0,1,2,4]) assert.doesNotMatch(essDetail(state, {}, segments[i]), /incomplete or missing/);
-  assert.match(essDetail(state, {}, segments[3]), /incomplete or missing/);
+  for (const i of [0,1,2,4]) assert.doesNotMatch(essDetail(state, {}, segments[i]), /Battery strategy unavailable/);
+  assert.match(essDetail(state, {}, segments[3]), /Battery strategy unavailable/);
   assert.deepEqual(keys(run(40,50)), [['unavailable',40,50]]);
   const history = {reviews:{old:{status:'incomplete', rows:[], coverage:[[iso(-30),iso(-10)]]}},
     spans:[{start:at(-40), end:at(0), evidence:{mode:'tracking',flow:'supply',plan_id:'old'}}]};
@@ -1336,7 +1344,7 @@ test('graph history ignores obsolete responses, caches ranges and exposes archiv
   const failure = [...history.requests.values()][0];
   pending[2].reject(new Error('SYNTHETIC archive timeout'));
   await failure;
-  assert.match(history.status, /unavailable.*recent samples only.*timeout/);
+  assert.match(history.status, /Couldn’t load older readings.*recent samples only.*timeout/);
   history.load(7200000, 10800000, 10800000);
   assert.equal(pending.length, 3); // Back off a failed archive rather than hammering it every state poll.
   history.dispose();
@@ -1357,7 +1365,7 @@ test('rolling graph history retains overlapping data through refresh and failure
   pending[1].reject(new Error('SYNTHETIC timeout'));
   await [...history.requests.values()][0];
   assert.equal(history.data, data);
-  assert.match(history.status, /retaining loaded history.*timeout/);
+  assert.match(history.status, /showing previously loaded readings.*timeout/);
   history.load(60000, 3660000, 3660000);
   assert.equal(history.data, data); // Failed range backoff must retain it too.
   history.load(7200000, 10800000, 10800000);
@@ -1496,8 +1504,8 @@ test('graph window boundaries keep bracketing line values without extrapolating 
 
 test('planning notices distinguish HA handoff, local-only delivery and pending retry', () => {
   assert.equal(notificationStatus('delivered'), 'Phone alert sent to Home Assistant');
-  assert.match(notificationStatus('local_only'), /no phone destination configured/);
-  assert.match(notificationStatus('retrying'), /delivery retrying/);
+  assert.match(notificationStatus('local_only'), /No phone set up/);
+  assert.match(notificationStatus('retrying'), /Retrying phone alert/);
   assert.match(notificationStatus('waiting_for_retry'), /if recalculation fails/);
   assert.equal(notificationStatus(null), '');
 });
@@ -1860,7 +1868,7 @@ test('An unprofiled running dishwasher shows household accounting instead of a s
   const page = {root, library:{managed, profiles:{}}, deadlinePicker:{value:'synthetic'}};
   ApplianceProfilesPage.prototype.renderManaged.call(page);
   const warning = elements['[data-managed-warning]'];
-  assert.match(warning.textContent, /running without a reviewed profile.*household load/i);
+  assert.match(warning.textContent, /running.*household use.*no reviewed profile/i);
   assert.doesNotMatch(warning.textContent, /Start now/);
   assert.equal(elements['[data-profile-command="run-ready"]'].disabled, true);
   managed.unprofiled_running = false;
@@ -2111,7 +2119,7 @@ test('conditional authority is explicit and missing resource evidence never impl
   assert.ok(peakDisplay(state).quarter.projectedWatts>0);
   delete state.accepted.flows.ac_in;
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
-  assert.match(peakDisplay(state).reason,/resource coverage/);
+  assert.match(peakDisplay(state).reason,/Device plan data missing/);
   const noAuthority=peakFixture();delete noAuthority.plan_authority;
   assert.equal(peakDisplay(noAuthority).quarter.projectedWatts,null);
   noAuthority.plan_authority={ev:1,ess:true,conditional:true};
@@ -2136,7 +2144,7 @@ test('shared progress details distinguish repeated daily titles and expose only 
       {id:'daily-2',revision:2,title:'Morning minimum',deadline:'2026-11-10T06:00Z'}]};
   const native=progressWarningMarkup(issue,state,{native:true});
   assert.equal((native.match(/data-shared-progress=/g)||[]).length,1);
-  assert.match(native,/Affected goals \(2\)/);assert.match(native,/data-goal-id="daily-1"/);
+  assert.match(native,/Upcoming goals \(2\)/);assert.match(native,/data-goal-id="daily-1"/);
   assert.match(native,/data-goal-id="daily-2" data-goal-revision="2"/);
   assert.match(native,/09\/11\/2026 \d\d:00:00/);
   assert.match(native,/2026-11-09T06:00Z/);assert.match(native,/2026-11-10T06:00Z/);
@@ -2150,7 +2158,7 @@ test('joint appliance demand needs matching executable evidence; measured idle n
   state.accepted.intervals[1].dishwasher_kw=.8;
   state.accepted.appliance={id:'run',revision:3,planned_start:'2026-11-08T12:05Z',accounting_end:'2026-11-08T12:15Z'};
   assert.equal(peakDisplay(state).quarter.projectedWatts,null);
-  assert.match(peakDisplay(state).reason,/Appliance execution/);
+  assert.match(peakDisplay(state).reason,/Appliance schedule/);
   state.accepted.id='p';state.accepted.revision=2;
   state.appliance_run={run:{id:'run',revision:3,phase:'queued',plan_id:'p',planned_start:'2026-11-08T12:05Z'}};
   assert.ok(peakDisplay(state).quarter.projectedWatts>0);
@@ -2443,6 +2451,34 @@ test('switching manual mode off discards a dirty edit instead of committing it f
   assert.deepEqual(calls,[{enabled:false}]);
 });
 
+test('EV pause gives one explanation, preserving a pending stop and independent faults', () => {
+  const state = syntheticEVStatus();
+  state.observation.ev_power_kw = 0;
+  state.charger.states.charger_status = '4';
+  state.charger.waiting = 'Charger reports forced stop';
+  state.charger.activity = {stage:'idle', as_of:state.now, label:'Stopped as requested',
+    detail:'EV paused: charging progress unavailable'};
+  state.display_issues = [{kind:'ev_progress', paused:true, title:'Waiting for updated EV SoC',
+    action:'Check the SoC sensor in Home Assistant.'}];
+  const html = evStatusMarkup(state);
+  assert.match(html, /Charging paused[\s\S]*Waiting for updated EV SoC\. Check the SoC sensor/);
+  assert.doesNotMatch(html, /Stopped as requested|Charger reports forced stop|reconciliation|EV paused:/);
+  state.observation.ev_power_kw = 2;
+  assert.match(evStatusMarkup(state), /Stop requested\. Power is still flowing/);
+  state.observation.ev_power_kw = 0;
+  state.charger.activity = {stage:'fault', as_of:state.now, label:'Stopped', detail:'Charger fault'};
+  assert.match(evStatusMarkup(state), /Charger fault/);
+});
+
+test('Valid Manual SoC with no upcoming goal explains the missing goal', async () => {
+  const {editor,calls,focus,input} = manualEditor();
+  editor.state.ev_manual.next_goal = null;
+  editor.state.ev_manual.goals = [];
+  focus(); input('45'); await editor.commit();
+  assert.equal(calls.length, 0);
+  assert.match(editor.error, /Add a charging goal/);
+});
+
 test('one full beside-sensors diagnosis retains independent evidence and real countdowns without duplicate fault cards', () => {
   const state=syntheticEVStatus();
   state.ev_incident={id:'synthetic-fault',status:'unresolved',reason:'SYNTHETIC delivery stopped',
@@ -2653,9 +2689,9 @@ test('match details distinguish legacy, retry, expiry and optional Places result
   page.state = {policy: {timezone: 'Europe/Brussels'}};
   const match = {error: 'unknown', projected_legs: [], retry_at: '2026-12-17T13:05:00Z'};
   const legacy = page.matchDetails(match, true);
-  assert.match(legacy, /Stage and reason unknown/);
+  assert.match(legacy, /The cause wasn’t recorded/);
   assert.match(legacy, /Last attempt unknown/);
-  assert.match(legacy, /No new planning projection/);
+  assert.match(legacy, /No new trip estimate/);
   const retry = new Intl.DateTimeFormat(undefined, {
     dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Brussels'
   }).format(new Date(match.retry_at));
@@ -2666,7 +2702,7 @@ test('match details distinguish legacy, retry, expiry and optional Places result
     place_warning: {stage: 'places', leg: 'outbound', code: 'access_denied', http_status: 403}
   }, true);
   assert.match(warning, /Places .*HTTP 403.*Access denied/);
-  assert.match(warning, /Both drives have valid planning projections/);
+  assert.match(warning, /Both drives have trip estimates/);
   assert.match(warning, /No retry scheduled for the optional name lookup/);
 });
 
@@ -2694,7 +2730,7 @@ test('referee expiry refreshes open details and leaves independent issues on hid
   page.detailId = 'match:05:referee';
   page.renderReview();
   assert.match(detail.innerHTML, /cause was not recorded/);
-  assert.match(detail.innerHTML, /regeneration window has closed/);
+  assert.match(detail.innerHTML, /three-hour limit after kickoff has passed/);
   assert.doesNotMatch(detail.innerHTML, /fresh attempt|Regenerate drives/);
 
   const match = {...legacy('17'), expired: false, last_attempt: '2026-12-17T08:30:00Z',
@@ -2712,7 +2748,7 @@ test('referee expiry refreshes open details and leaves independent issues on hid
   assert.doesNotMatch(list.innerHTML, /Synthetic match 17/);
   assert.match(detail.innerHTML, /Return .*Routes .*HTTP 503.*Service unavailable/);
   assert.ok(detail.innerHTML.includes(page.eventTime(match.last_attempt)));
-  assert.match(detail.innerHTML, /previous planning projection is retained/);
+  assert.match(detail.innerHTML, /plan still uses the previous trip estimate/);
   assert.doesNotMatch(detail.innerHTML, /Try again|Next retry|Regenerate drives/);
 
   info.notices.push({kind: 'match_changed', trip: '17', key: 'change'});
@@ -2726,7 +2762,7 @@ test('referee expiry refreshes open details and leaves independent issues on hid
   assert.match(list.innerHTML, /Match updated/);
   assert.match(detail.innerHTML, /Dismiss/);
   assert.match(detail.innerHTML, /HTTP 503/);
-  assert.doesNotMatch(detail.innerHTML, /Route unresolved|Try again/);
+  assert.doesNotMatch(detail.innerHTML, /Couldn’t calculate the route|Try again/);
 });
 
 test('ESS strategy changes bridge the archive cache without extending expiry or changing the future', () => {
@@ -2745,7 +2781,7 @@ test('ESS strategy changes bridge the archive cache without extending expiry or 
   const body = essDetail(state, {}, segments[1]);
   assert.match(body, /Controller intent.*charging pause.*Peak preparation.*Economic charging/s);
   assert.doesNotMatch(body, /meter|recorded charge|confirmed/i);
-  assert.match(essDetail(state, {}, segments[3]), /incomplete or missing/);
+  assert.match(essDetail(state, {}, segments[3]), /Battery strategy unavailable/);
   assert.match(essLane(segments, 'UTC', String), /aria-label="Peak protection/);
 });
 

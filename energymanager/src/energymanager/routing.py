@@ -97,7 +97,7 @@ def route_leg(document: dict[str, Any]) -> RouteLeg:
     if routes == []:
         raise RoutingUnavailable("Google Routes found no route", code="no_route")
     if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
-        raise RoutingUnavailable("Google Routes did not return one usable route", code="invalid_response")
+        raise RoutingUnavailable("Google Maps couldn’t find a usable route", code="invalid_response")
     distance, duration = routes[0].get("distanceMeters"), routes[0].get("duration")
     if (
         type(distance) is not int
@@ -197,4 +197,4 @@ class GoogleRoutesClient:
         except aiohttp.ClientError as exc:
             raise RoutingUnavailable("Google Routes connection failed", code="connection") from exc
         except ValueError as exc:
-            raise RoutingUnavailable("Google Routes returned invalid JSON", code="invalid_response") from exc
+            raise RoutingUnavailable("Couldn’t read the reply from Google Maps", code="invalid_response") from exc

@@ -1,6 +1,6 @@
 import {previousPlanStatus} from './planning-activity.js';
 import {localDateTime, localInstant, localStamp, parseDayFirst, validLocal} from './date-time.js';
-import {notificationStatus, powerText} from './display.js';
+import {notificationStatus, userMessage} from './display.js';
 
 const duration = seconds => Number.isFinite(seconds) ? ` · ${seconds.toFixed(1)} s` : '';
 
@@ -40,7 +40,7 @@ export function coverageWarnings(coverage, dataset) {
   if (dataset && coverage.selected_records === 0) warnings.add('No records in this period. Choose another period.');
   const decisions = omissions.corrupt_sensitive_or_unsupported_decision;
   if (decisions) warnings.add(decisions === 1 ? '1 decision was omitted.' : `${decisions} decisions were omitted.`);
-  if (omissions.unresolved_predecessor) warnings.add('A referenced earlier decision is unavailable.');
+  if (omissions.unresolved_predecessor) warnings.add('An earlier decision is missing from this export.');
   if (omissions.accepted_baseline_unavailable || (boundary.applicable && !boundary.accepted_decision_included)) {
     warnings.add('The accepted schedule before the start is unavailable.');
   }
@@ -238,8 +238,9 @@ export class DiagnosticsPage {
     this.$('failure').hidden = !issue;
     if (issue) {
       this.$('failed-at').textContent = localStamp(issue.last_at || issue.first_at, this.zone) + ' · Update failed';
-      const cause = incident?.reason === issue.reason ? incident.text || issue.reason : issue.reason;
-      this.$('reason').textContent = powerText(cause) + ' · ' + previousPlanStatus(state) +
+      const cause = userMessage(issue.reason, 'Check the calculation details.');
+      const retry = incident?.reason === issue.reason ? incident.text : '';
+      this.$('reason').textContent = [cause, retry, previousPlanStatus(state)].filter(Boolean).join(' · ') +
         (incident?.first_at && incident.first_at !== issue.last_at ? ' · Since ' + localStamp(incident.first_at, this.zone) : '') +
         (incident?.notification ? ' · ' + notificationStatus(incident.notification) : '');
       this.$('attempt').hidden = !issue.decision_id;
@@ -280,7 +281,7 @@ export class DiagnosticsPage {
         label.textContent = calculationLabel(row, this.currentId);
         this.labels.set(label, row);
         item.querySelector('small').textContent = stamp + duration(row.seconds);
-        item.querySelector('span').textContent = powerText(row.reason || row.status);
+        item.querySelector('span').textContent = userMessage(row.reason || row.status, 'See the calculation report.');
         link.href = this.decisionUrl(row.id);
         link.setAttribute('aria-label', `Download ${row.disposition} JSON, ${stamp}`);
         const summary = item.querySelector('button');
@@ -289,7 +290,7 @@ export class DiagnosticsPage {
           this.$('record').hidden = false;
           this.$('outcome').textContent = calculationLabel(row, this.currentId);
           this.labels.set(this.$('outcome'), row);
-          this.$('result').textContent = powerText(row.reason || row.status);
+          this.$('result').textContent = userMessage(row.reason || row.status, 'See the calculation report.');
           this.$('recorded').textContent = 'Recorded ' + stamp + duration(row.seconds);
           this.$('identity').textContent = 'Record ID · ' + row.id;
           this.$('archive').href = link.href;
@@ -326,7 +327,7 @@ export class DiagnosticsPage {
         this.setRange();
       }
     } catch (error) {
-      this.$('inventory').textContent = 'Could not load available dates. You can still enter a period.';
+      this.$('inventory').textContent = 'Available dates couldn’t load. Enter a period manually.';
     }
   }
 
@@ -434,7 +435,7 @@ export class DiagnosticsPage {
       if (job.packed_bytes) progress.push(job.packed_bytes.toLocaleString() + ' bytes processed');
     }
     const status = this.$('status');
-    const text = job && !ready ? [job.stage, ...progress].join(' · ') : '';
+    const text = job && !ready ? [job.state === 'failed' ? userMessage(job.stage, 'Export failed. Check Diagnostics.') : job.stage, ...progress].join(' · ') : '';
     if (status.textContent !== text) status.textContent = text;
     status.className = job?.state === 'failed' ? 'error' : '';
     this.$('check').disabled = !!running;

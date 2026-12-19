@@ -148,7 +148,8 @@ async def test_failed_retry_stops_and_notifies_once_with_retryable_delivery(tmp_
     assert len([call for call in ha.calls if call[0] == "notify"]) == 2
     assert len([call for call in ha.calls if call[0] == "button"]) == 1
     message = [call[2]["message"] for call in ha.calls if call[0] == "notify"][-1]
-    assert "13:02:01 CET" in message and manager.current["id"] in message
+    assert "13:02:01" in message and "CET" not in message and manager.current["id"] not in message
+    assert "Open the EV tab" in message and "five-minute report" in message
     app.store.close()
 
 

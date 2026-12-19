@@ -2,7 +2,7 @@ import {
   localDateTime,
   localInstants
 } from './date-time.js';
-import {journeyEnergyKwh, powerText} from './display.js';
+import {journeyEnergyKwh, userMessage} from './display.js';
 import {evControlActivityModel, evStatusMarkup} from './ev-status.js';
 import {hasTextSelection} from './text-selection.js';
 import {ManualSoC} from './manual-soc.js';
@@ -129,7 +129,7 @@ export function evSchedule(state) {
 }
 
 function goalStatus(goal, progressUsable) {
-  if (goal.status === 'reference_required') return 'Manual reference covers another goal';
+  if (goal.status === 'reference_required') return 'Manual SoC applies to a different goal';
   if (goal.status === 'unknown') return 'Return SoC unknown';
   if (goal.status === 'progress_unavailable') return progressUsable ? 'Awaiting recalculation' : 'Progress unavailable';
   if (goal.shortfall_kwh > 0.001) return `${number(goal.shortfall_kwh)} kWh shortfall`;
@@ -319,7 +319,7 @@ export class EVSchedulePage {
     this.root.innerHTML = `
       <article class="card ev-status" id="ev-live-status">${evStatusMarkup(state, this)}</article>
       <p class="ev-message error" role="alert">${esc(this.error || '')}</p>
-      <p class="status-line" role="status">${schedule.current ? 'Charging and deadline outcomes are forecasts from the accepted plan.' : 'Charging and deadline outcomes will appear after a current plan is accepted. Drives and requirements remain visible.'}${state.error ? ` <span class="error">${esc(powerText(state.error))}</span>` : ''}</p>
+      <p class="status-line" role="status">${schedule.current ? 'Charging times and results are estimates.' : 'Waiting for a plan. Trips and goals are still shown.'}${state.error ? ` <span class="error">${esc(userMessage(state.error))}</span>` : ''}</p>
       <div class="ev-layout"><article class="card ev-calendar"><div class="card-heading"><div><h2>Seven-day calendar</h2><p class="subtle">Expected away · planned charging · minimum SoC / ↗ departure</p></div><button data-ev-today="true">Today</button></div>
       <div class="ev-calendar-scroll" tabindex="0" aria-label="Seven-day EV calendar; scroll horizontally for all hours"><div class="ev-calendar-days">${calendar}</div></div>
       <p class="subtle">Only the next 168 hours are shown. Away periods come from scheduled drives. An unknown return stays away; no routine driving or charging away is assumed.</p></article>

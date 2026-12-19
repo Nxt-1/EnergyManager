@@ -29,7 +29,7 @@ def public_https(value: str) -> str:
         raise ValueError("Supply the exact public HTTPS URL without spaces or control characters")
     parts = urlsplit(value)
     if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.fragment:
-        raise ValueError("Supply the exact public HTTPS URL from your proxy configuration")
+        raise ValueError("Enter the exact public HTTPS URL from the proxy settings")
     return value
 
 
@@ -134,7 +134,7 @@ class CalendarOAuth:
                 or not secrets.compare_digest(state, pending.get("state", ""))
                 or instant(pending.get("expires", "1970-01-01T00:00:00+00:00")) <= datetime.now(UTC)
             ):
-                raise ValueError("Authorization expired or state does not match; start again")
+                raise ValueError("Authorization expired or changed. Connect Google Calendar again.")
             self.data.pop("pending", None)
             self.save()  # One-time valid state, including denied callbacks.
             if not code:

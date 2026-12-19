@@ -40,7 +40,9 @@ async def test_rejected_plan_retries_once_then_escalates_without_inventing_permi
     issue = app.state()["issues"][0]
     assert issue["state"] == "attention_required" and issue["notification"] == "delivered"
     assert len(phone.calls) == 1
-    assert "after an automatic retry" in phone.calls[0][2]["message"]
+    notice = phone.calls[0][2]["message"]
+    assert "after an automatic retry" in notice and "Open Diagnostics" in notice
+    assert "Decisions needing attention" not in notice and "No higher peak" in notice
     app.revision += 1  # Ordinary measurement progress must not reset the retry budget.
     await app.reject_plan({"id": "candidate-three"}, ["Unapproved EV peak SYNTHETIC changed quarter"])
     assert len(phone.calls) == 1  # Changing solver IDs/quarters do not spam this incident.
@@ -86,9 +88,13 @@ async def test_real_permission_proposals_get_materially_deduplicated_phone_notic
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
     app.now=lambda: app.observation.at
     for limit in (6.1,6.1,6.4):
-        offer=dict(id=str(limit),members=["ev"],state="review",limit_kw=limit,expiry=app.snapshot.intervals[-1].end.isoformat())
+        offer = dict(id=str(limit), members=["ev", "appliance/run"], state="review", limit_kw=limit,
+                     expiry=app.snapshot.intervals[-1].end.isoformat(), caps=[[app.now().isoformat(), 1.125]])
         await app.publish_choices(app.snapshot,dict(proposal=offer,id=str(limit)))
-    assert len(phone.calls)==2 and "6100 W" in phone.calls[0][2]["message"]
+    assert len(phone.calls) == 2
+    notice = phone.calls[0][2]["message"]
+    assert "6100 W for EV and dishwasher" in notice and "4500 W" in notice
+    assert "Open Diagnostics" in notice and "+00:00" not in notice and "appliance/run" not in notice
     store.close()
 
 

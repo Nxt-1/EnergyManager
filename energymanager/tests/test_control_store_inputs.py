@@ -23,7 +23,7 @@ def test_snapshot_round_trip_and_goal_revision(tmp_path):
             "target_soc_percent": 70,
         }
     )
-    with pytest.raises(ValueError,match="Obsolete"):
+    with pytest.raises(ValueError,match="option has expired or changed"):
         app.approve(goal.id,"granted",7,goal.revision)
     app.requested.clear()
     app.changed("forecast")

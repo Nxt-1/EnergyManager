@@ -198,9 +198,9 @@ class BoschDishwasher:
         if command["action"] == "start":
             confirmed = confirmed and self.value("active_program") == command["program"]
         if confirmed:
-            command = {**command, "outcome": "confirmed", "message": "Confirmed by appliance feedback"}
+            command = {**command, "outcome": "confirmed", "message": "Confirmed by dishwasher"}
         elif command["outcome"] == "pending" and (self.app.now() - instant(command["at"])).total_seconds() >= 30:
-            command = {**command, "outcome": "unconfirmed", "message": "No confirming feedback within 30 seconds; check the appliance"}
+            command = {**command, "outcome": "unconfirmed", "message": "No reply after 30 seconds. Check the dishwasher."}
         else:
             return
         self.save_command(command)
@@ -229,17 +229,17 @@ class BoschDishwasher:
             if self.value("remote_control") != "on":
                 raise ValueError("Remote control permission is unavailable or off")
             if self.last_command and self.last_command["outcome"] == "pending":
-                raise ValueError("Await appliance feedback before another command")
+                raise ValueError("Wait for the dishwasher to confirm the last change")
             operation = self.value("operation")
             key, expected, service, domain = "", "", "", ""
             data: dict[str, Any] = {}
             if action == "power_on":
                 if self.value("power") != "off":
-                    raise ValueError("Power on requires confirmed off feedback")
+                    raise ValueError("Wait for the dishwasher to report that it’s off")
                 key, expected, domain, service = "power", "on", "switch", "turn_on"
             else:
                 if operation not in IDLE or self.value("power") != "on":
-                    raise ValueError("Appliance must be powered on and idle; delayed/running/unknown states are blocked")
+                    raise ValueError("Check that the dishwasher is on, idle and has no delayed start")
                 if action in ("select", "start"):
                     program = body.get("program")
                     options = self.readings.get("selected_program", {}).get("options", [])
@@ -250,11 +250,11 @@ class BoschDishwasher:
                     data["option"] = program
                     if action == "start":
                         if self.readings.get("meter", {}).get("power_w") is None:
-                            raise ValueError("Start now and record requires an available dedicated W/kW measurement")
+                            raise ValueError("Check the dishwasher power sensor (W or kW) before recording")
                         if self.value("selected_program") != program:
-                            raise ValueError("Select the program and wait for its feedback before starting")
+                            raise ValueError("Select a program and wait for the dishwasher to confirm")
                         if self.value("door") not in ("off", "closed") or self.value("remote_start") != "on":
-                            raise ValueError("Start requires a confirmed closed door and remote start permission")
+                            raise ValueError("Check that the door is closed and remote start is enabled")
                         delay = self.value("delay")
                         try:
                             seconds = float(delay) if delay is not None else -1
@@ -262,7 +262,7 @@ class BoschDishwasher:
                             seconds = -1
                         number(seconds, "Native delay seconds", 0, 86400)
                         if seconds != 0 or self.readings["delay"].get("unit") not in ("s", "seconds"):
-                            raise ValueError("Clear the native delay at the appliance; Start now requires a confirmed zero-second delay")
+                            raise ValueError("Turn off delayed start on the dishwasher")
                         if program not in self.readings.get("active_program", {}).get("options", []):
                             raise ValueError("Program is not available on the HA active-program start control")
                         key, expected = "active_program", program
@@ -288,13 +288,13 @@ class BoschDishwasher:
             command = {"action": action, "at": self.app.now().isoformat(), "program": body.get("program"),
                        "feedback": "operation" if action == "start" else key,
                        "expected": "run" if action == "start" else expected,
-                       "outcome": "pending", "message": "Submitted to HA; awaiting appliance feedback"}
+                       "outcome": "pending", "message": "Waiting for the dishwasher to confirm"}
             self.save_command(command)  # Durable before sending; never replay a request on restart.
             ha = self.app.ha
             assert ha is not None
             try:
                 await ha.service(domain, service, {"entity_id": entity, **data})
             except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
-                self.save_command({**command, "outcome": "failed", "message": "Command failed or outcome unknown; check the appliance"})
-                raise ValueError("Bosch command failed or its outcome is unknown; check the appliance") from exc
+                self.save_command({**command, "outcome": "failed", "message": "Change unconfirmed. Check the dishwasher before trying again."})
+                raise ValueError("Change unconfirmed. Check the dishwasher before trying again.") from exc
             return self.state()

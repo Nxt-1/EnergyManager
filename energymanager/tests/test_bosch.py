@@ -165,7 +165,7 @@ async def test_selection_is_not_start_and_start_waits_for_actual_run(bosch):
     await bosch.command({"command": "start", "program": ECO})
     assert bosch.app.ha.calls[-1][2]["entity_id"] == bosch.config["active_program"]
     assert bosch.profiles.library()["recordings"] == []
-    with pytest.raises(ValueError, match="Await"):
+    with pytest.raises(ValueError, match="Wait for the dishwasher to confirm"):
         await bosch.command({"command": "start", "program": ECO})
     await tick(bosch, 5)
     assert bosch.last_command["outcome"] == "confirmed"
@@ -219,7 +219,7 @@ async def test_failed_service_is_visible_and_never_replayed_on_restart(bosch):
     async def fail(*args):
         raise RuntimeError("SYNTHETIC transport failure")
     bosch.app.ha.service = fail
-    with pytest.raises(ValueError, match="unknown"):
+    with pytest.raises(ValueError, match="Change unconfirmed"):
         await bosch.command({"command": "start", "program": ECO})
     restored = ApplianceProfiles(bosch.app)
     assert restored.bosch.last_command["outcome"] == "failed"
@@ -329,7 +329,7 @@ async def test_deleting_a_retrimmed_capture_removes_its_single_physical_recordin
 @pytest.mark.asyncio
 async def test_missing_meter_blocks_start_and_late_feedback_resolves_unconfirmed_command(bosch):
     bosch.app.ha.rows["sensor.synthetic_refoss"]["state"] = "unavailable"
-    with pytest.raises(ValueError, match="measurement"):
+    with pytest.raises(ValueError, match="dishwasher power sensor"):
         await bosch.command({"command": "start", "program": ECO})
     assert bosch.app.ha.calls == []
     bosch.app.ha.rows["sensor.synthetic_refoss"]["state"] = "0"

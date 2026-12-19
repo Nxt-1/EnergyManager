@@ -1,3 +1,9 @@
+## 6.0.18 - Clearer messages and notifications
+
+- EV and Diagnostics explain why charging paused and which reading to check. The EV tab combines repeated stop messages. Manual SoC now distinguishes a missing goal from an invalid percentage.
+- Dashboard errors and phone alerts use shorter language. Pending decisions link back to Diagnostics by name, with local times. Technical details remain in diagnostic reports and copied connection errors.
+- Calendar updates, appliance commands and save failures distinguish a confirmed result from a missing reply.
+
 ## 6.0.17 - Keep planning during dishwasher recordings
 
 - When a dishwasher programme runs without a reviewed power profile, EV and battery planning continues. The household forecast can adapt to sustained measured demand. The dishwasher panel explains how the load is handled.

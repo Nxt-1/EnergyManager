@@ -138,7 +138,7 @@ class TripCalendar:
         )
         validate_drive(data)
         if data["mode"] == "routed" and data["origin"] == data["destination"] and data["timing"] != "fixed":
-            raise ValueError("For a same-endpoint round trip, supply fixed start and end times")
+            raise ValueError("This trip starts and ends at the same place. Enter departure and return times.")
         if data.get("rule") and (not original or data.get("scope") == "following"):
             rule = weekly_rule(data["rule"])
             series_id = data.get("series") or uuid4().hex
@@ -579,7 +579,7 @@ class TripCalendar:
             end = start + timedelta(seconds=route.duration_seconds)
         if end <= start:
             raise RoutingUnavailable(
-                "A drive needs a positive away period; enter fixed start and end", code="invalid_journey"
+                "Enter a return time after departure", code="invalid_journey"
             )
         city = drive.get("destination_city") or ("Home" if drive["destination"] == "Home" else "")
         warning = None

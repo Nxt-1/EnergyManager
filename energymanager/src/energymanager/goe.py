@@ -85,7 +85,7 @@ class GoEReadings:
             current, lower, upper = self.number("current"), float(attrs["min"]), float(attrs["max"])
             if (attrs.get("unit_of_measurement") != "A" or not all(math.isfinite(v) for v in (lower, upper))
                     or not 0 < lower <= current <= upper or current != int(current)):
-                raise ValueError("Invalid go-e current readback or limits")
+                raise ValueError("Check the go-e current reading and limits")
             heartbeat = self.number("heartbeat")
             if heartbeat < 0 or self.attributes("heartbeat").get("unit_of_measurement") != "s":
                 raise ValueError("Use go-e last Status change age in seconds; uptime in whole hours is unsuitable")
@@ -259,11 +259,11 @@ class GoEControl:
                     "blocking_reason": detail, "next_eligible_at": until.isoformat() if until else None}
 
         if not a.ev_enabled:
-            return activity("disabled", "EV hands-off", "Observation only; charging is externally controlled.")
+            return activity("disabled", "EV hands-off", "Monitoring only. Charging is controlled elsewhere.")
         if not a.enabled:
             return activity("disabled", "Automatic EV control off")
         if a.delivery_fault:
-            return activity("fault", "Stopped for attention", a.delivery_reason)
+            return activity("fault", "Charging stopped", a.delivery_reason)
         if observation.connected and (error := r.vehicle.fault(at)):
             return activity("fault", "Stopping for vehicle fault", error)
         if issue := r.issue(at):
@@ -271,26 +271,26 @@ class GoEControl:
         if error := r.error():
             return activity("fault", "Stopping for charger fault", error)
         if command is None or not -5 <= (at - command.at).total_seconds() <= r.maximum_age:
-            return activity("blocked", "Waiting for current controller request")
+            return activity("blocked", "Waiting for a charging instruction")
         pending_force = self.pending.get("force")
         if pending_force:
             starting = pending_force[0] == 2
             return activity("starting" if starting else "stopping",
                             "Confirming start" if starting else "Confirming stop",
-                            "Waiting for a newer charger readback; service acceptance is not confirmation.")
+                            "Waiting for the charger to confirm the change.")
         if (not command.current_a and not command.prepare_phase and self.phase_started is None
                 or not observation.connected):
             return activity("idle", "Stopped as requested", command.reason)
         if self.phase_started is not None:
             target = a.target_phase or command.phases
             if "phase" in self.pending:
-                return activity("settings", f"Selecting {target}-phase mode", "Waiting for charger readback.")
+                return activity("settings", f"Selecting {target}-phase mode", "Waiting for charger confirmation.")
             if a.awaiting_phase is not None:
                 return activity("settings", "Waiting for charger phase transition", "Waiting for device readiness.")
             if observation.ev_power_kw >= .1:
                 return activity("stopping", "Waiting for EV power to stop", "Charging must stop before changing phases.")
             ready = a.zero_since + timedelta(seconds=PHASE_STOP_SECONDS) if a.zero_since else None
-            return activity("stopping", "Preparing phase change", "Requires continuously confirmed stop and 6 A readback.",
+            return activity("stopping", "Preparing phase change", "Waiting for charging to stay stopped and the charger to confirm 6 A.",
                             until=ready, seconds=PHASE_STOP_SECONDS, timer="Confirmed stop")
         if self.stopping_since is not None:
             return activity("stopping", "Waiting for EV power to stop", "Confirming stopped power before the restart hold.")
@@ -302,7 +302,7 @@ class GoEControl:
             return activity("settling", "Settling before restart", "Charging is deliberately held off before starting.",
                             until=a.resume_after, seconds=RESTART_SETTLE_SECONDS, timer="Restart hold")
         if self.last_downward_at is not None and command.current_a < r.number("current"):
-            return activity("settings", "Reducing live current", "Each 1 A step needs readback and at least 5 seconds.",
+            return activity("settings", "Reducing live current", "Allow at least 5 seconds for the charger to confirm each 1 A step.",
                             until=self.last_downward_at + timedelta(seconds=CURRENT_STEP_SECONDS),
                             seconds=CURRENT_STEP_SECONDS, timer="Current ramp")
         if "current" in self.pending:

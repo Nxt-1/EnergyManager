@@ -340,14 +340,14 @@ class ApplianceProfiles:
         if machine not in self.programs() or program not in self.programs()[machine]:
             raise ValueError("Choose a supported appliance program")
         if self.app.demo or self.app.ha is None:
-            raise ValueError("Recording requires configured mode and a mapped HA power sensor")
+            raise ValueError("Select configured mode and a Home Assistant power sensor to record")
         if machine == "dishwasher" and self.bosch.enabled and not automatic:
             raise ValueError("Bosch captures actual runs automatically; no per-cycle arming is needed")
         settings = self.settings["machines"][machine]
         if not settings["entity_id"]:
             raise ValueError("Map this machine's power sensor first")
         if any(row["machine"] == machine for row in self._rows("status IN ('armed','recording')")):
-            raise ValueError("This machine already has an armed or running recording")
+            raise ValueError("A recording is already scheduled or running for this machine")
         notes = str(body.get("notes", "")).strip()
         if len(notes) > 500:
             raise ValueError("Recording notes must be at most 500 characters")
@@ -470,12 +470,12 @@ class ApplianceProfiles:
 
     def _review_summary(self, recording: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
         if body.get("reviewed") is not True:
-            raise ValueError("Explicit review confirmation is required")
+            raise ValueError("Confirm that the selection contains a complete cycle")
         if type(body.get("revision")) is not int or body["revision"] != self.settings["revision"]:
             raise ValueError("Profiles changed in another view; reload before saving")
         summary = self.preview(recording["id"], body)
         if not summary["complete"]:
-            raise ValueError("Recording contains missing measurements; trim to complete coverage or record again")
+            raise ValueError("Some readings are missing. Trim gaps from the ends or record the cycle again.")
         if recording["interrupted"]:
             raise ValueError("Recording was interrupted; record a complete cycle before selecting a profile")
         return summary

@@ -68,7 +68,7 @@ class EVFaults:
         if self.current and self.current["status"] not in CLOSED:
             if self.current["status"] == "verifying":
                 self.current["recovery_charger"] = self.actuator.charger.view(command.at) if self.actuator.charger else None
-                self.unresolved(self.actuator.delivery_reason + "; charging recovery failed")
+                self.unresolved(self.actuator.delivery_reason.rstrip(".") + ". Charging recovery failed")
             return
         self.current = {"id": uuid4().hex, "started_at": since.isoformat(),
                         "detected_at": command.at.isoformat(), "status": "pending",
@@ -107,10 +107,10 @@ class EVFaults:
                 await self.step()
             except StorageUnavailable as exc:
                 self.app.error = str(exc)
-            except (RuntimeError, OSError, ValueError, aiohttp.ClientError, TimeoutError) as exc:
+            except (RuntimeError, OSError, ValueError, aiohttp.ClientError, TimeoutError):
                 if self.current and self.current["status"] not in CLOSED:
                     try:
-                        self.unresolved(f"Recovery could not complete ({type(exc).__name__})")
+                        self.unresolved("Charging recovery failed. Check the charger connection")
                     except StorageUnavailable as storage_error:
                         self.app.error = str(storage_error)
             await asyncio.sleep(1)
@@ -209,12 +209,12 @@ class EVFaults:
             else:
                 self.power_since = None
             if not self.actuator.enabled or at >= instant(incident["verification_started_at"]) + timedelta(minutes=5):
-                self.unresolved("Charging recovery could not be verified; EV remains stopped")
+                self.unresolved("Charging restart unconfirmed. Check the charger")
         if incident["status"] == "unresolved" and (self.next_notification is None or at >= self.next_notification):
             self.next_notification = at + timedelta(seconds=60)
             detected = instant(incident["detected_at"]).astimezone(ZoneInfo(self.app.policy.timezone))
-            message = (f"EV charging stopped. Fault detected {detected:%d %b %H:%M:%S %Z}. {incident['reason']}. "
-                       f"Incident {incident['id']}; open EnergyManager for the five-minute diagnostic report.")
+            message = (f"EV charging stopped. Fault detected {detected:%d %b %H:%M:%S}. {incident['reason'].rstrip('.')}. "
+                       "Open the EV tab for the five-minute report.")
             delivered = await self.app.notifications.inform("ev-delivery:" + incident["id"],
                 {"kind": "ev_delivery_fault", "message": message, "incident_id": incident["id"]})
             notification = ("delivered" if delivered else "retrying") if self.app.notifications.target else "phone not configured"

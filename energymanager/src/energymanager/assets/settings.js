@@ -103,7 +103,7 @@ class EntityPicker extends HTMLElement {
       this.list.append(row);
     }
     if (!matches.length) this.list.append(element('div', 'entity-empty',
-      'No matching entities. You can enter an entity ID directly.'));
+      'No match. Enter an entity ID directly.'));
     if (matches.length > 40) this.list.append(element('div', 'entity-empty',
       `${matches.length} matches · type more to narrow the list`));
     this.list.hidden = false;
@@ -211,7 +211,7 @@ export class SettingsPage {
           control.field.kind === 'notification' ? this.notificationTargets : this.entities);
       }
     } catch (error) {
-      this.entityStatus.textContent = `${error.message} Current mappings are kept; you can still edit settings.`;
+      this.entityStatus.textContent = `${error.message} Existing mappings kept. Settings can still be edited.`;
     } finally {
       this.validateFields();
       this.entityButton.disabled = false;
@@ -224,7 +224,7 @@ export class SettingsPage {
     const heading = element('div', 'page-heading');
     const title = element('div');
     title.append(element('p', 'muted',
-      'Choose your entities and installation settings. Your configuration stays with the app across updates.'));
+      'Settings are kept across updates.'));
     heading.append(title);
     this.container.append(heading);
     const info = element('div', 'notice');
@@ -331,7 +331,7 @@ export class SettingsPage {
     const reload = element('button', '', 'Reload saved settings');
     reload.type = 'button';
     reload.onclick = () => {
-      if (!this.dirty || window.confirm('Discard your unsaved settings edits?')) this.load();
+      if (!this.dirty || window.confirm('Discard unsaved changes?')) this.load();
     };
     this.saveButton = element('button', 'primary', 'Save settings');
     this.saveButton.type = 'submit';
@@ -372,7 +372,12 @@ export class SettingsPage {
         else if (match && field.units.length && match.unit && !field.units.includes(match.unit))
           message = 'Incompatible unit';
       } else if (field.required && control.value.trim() === '') message = 'Required';
-      else if (control.validity && !control.validity.valid) message = 'Check this value';
+      else if (control.validity && !control.validity.valid) {
+        if (control.validity.rangeUnderflow) message = `Enter at least ${control.min}.`;
+        else if (control.validity.rangeOverflow) message = `Enter at most ${control.max}.`;
+        else if (control.validity.stepMismatch && field.kind === 'integer') message = 'Enter a whole number.';
+        else message = control.validationMessage || 'Check this value.';
+      }
       const wrapper = control.closest('.setting-field');
       wrapper.classList.toggle('field-missing', !!message);
       wrapper.querySelector('.field-error').textContent = message;

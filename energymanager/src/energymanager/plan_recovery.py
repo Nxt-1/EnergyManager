@@ -99,30 +99,30 @@ class PlanRecovery:
         assert self.plan is not None
         context = self.plan.get("execution_context", {})
         if not isinstance(context, dict) or context.get("format") != self.FORMAT:
-            raise ValueError("Saved plan predates compatible startup recovery metadata")
+            raise ValueError("This saved plan is too old to restore. A new calculation is needed.")
         if context.get("configuration") != self.configuration_identity():
             raise ValueError("Active installation settings differ from the saved plan")
         if context.get("requirements") != self.requirements_identity():
             raise ValueError("Goals or permissions differ from the saved plan")
         payload = {key: value for key, value in self.plan.items() if key != "execution_context"}
         if context.get("result_digest") != self.digest(payload):
-            raise ValueError("Saved plan execution checksum mismatch")
+            raise ValueError("Couldn’t verify the saved plan. A new calculation is needed.")
         decision = self.archive_decision if self.archive_task else self.app.store.decision(self.plan["id"])
         if not decision or decision["disposition"] != "accepted" or decision["result"] != self.plan:
             raise ValueError("Saved plan does not match its accepted archive")
         if not self.plan.get("valid") or not self.plan.get("admission", {}).get("passed"):
-            raise ValueError("Saved plan lacks successful calculation and admission evidence")
+            raise ValueError("The saved plan has no record of approval for use")
         if self.plan.get("input_digest") != decision["digest"]:
-            raise ValueError("Saved plan does not match its original input snapshot")
+            raise ValueError("The saved plan doesn’t match the original readings")
         original = Snapshot.from_dict(decision["snapshot"])
         source = Snapshot.from_dict(self.plan["effective_snapshot"]) if self.plan.get("effective_snapshot") else original
         check_execution_context(original, source, self.plan)
         if source.execution is None:
-            raise ValueError("Saved plan lacks the current EV execution protocol. A fresh plan is required.")
+            raise ValueError("The saved EV plan is incompatible. A new calculation is needed.")
         activation=self.plan.get("activation") or {}
         if not (activation.get("candidate_id") and activation.get("request_id")==self.plan["request_id"]
                 and activation.get("authorized_at")==self.plan["admission"]["at"]):
-            raise ValueError("Missing V6 activation authority")
+            raise ValueError("The saved plan isn’t cleared for use")
         return source
 
     def attempt(self) -> bool:
@@ -137,21 +137,21 @@ class PlanRecovery:
         at, o = app.now(), app.observation
         if (o.quality != "measured" or not -5 <= (at - o.at).total_seconds() <= app.policy.measurement_max_age_seconds
                 or not o.ev_phase_known or not o.ev_state_known):
-            self.reason = "Waiting for fresh usable measurements and known EV state"
+            self.reason = "Waiting for updated readings and EV status"
             return False
         if not isinstance(app.actuator, GuardedActuator) or not app.actuator.enabled:
-            self.reason = "Waiting for the persisted hardware-control request to resume"
+            self.reason = "Waiting for hardware control to resume"
             return False
         charger = app.actuator.charger
         if charger is None or charger.issue(at):
-            self.reason = "Waiting for fresh validated charger readbacks"
+            self.reason = "Waiting for an update from the charger"
             return False
         if app.actuator.delivery_fault or charger.error() or charger.vehicle.fault(at):
             self.cancel("EV fault or recovery requires attention before resuming")
             return False
         bosch = app.appliance_profiles.bosch
         if bosch.enabled and not app.appliance_runs.reconciled:
-            self.reason = "Waiting for fresh dishwasher feedback before restoring shared EV/ESS instructions"
+            self.reason = "Waiting for the dishwasher to report its status before restoring the plan"
             return False
         try:
             source = self.source or self.load()
@@ -164,11 +164,11 @@ class PlanRecovery:
                 raise ValueError("Installation settings changed during startup")
             if (source.capabilities != app.snapshot.capabilities
                     or replace(source.policy, control_enabled=False) != replace(app.policy, control_enabled=False)):
-                raise ValueError("Capabilities or policy differ from the saved calculation")
+                raise ValueError("Device limits or settings changed since the last calculation")
             if (o.connected != source.observation.connected or o.ev_state_known != source.observation.ev_state_known):
                 raise ValueError("EV connection or state availability changed since calculation")
             if (at - source.forecast_at).total_seconds() > app.policy.forecast_max_age_seconds:
-                raise ValueError("Saved planning forecast is stale")
+                raise ValueError("The saved forecast is out of date")
             if at < source.intervals[0].start or at >= source.intervals[-1].end:
                 raise ValueError("Saved schedule does not cover the current time")
             if any(i.start < at and (i.withdrawal_kwh > 0 or not i.available) for i in source.intervals):
@@ -180,9 +180,9 @@ class PlanRecovery:
                 if (current_appliance or {}).get(key) != (previous_appliance or {}).get(key):
                     raise ValueError("Dishwasher execution or profile changed; a new shared plan is required")
             if self.plan.get("grants"):
-                raise ValueError("Conditional service requires fresh residual certification")
+                raise ValueError("The remaining work needs a new check before the plan can resume")
             if ((o.ev_progress or {}).get("manual") or {}).get("id") != ((source.observation.ev_progress or {}).get("manual") or {}).get("id"):
-                raise ValueError("Manual reference changed")
+                raise ValueError("Manual SoC changed")
             # Restore runtime context, never the archived calculation or its original flows.
             runtime = replace(source, observation=o, revision=app.revision, policy=app.policy)
         except StorageUnavailable as exc:

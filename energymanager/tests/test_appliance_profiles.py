@@ -142,7 +142,7 @@ def test_discard_and_inflight_sample_cannot_resurrect_recording(profiles):
 
 def test_review_and_revision_required_and_prior_cycles_remain_selectable(profiles):
     first = complete_cycle(profiles)
-    with pytest.raises(ValueError, match="review confirmation"):
+    with pytest.raises(ValueError, match="Confirm that the selection contains a complete cycle"):
         profiles.accept(first, {"revision": 2})
     with pytest.raises(ValueError, match="another view"):
         profiles.accept(first, {"revision": 1, "reviewed": True})
@@ -449,7 +449,7 @@ def test_saved_retrim_keeps_review_revision_and_complete_coverage_guards(profile
     original = short_saved_cycle(profiles, 1000, 10)
     before = profiles.detail(original)
     revision = profiles.settings["revision"]
-    for body, reason in (({"revision": revision}, "review confirmation"),
+    for body, reason in (({"revision": revision}, "Confirm that the selection contains a complete cycle"),
                          ({"revision": revision - 1, "reviewed": True}, "another view"),
                          ({"revision": revision, "reviewed": True, "start_seconds": 8, "end_seconds": 2}, "after")):
         with pytest.raises(ValueError, match=reason):

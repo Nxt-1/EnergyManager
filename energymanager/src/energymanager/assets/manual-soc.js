@@ -122,15 +122,20 @@ export class ManualSoC {
       this.dirty = false;
       this.failed = false;
       this.open = false;
-      this.error = 'EV feedback or goal changed. Review current values and enter again.';
+      this.error = 'EV SoC or goal changed. Check both and enter the SoC again.';
       this.editState = null;
       this.redraw();
       return;
     }
     const value = this.value.trim() === '' ? NaN : Number(this.value);
     const goal = manualConfirmationGoal(state, value);
-    if (!Number.isFinite(value) || value < 0 || value > 100 || !goal) {
-      this.error = 'Enter the actual current SoC between 0 and 100%.';
+    if (!Number.isFinite(value) || value < 0 || value > 100) {
+      this.error = 'Enter the current SoC from 0 to 100%.';
+      this.sync();
+      return;
+    }
+    if (!goal) {
+      this.error = 'Add a charging goal before using Manual SoC.';
       this.sync();
       return;
     }

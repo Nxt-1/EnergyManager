@@ -281,7 +281,7 @@ class ConfigurationFile:
         with self.lock:
             original = self.path.read_bytes()
             if sha256(original).hexdigest() != revision:
-                raise ConfigurationConflict("Settings changed elsewhere. Reload before saving your edits.")
+                raise ConfigurationConflict("Settings changed elsewhere. Reload before saving changes.")
             document = json.loads(original)
             if not isinstance(document, dict):
                 raise ValueError("The configuration must be a JSON object")
@@ -321,7 +321,7 @@ class ConfigurationFile:
                     os.fsync(output.fileno())
                 os.chmod(temporary_path, permissions)
                 if self.path.read_bytes() != original:
-                    raise ConfigurationConflict("Settings changed elsewhere. Reload before saving your edits.")
+                    raise ConfigurationConflict("Settings changed elsewhere. Reload before saving changes.")
                 with backup.open("xb") as output_backup:
                     output_backup.write(original)
                 os.chmod(backup, permissions)

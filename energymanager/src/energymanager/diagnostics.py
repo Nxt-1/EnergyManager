@@ -385,7 +385,7 @@ class Diagnostics:
         if kind == 'dataset':
             start, end = timestamp(body.get('start')), timestamp(body.get('end'))
             if start is None or end is None or start >= end:
-                raise ValueError('Select a valid start before end, including UTC offsets')
+                raise ValueError('Choose a start time before the end time')
         with self.lock:
             if self.future and not self.future.done():
                 return self.status()  # Retries cannot start a competing job.
@@ -426,7 +426,7 @@ class Diagnostics:
                     shutil.rmtree(self.root / identity)
                     del self.artifacts[identity]
                     if self.job and self.job.get('id') == identity:
-                        self.job.update(state='expired', stage='Artifact expired; prepare again')
+                        self.job.update(state='expired', stage='This download has expired. Prepare a new export.')
 
     def action(self, identity: str, action: str) -> dict[str, Any]:
         with self.lock:
@@ -449,9 +449,9 @@ class Diagnostics:
         with self.lock:
             artifact = self.artifacts.get(identity)
             if not artifact:
-                raise ValueError('Artifact is unavailable; prepare again')
+                raise ValueError('Download unavailable. Prepare a new export.')
             if time.time() >= artifact['expires_epoch']:
-                raise ValueError('Artifact expired; prepare again')
+                raise ValueError('This download has expired. Prepare a new export.')
             name = {'coverage': 'coverage.json', 'dataset': 'dataset.zip'}.get(member)
             if not name or member == 'dataset' and artifact['kind'] != 'dataset':
                 raise ValueError('Unknown artifact')
@@ -533,7 +533,7 @@ class Diagnostics:
     @staticmethod
     def check_headroom(directory: Path, source_bytes: int) -> None:
         if shutil.disk_usage(directory).free < source_bytes * 3 + RESERVE_BYTES:
-            raise OSError('Not enough disk headroom for history export and 256 MiB reserve')
+            raise OSError('Not enough space for this export. Free up space and try again.')
 
     def configure_scan(self, db: sqlite3.Connection) -> None:
         db.row_factory = sqlite3.Row

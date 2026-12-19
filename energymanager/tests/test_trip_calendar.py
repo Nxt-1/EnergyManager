@@ -266,7 +266,7 @@ async def test_same_endpoint_manual_distance_and_snapshot_withdrawals_count_once
     await app.trips.refresh_routes()
     snapshot = app.build_snapshot()
     assert sum(interval.withdrawal_kwh for interval in snapshot.intervals) == pytest.approx(77 * 0.18)
-    with pytest.raises(ValueError, match="fixed start and end"):
+    with pytest.raises(ValueError, match="Enter departure and return times"):
         app.trips.upsert(drive(origin="Home", destination="Home", manual_km=77, timing="depart"))
 
 

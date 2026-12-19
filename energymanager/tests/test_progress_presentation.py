@@ -68,7 +68,11 @@ def test_failure_stall_and_true_return_have_different_source_causes_and_actions(
     progress.update(sample(75, connected=False), meter(75, 100), 'sensor.synthetic_eto', C, P, (trip,))
     returned = progress.update(sample(85), meter(85, 100), 'sensor.synthetic_eto', C, P, (trip,))
     warning = progress_warning(returned, returned.at, ())
-    assert warning['cause'] == 'post_trip' and 'post-trip vehicle SoC' in warning['action']
+    assert warning['cause'] == 'post_trip' and warning['paused']
+    assert warning['title'] == 'Waiting for updated EV SoC'
+    assert warning['action'] == 'Check the SoC sensor in Home Assistant.'
+    away = progress_warning(replace(returned, connected=False), returned.at, ())
+    assert 'when the car returns' in away['action']
     assert 'counter' not in warning['title'].lower()
     store.close()
 

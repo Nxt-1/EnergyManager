@@ -115,7 +115,7 @@ class ApplianceRuns:
             if not self.run:
                 raise ValueError("No queued request")
             if self.run["phase"] in ("running","starting"):
-                raise ValueError("A running cycle is uninterrupted; cancellation cannot stop it")
+                raise ValueError("Cancelling the request won’t stop a running cycle")
             self.saved["revision"] += 1
             self.run.update(phase="cancelled",planned_start=None,estimated_finish=None,plan_id=None,conflict=None)
             self.changed("dishwasher_cancelled")
@@ -147,7 +147,7 @@ class ApplianceRuns:
         except ValueError:
             zero = False
         if not zero or bosch.readings.get("delay",{}).get("unit") not in ("s","seconds"):
-            raise ValueError("Clear the native start delay before handing this run to EnergyManager")
+            raise ValueError("Turn off delayed start on the dishwasher")
 
     def context(self) -> dict[str,Any] | None:
         bosch = self.app.appliance_profiles.bosch
@@ -158,28 +158,28 @@ class ApplianceRuns:
         idle = self.saved["idle"]
         entity = bosch.profiles.settings["machines"]["dishwasher"]["entity_id"]
         if not idle or idle["entity"] != entity:
-            raise ValueError("No measured dishwasher idle/standby evidence is available")
+            raise ValueError("Waiting for an idle power reading from the dishwasher")
         run = self.active_run()
         if not run:
             if bosch.value("operation") not in ("ready","inactive","finished"):
-                raise ValueError("Dishwasher operation/remaining demand is unknown")
+                raise ValueError("Dishwasher status and remaining power use unknown")
             return {"id":None,"idle_w":idle["power_w"],"points":[]}
         if (run["phase"] == "attention" or run["phase"] == "queued" and not run.get("profile")) and bosch.value("operation") in ("ready","inactive","finished"):
             return {"id":None,"idle_w":idle["power_w"],"points":[]}
         if run["phase"] == "starting":
-            raise ValueError("Waiting for actual dishwasher execution feedback; demand timing remains unconfirmed")
+            raise ValueError("Waiting for the dishwasher to confirm the start")
         if run["phase"] == "attention":
-            raise ValueError(run.get("blocked") or "Dishwasher execution requires reconciliation")
+            raise ValueError(run.get("blocked") or "Check whether the dishwasher started")
         profile = run.get("profile")
         if not profile:
             if self.unprofiled_run():
                 return {"id": None, "idle_w": idle["power_w"], "points": [], "unprofiled_program": run["program"]}
-            raise ValueError("Dishwasher operation/remaining demand is unknown")
+            raise ValueError("Dishwasher status and remaining power use unknown")
         if run.get("timing_known") is False:
-            raise ValueError("Dishwasher was already running when observation began; elapsed phase is unknown")
+            raise ValueError("Dishwasher was already running. Start time unknown.")
         summary = profile["summary"]
         if run.get("started_at") and (self.app.now()-instant(run["started_at"])).total_seconds()>=summary["duration_seconds"]:
-            raise ValueError("Dishwasher is still running beyond its measured profile; remaining demand is unknown")
+            raise ValueError("Dishwasher running longer than expected. Remaining power use unknown.")
         return {"id":run["id"],"revision":run["revision"],"program":run["program"],"ready_at":run["ready_at"],
                 "deadline":run["deadline"],"asap":run["asap"],"approved_peak_kw":run.get("approved_peak_kw"),
                 "started_at":run.get("started_at"),"idle_w":idle["power_w"],"points":deepcopy(profile["points"]),
@@ -234,7 +234,7 @@ class ApplianceRuns:
                     run.update(phase="finished",blocked=None)
                     self.changed("dishwasher_completion_observed")
                 elif run["command_at"] and (now-instant(run["command_at"])).total_seconds()>=30:
-                    run.update(phase="attention",blocked="Start outcome unconfirmed. Check the appliance; cancel and create a new request to retry.")
+                    run.update(phase="attention",blocked="Start unconfirmed. Check the dishwasher. To retry, cancel this request and create a new one.")
                     self.persist()
             elif run and run["phase"] == "queued":
                 selected = bosch.value("selected_program")
@@ -308,7 +308,7 @@ class ApplianceRuns:
         observation = self.app.observation
         if (observation.quality != "measured" or not 0 <= (now-observation.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
                 or (now-instant(plan["forecast_at"])).total_seconds()>self.app.policy.forecast_max_age_seconds):
-            run["blocked"] = "Waiting for fresh validated inputs/forecast"
+            run["blocked"] = "Waiting for updated readings and forecast"
             return
         if now < instant(run["planned_start"]):
             return

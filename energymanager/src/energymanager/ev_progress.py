@@ -163,7 +163,7 @@ class EVProgress:
             energy = reported if s.get("unknown_return") else max(energy, reported)
         issue = None if usable else "EV paused: charging progress unavailable"
         if not usable and s.get("unknown_return"):
-            issue = "EV paused: vehicle energy needs reconciliation"
+            issue = "EV paused: waiting for updated SoC"
         elif not usable and s.get("counter_stalled"):
             issue = "EV paused: charging energy counter is not advancing"
         cause = (None if usable else "post_trip" if s.get("unknown_return") else
@@ -216,21 +216,33 @@ def progress_warning(observation: Observation, at: datetime, goals: tuple[Goal, 
     vehicle_cause = cause in ("post_trip", "vehicle_baseline", "vehicle_feedback", "manual_reference")
     source = vehicle_source if vehicle_cause else counter_source
     title, action = {
-        "counter_unmapped": ("EV progress sensor not selected", "Select go-e Total energy · eto in Measurements, save and restart."),
-        "counter_unavailable": ("EV charging progress unavailable", "Restore the selected total-energy sensor with declared Wh/kWh units, or a genuinely fresh vehicle SoC."),
-        "counter_stalled": ("EV energy counter is not advancing", "Check the selected total-energy sensor and its updates while charging; restore measured progress."),
-        "post_trip": ("Vehicle energy needs reconciliation", "Restore a changed post-trip vehicle SoC with a usable total-energy counter, or a genuinely fresh vehicle sample; reconnect the vehicle if it is still away."),
-        "vehicle_feedback": ("Vehicle feedback needs attention", "Restore a changed valid vehicle SoC, or confirm an actual current Manual SoC and the next goal in the EV tab."),
-        "manual_reference": ("Manual SoC needs a new reference", "Check the counter and confirm the actual current SoC and next goal in the EV tab."),
-        "vehicle_baseline": ("Vehicle energy baseline unavailable", "Restore a valid vehicle SoC to establish the total-energy reference."),
+        "counter_unmapped": ("EV energy sensor missing",
+                             "Select go-e Total energy · eto in Settings → Measurements, then save and restart EnergyManager."),
+        "counter_unavailable": ("EV energy reading unavailable",
+                                "Check the go-e Total energy sensor and its unit (Wh/kWh)."),
+        "counter_stalled": ("EV energy reading hasn’t changed",
+                            "Check that go-e Total energy updates while charging."),
+        "post_trip": ("Waiting for updated EV SoC",
+                      "Check the SoC sensor in Home Assistant." if observation.connected else
+                      "Check the connection and SoC sensor when the car returns."),
+        "vehicle_feedback": ("Waiting for updated EV SoC",
+                             "Check the SoC sensor." if progress.get("counter_issue") or progress.get("counter_stalled")
+                             else "Check the SoC sensor or enter the current SoC under Manual SoC on the EV tab."),
+        "manual_reference": ("Update Manual SoC", "Enter the current SoC for the next goal on the EV tab."),
+        "vehicle_baseline": ("Waiting for EV SoC", "Check the SoC sensor in Home Assistant."),
     }[cause]
+    manual_usable = bool(manual.get("enabled") and progress.get("usable") and progress.get("valid_until")
+                         and at <= instant(progress["valid_until"]))
+    if manual_usable:
+        title = "Waiting for updated EV SoC"
+        action = "Check the SoC sensor. Manual SoC only applies to the confirmed goal."
     affected = {goal.id: {"id": goal.id, "revision": goal.revision, "title": goal.title,
                           "deadline": goal.deadline.isoformat()}
                 for goal in goals if goal.deadline > at}
     return {"kind": "ev_progress", "id": "ev-feedback:" + incident["id"] if incident else "ev-progress:" + cause + ":" + (source or "vehicle"),
-            "cause": cause, "title": title, "text": ("The confirmed manual goal may continue under normal guards; vehicle feedback remains unresolved."
-                                       if (progress.get("manual") or {}).get("enabled") and progress.get("usable") else
-                                       "EV charging is paused; task progress is retained and ESS remains independent."),
+            "cause": cause, "title": title, "paused": not manual_usable,
+            "text": ("Manual SoC is active. ESS is unaffected." if manual_usable else
+                     "Charging progress saved. ESS is unaffected."),
             "action": action, "entity_id": source,
             "source_issue": None if vehicle_cause else progress.get("counter_issue"),
             "vehicle_observed_at": progress.get("vehicle_observed_at"),

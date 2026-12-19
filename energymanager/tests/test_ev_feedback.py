@@ -170,7 +170,7 @@ def test_manual_cannot_bypass_missing_counter_or_stall_and_continuous_gap_counts
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
     update(progress, 0, 100)
-    with pytest.raises(ValueError, match="counter"):
+    with pytest.raises(ValueError, match="go-e Total energy sensor"):
         progress.feedback.confirm(17, goal(), sample(), None, "sensor.synthetic_eto", C, P, AT)
     g = confirm(progress)
     assert not manual_update(progress, 31, None, g).ev_state_known
@@ -195,7 +195,8 @@ def test_manual_cloud_loss_keeps_counter_guard_and_one_shared_incident_without_r
     o = progress.update(raw, meter(5, 100.1), "sensor.synthetic_eto", C, P, (g,))
     assert o.ev_state_known and o.ev_progress["manual"]["enabled"]
     warning = progress_warning(o, o.at, (g,))
-    assert "confirmed manual goal" in warning["text"]
+    assert not warning["paused"] and "Manual SoC is active" in warning["text"]
+    assert "confirmed goal" in warning["action"]
     assert len(progress.feedback.state["notices"]) == 1
     old = manual_update(progress, 10, 100.2, g)
     assert old.ev_progress["manual"]["enabled"]
@@ -307,7 +308,7 @@ def test_human_manual_draft_context_rejects_late_commits_after_goal_source_or_re
         app.observe(sample())
     else:
         app.observe(sample(soc=7.956))
-    with pytest.raises(ValueError, match="context changed"):
+    with pytest.raises(ValueError, match="EV SoC or goal changed"):
         app.manual_soc(body)
     assert not app.ev_progress.feedback.state.get("manual")
     store.close()

@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from . import __version__
 from .diagnostics import safe_content
@@ -690,7 +691,7 @@ class Application:
         if self.worker:
             self.worker.checked_candidate = None
         if monotonic() >= deadline:
-            raise PlanningOverrun("Planning request exhausted its budget before the worker started")
+            raise PlanningOverrun("Time ran out before the calculation started")
         self.calculating_revision = snapshot.revision
         work = asyncio.create_task(self.calculate_plan(snapshot, request_id, deadline))
         self.active_calculation = work
@@ -709,7 +710,7 @@ class Application:
                                                         "replacement_request_id": self.planning_request_id})
                 return None
             if monotonic() >= deadline or not work.done():
-                raise PlanningOverrun("Planning request exceeded the whole-request time limit")
+                raise PlanningOverrun("The calculation took too long")
             return work.result()
         finally:
             replaced.cancel()
@@ -908,7 +909,7 @@ class Application:
             if any(before.get(k)!=state.get(k) for k in ("phase","acknowledged_phase","phase_committed","phase_restart","pending","selector_transitioning","start_requested_at","selector_requested_at") if k in before):
                 if not (acknowledged(before, state, at)
                         and remaining_waveform(snapshot, result, self.observation, at, state)):
-                    errors.append("Charger transition requires reconciliation")
+                    errors.append("Charger change unconfirmed")
         current=self.controller.ess_reserve.snapshot(at,self.observation.ess_kwh,snapshot.capabilities.ess_automatic_kwh)
         if captured and (current or {}).get("used_at")!=(snapshot.execution.get("ess_reserve_recovery") or {}).get("used_at"):
             errors.append("Reserve event changed")
@@ -1110,10 +1111,8 @@ class Application:
                  "state": "retrying" if attempts == 1 else "attention_required",
                  "attempts": attempts, "last_at": self.now().isoformat(),
                  "decision_id": result["id"], "reason": errors[0],
-                 "text": (f"Plan could not be updated: {errors[0]}. Previous instructions continue only while valid. "
-                          + ("One automatic recalculation is in progress." if attempts == 1 else
-                             "Automatic recalculation did not resolve this. Inspect the decision evidence. "
-                             "This rejection is not a request to approve a higher peak.")),
+                 "text": ("Retrying the plan update." if attempts == 1 else
+                          "The retry failed. No higher peak was approved."),
                  "notification": previous.get("notification", "waiting_for_retry")}
         self.store.put("planning_issue", issue)
         self.store.event("planning_rejected", issue)
@@ -1122,33 +1121,53 @@ class Application:
         else:
             delivered = await self.notifications.inform(f"planning:{issue['id']}", {
                 "kind": "planning_rejected",
-                "message": ("EnergyManager could not update the charging plan after an automatic retry: "
-                            f"{issue['first_reason']}. Previous instructions continue only while valid. "
-                            "Open Decisions needing attention for details; no higher peak has been approved.")})
+                "message": ("Plan update failed after an automatic retry. No higher peak was approved. "
+                            "Open Diagnostics for details.")})
             issue["notification"] = ("delivered" if self.notifications.target else "local_only") if delivered else "retrying"
             self.store.put("planning_issue", issue)
 
     async def notify_permission_issues(self)->None:
         for item in self.current_choices(self.now()):
             if item["state"]=="pending":
-                await self.notifications.inform("decision:"+item["goal_id"],dict(kind=item["kind"],message=item["text"]+" Open Decisions needing attention."))
+                title = item["title"]
+                if not title.endswith((".", "?")):
+                    title += "."
+                await self.notifications.inform("decision:" + item["goal_id"], {
+                    "kind": item["kind"], "message": f"{title} {item['text']} Open Diagnostics to review."
+                })
 
     async def publish_choices(self,s:Snapshot,result:dict[str,Any])->None:
+        zone = ZoneInfo(self.policy.timezone)
+
+        def local(at: str) -> str:
+            return instant(at).astimezone(zone).strftime("%d/%m/%Y %H:%M:%S")
+
         rows=[]
         proposal=result.get("proposal")
         if proposal:
             kw=proposal["limit_kw"]
-            rows.append(dict(kind="collective",title="Collective peak request",goal_id=proposal["id"],revision=s.revision,
-                offer=proposal,expiry=proposal["expiry"],state="pending" if proposal["state"]=="review" else "refused",
-                proposed_peak_kw=kw,text=f"Up to {kw*1000:.0f} W in certified quarters for {', '.join(proposal['members'])} until {proposal['expiry']}."))
+            names = ["EV" if key == "ev" else "dishwasher" if key.startswith("appliance/") else key
+                     for key in proposal["members"]]
+            periods = ", ".join(f"{local(start)} ({cap * 4000:.0f} W)" for start, cap in proposal.get("caps", []))
+            requested = proposal["state"] == "review"
+            title = "Allow a higher grid peak?" if requested else "Higher peak declined"
+            text = f"Up to {kw*1000:.0f} W for {' and '.join(names)} until {local(proposal['expiry'])}."
+            if periods:
+                text += f" 15-minute periods starting at {periods}."
+            rows.append(dict(kind="collective", title=title, goal_id=proposal["id"], revision=s.revision,
+                             offer=proposal, expiry=proposal["expiry"], state="pending" if requested else "refused",
+                             proposed_peak_kw=kw, text=text))
         for opt in result.get("options",[]):
             if opt["kind"]=="target" and not any(g.id==opt["change"] for g in self.goals):
                 continue
-            rows.append(dict(kind="conflict",title="Conflicting service",goal_id=opt["id"],revision=s.revision,
-                expiry=opt["first_action"],option=opt,state="pending",
-                text=f"Move {opt['change']} to {opt['deadline']}. Estimated cash EUR {opt['cost']:.2f}, peak {opt['peak_kw']:.2f} kW. Waiting past {opt['first_action']} loses this verified alternative."))
+            name = next((g.title for g in self.goals if g.id == opt["change"]), "Dishwasher")
+            rows.append(dict(kind="conflict", title="These deadlines can’t all be met", goal_id=opt["id"],
+                             revision=s.revision, expiry=opt["first_action"], option=opt, state="pending",
+                             text=f"Move the deadline for {name} to {local(opt['deadline'])}? "
+                                  f"Estimated cost €{opt['cost']:.2f} · peak {opt['peak_kw'] * 1000:.0f} W. "
+                                  f"Decide by {local(opt['first_action'])}."))
         if result.get("status")=="conflict" and (self.decision_basis(s.observation)!=self.decision_basis() or not any(instant(x["expiry"])>self.now() for x in rows)):
-            await self.notifications.inform("conflict:"+str(s.revision),dict(kind="conflict",message="Competing obligations. No current verified change is available. Review remaining deadlines."))
+            await self.notifications.inform("conflict:"+str(s.revision),dict(kind="conflict",message="These deadlines can’t all be met. No alternative is available. Check the remaining deadlines."))
         conflict=result.get("status")=="conflict"
         if rows or conflict:
             rows=[row for row in rows if self.now()<instant(row["expiry"])]
@@ -1182,9 +1201,9 @@ class Application:
                     "progress_cause": "progress" if goal["status"] == "progress_unavailable" else "post_trip",
                     "shortfall_kwh": None,
                     "proposed_peak_kw": None,
-                    "text": ("EV progress unavailable. Restore the total-energy sensor or fresh vehicle SoC; ESS continues."
+                    "text": ("EV charging paused. Check the SoC and go-e Total energy sensors. ESS is unaffected."
                              if goal["status"] == "progress_unavailable" else
-                             "Post-trip battery state is unknown. Reconnection measurement is required before dependent charging can execute."),
+                             "Waiting for updated EV SoC after the trip. Check the connection and SoC sensor."),
                 }
             elif goal["shortfall_kwh"] > 2e-5:
                 issues[key] = {
@@ -1192,7 +1211,7 @@ class Application:
                     "revision": goal["revision"],
                     "state": goal["approval_state"],
                     "shortfall_kwh": goal["shortfall_kwh"],
-                    "text": "Forecast shortfall. No higher-permission plan has been demonstrated to meet this goal; useful permitted work continues.",
+                    "text": "The plan falls short of this goal within the current limits.",
                     "proposed_peak_kw": None,
                 }
             elif key in issues:
@@ -1702,10 +1721,10 @@ class Application:
     def approve(self,identity:str,state:str,peak:float|None,revision:int)->dict[str,Any]:
         issue=next((x for x in self.current_choices(self.now()) if x["goal_id"]==identity),None)
         if not issue or type(revision) is not int or revision!=self.revision or issue["state"]!="pending":
-            raise ValueError("Obsolete decision. Recalculate for current evidence.")
+            raise ValueError("This option has expired or changed. Recalculate to see the latest options.")
         if issue["kind"]=="collective":
             if state not in ("granted","rejected") or peak!=issue["proposed_peak_kw"]:
-                raise ValueError("Response exceeds the offered scope")
+                raise ValueError("The response doesn’t match the proposed limit")
             answer=dict(issue["offer"],state=state)
             previous=self.store.get("v6.answer") or {}
             grant=previous if previous.get("state")=="granted" else previous.get("grant")
@@ -1816,16 +1835,16 @@ class Application:
             self.ev_progress.feedback.disable()
         else:
             if set(data) != {"enabled", "confirmed", "soc_percent", "goal_id", "goal_revision", "target_kwh", "deadline", "reference_context"} or data["confirmed"] is not True:
-                raise ValueError("Enter current SoC and explicitly confirm the displayed next goal")
+                raise ValueError("Enter the current SoC and confirm the next goal")
             if data["reference_context"] != self.manual_view(at)["context"]:
-                raise ValueError("EV reference context changed; review current feedback and enter a new value")
+                raise ValueError("EV SoC or goal changed. Check both and enter the SoC again")
             value = data["soc_percent"]
             if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
                 raise ValueError("Enter the actual current SoC between 0 and 100%")
             reference = value / 100 * self.snapshot.capabilities.ev_capacity_kwh
             goals = self.ev_requirements(at)
             if not goals:
-                raise ValueError("No existing future EV goal to confirm")
+                raise ValueError("Add a charging goal before using Manual SoC")
             goal = next((g for g in goals if g.target(self.snapshot.capabilities, self.policy) > reference), goals[0])
             if (data["goal_id"] != goal.id or type(data["goal_revision"]) is not int
                     or data["goal_revision"] != goal.revision or data["deadline"] != goal.deadline.isoformat()
