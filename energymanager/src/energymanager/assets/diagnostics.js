@@ -1,6 +1,6 @@
 import {previousPlanStatus} from './planning-activity.js';
-import {localDateTime, localInstant} from './date-time.js';
-import {evIncidentTime, notificationStatus, powerText} from './display.js';
+import {localDateTime, localInstant, localStamp, parseDayFirst, validLocal} from './date-time.js';
+import {notificationStatus, powerText} from './display.js';
 
 const duration = seconds => Number.isFinite(seconds) ? ` · ${seconds.toFixed(1)} s` : '';
 
@@ -29,8 +29,91 @@ export function diagnosticsAttention(state) {
   return tone;
 }
 
+const seriesLabel = name => ({
+  load_samples: 'load', background_samples: 'background', measurement: 'measurement', observed: 'observation'
+})[name] || name;
+
+export function coverageWarnings(coverage, dataset) {
+  if (!coverage) return 'Coverage information is unavailable.';
+  const {omissions = {}, boundary = {}, series = {}} = coverage;
+  const warnings = new Set();
+  if (dataset && coverage.selected_records === 0) warnings.add('No records in this period. Choose another period.');
+  const decisions = omissions.corrupt_sensitive_or_unsupported_decision;
+  if (decisions) warnings.add(decisions === 1 ? '1 decision was omitted.' : `${decisions} decisions were omitted.`);
+  if (omissions.unresolved_predecessor) warnings.add('A referenced earlier decision is unavailable.');
+  if (omissions.accepted_baseline_unavailable || (boundary.applicable && !boundary.accepted_decision_included)) {
+    warnings.add('The accepted schedule before the start is unavailable.');
+  }
+  if (boundary.applicable) {
+    for (const kind of boundary.missing_observation_context || []) {
+      warnings.add(`No ${seriesLabel(kind)} before the start.`);
+    }
+  }
+  const gaps = Object.entries(series).filter(([, stats]) => (dataset ? stats.selected_gap_count : stats.gap_count) > 0);
+  if (gaps.length) {
+    const names = new Intl.ListFormat('en').format(gaps.map(([name]) => seriesLabel(name)));
+    warnings.add(`Sampling gaps over 5 minutes occurred in ${names} history.`);
+  }
+  for (const [key, count] of Object.entries(omissions)) {
+    if (!count) continue;
+    const [reason, source] = key.split(':');
+    switch (reason) {
+      case 'unsupported_event_field':
+      case 'corrupt_sensitive_or_unsupported_decision':
+      case 'unresolved_predecessor':
+      case 'accepted_baseline_unavailable': break;
+      case 'missing_or_unsupported_table': warnings.add(`No usable ${seriesLabel(source)} history.`); break;
+      case 'sensitive_or_invalid_sample': warnings.add(`Some ${seriesLabel(source)} samples were omitted.`); break;
+      case 'invalid_timestamp':
+      case 'invalid_observation_timestamp': warnings.add('Some records have invalid timestamps.'); break;
+      case 'excluded_event_kind':
+      case 'invalid_event_json':
+      case 'sensitive_or_unsupported_event': warnings.add('Some events were excluded. See Download coverage.'); break;
+      default: warnings.add('Coverage is incomplete. See Download coverage.');
+    }
+  }
+  return [...warnings].join(' ');
+}
+
+function fileSize(bytes) {
+  if (bytes < 1000) return `${bytes} bytes`;
+  return bytes < 1000000 ? `${(bytes / 1000).toFixed(1)} kB` : `${(bytes / 1000000).toFixed(1)} MB`;
+}
+
+// The archive keeps microseconds. Date.parse alone can collapse distinct boundaries.
+function micros(value) {
+  const fraction = value.match(/\.(\d+)/)?.[1] || '';
+  return Date.parse(value) * 1000 + Number(fraction.padEnd(6, '0').slice(3, 6));
+}
+
+function elapsed(microseconds) {
+  const parts = [];
+  for (const [unit, scale] of [['day', 86400], ['hour', 3600], ['minute', 60]]) {
+    const count = Math.floor(microseconds / (scale * 1e6));
+    if (count) parts.push(count + ' ' + unit + (count === 1 ? '' : 's'));
+    microseconds %= scale * 1e6;
+  }
+  if (microseconds) parts.push(microseconds / 1e6 + ' s');
+  return parts.join(' ');
+}
+
+export function periodLabel({start, end}, zone) {
+  const seconds = [start, end].some(at => micros(at) % 60000000);
+  const from = localStamp(start, zone, seconds), to = localStamp(end, zone, seconds);
+  const until = from.slice(0, 10) === to.slice(0, 10) ? to.slice(11) : to;
+  return `${from} – ${until} · ${elapsed(micros(end) - micros(start))}`;
+}
+
+function historySummary(coverage, zone) {
+  const total = group => Object.values(group).reduce((sum, row) => sum + row.stored, 0).toLocaleString();
+  const {first, last, database_bytes, event_kinds, decision_dispositions, capture} = coverage;
+  const period = first ? `${localStamp(first, zone)} – ${localStamp(last, zone)}` : 'No dated history';
+  return [period, total(event_kinds) + ' events', total(decision_dispositions) + ' decisions',
+    fileSize(database_bytes) + ' source', 'Captured ' + localStamp(capture.backup_completed_at, zone)].join(' · ');
+}
+
 export class DiagnosticsPage {
-  constructor(root, api, signal, downloadUrl = path => `./api/${path}`) {
+  constructor(root, api, signal, picker, downloadUrl = path => `./api/${path}`) {
     this.root = root;
     this.api = api;
     this.downloadUrl = downloadUrl;
@@ -67,17 +150,35 @@ export class DiagnosticsPage {
       <article class="card"><div class="diagnostic-row">
         <div><h2>Planning dataset</h2><small>Export a period of household history as a ZIP.</small></div>
         <button data-check>Analyze full history</button></div>
-      <a data-coverage hidden>Download coverage</a>
-      <p data-status role="status"></p><p data-included></p><p data-error class="error" role="alert"></p>
-      <div data-inventory></div><form data-form>
-      <p>End is exclusive. Counts do not prove continuous coverage.</p>
-      <p>Completed files remain available for 24 hours or until you remove them.</p>
-      <label>Start<input data-start type="datetime-local" required></label>
-      <label>End<input data-end type="datetime-local" required></label>
-      <button type="button" data-all disabled>All available history</button><p data-range></p>
-      <button class="primary" data-prepare>Prepare dataset</button></form>
-      <p><button data-cancel hidden>Cancel</button> <a data-download hidden>Download dataset</a>
-      <button data-delete hidden>Remove export artifacts</button></p><div data-retained></div><div data-warnings></div></article>
+      <p data-error class="error" role="alert"></p>
+      <p data-inventory></p>
+      <form data-form novalidate>
+        <div class="diagnostic-period">
+          <div><label for="dataset-start">Start</label>
+            <div class="diagnostic-entry"><input id="dataset-start" data-start required placeholder="DD/MM/YYYY HH:mm"
+              aria-describedby="dataset-range"></div></div>
+          <div><label for="dataset-end">End</label>
+            <div class="diagnostic-entry"><input id="dataset-end" data-end required placeholder="DD/MM/YYYY HH:mm"
+              aria-describedby="dataset-hint dataset-range"></div><small id="dataset-hint">End time excluded</small></div>
+        </div>
+        <p data-range id="dataset-range" role="status"></p>
+        <div class="diagnostic-actions">
+          <button type="button" data-all disabled>All available history</button>
+          <button class="primary" data-prepare disabled>Prepare dataset</button>
+          <button type="button" data-cancel hidden>Cancel</button>
+        </div>
+      </form>
+      <p data-status role="status"></p>
+      <section data-ready class="diagnostic-export" hidden>
+        <strong data-title role="status"></strong><p data-included></p>
+        <div class="diagnostic-actions">
+          <a data-download class="decision-file primary" download hidden>Download dataset</a>
+          <a data-coverage download>Download coverage</a>
+          <button data-delete>Remove export</button>
+        </div>
+        <p data-warnings></p><small data-expiry></small>
+      </section>
+      <div data-retained></div></article>
       <small>Downloads contain household data. Keep them private.</small>`;
     this.$ = name => root.querySelector(`[data-${name}]`);
     this.$('trace').href = this.downloadUrl('diagnostics/recent');
@@ -92,15 +193,25 @@ export class DiagnosticsPage {
     this.$('check').onclick = () => this.perform(() => api('diagnostics/coverage', 'POST', {}));
     this.$('form').onsubmit = event => {
       event.preventDefault();
-      const range = this.range();
+      const range = this.resolve();
       if (range) this.perform(() => api('diagnostics/dataset', 'POST', range));
     };
-    this.$('all').onclick = () => this.setRange(true);
+    this.$('all').onclick = () => { this.edited = true; this.setRange(true); };
+    this.picker = picker;
     for (const name of ['start', 'end']) {
-      this.$(name).oninput = () => { this.edited = true; if (this.exactRange) delete this.exactRange[name]; this.resolve(); };
+      const field = this.$(name);
+      picker.bind(field, name === 'start' ? 'Start' : 'End', false, {inline: true});
+      field.oninput = () => {
+        this.edited = true;
+        const saved = field.dataset.instant;
+        if (saved && localDateTime(saved, this.zone) !== parseDayFirst(field.value)) field.dataset.instant = '';
+        this.resolve();
+      };
     }
-    this.$('cancel').onclick = () => this.perform(() => api(`diagnostics/${this.job.id}/cancel`, 'POST', {}));
-    this.$('delete').onclick = () => this.perform(() => api(`diagnostics/${this.job.id}/delete`, 'POST', {}));
+    this.$('cancel').onclick = () => {
+      const id = this.job.id;
+      this.perform(() => api(`diagnostics/${id}/cancel`, 'POST', {}));
+    };
     this.timer = setInterval(() => { if (this.visible) this.poll(); }, 1500);
     signal.addEventListener('abort', () => clearInterval(this.timer), {once: true});
   }
@@ -117,20 +228,19 @@ export class DiagnosticsPage {
     const plan = state.accepted;
     const incident = state.issues.find(item => item.kind === 'planning');
     const issue = state.planning_failure || incident;
-    this.timezone = state.policy.timezone;
     const start = plan?.intervals?.[0]?.start;
     this.$('plan-time').textContent = plan
-      ? (start ? 'Plan from ' + evIncidentTime(start, this.timezone) : 'Accepted') + duration(plan.seconds)
+      ? (start ? 'Plan from ' + localStamp(start, this.zone) : 'Accepted') + duration(plan.seconds)
       : 'No accepted schedule available.';
     this.$('schedule').hidden = this.$('contents').hidden = !plan;
     if (plan) this.$('schedule').href = this.decisionUrl(plan.id);
     else this.$('schedule').removeAttribute('href');
     this.$('failure').hidden = !issue;
     if (issue) {
-      this.$('failed-at').textContent = evIncidentTime(issue.last_at || issue.first_at, this.timezone) + ' · Update failed';
+      this.$('failed-at').textContent = localStamp(issue.last_at || issue.first_at, this.zone) + ' · Update failed';
       const cause = incident?.reason === issue.reason ? incident.text || issue.reason : issue.reason;
       this.$('reason').textContent = powerText(cause) + ' · ' + previousPlanStatus(state) +
-        (incident?.first_at && incident.first_at !== issue.last_at ? ' · Since ' + evIncidentTime(incident.first_at, this.timezone) : '') +
+        (incident?.first_at && incident.first_at !== issue.last_at ? ' · Since ' + localStamp(incident.first_at, this.zone) : '') +
         (incident?.notification ? ' · ' + notificationStatus(incident.notification) : '');
       this.$('attempt').hidden = !issue.decision_id;
       if (issue.decision_id) this.$('attempt').href = this.decisionUrl(issue.decision_id);
@@ -166,7 +276,7 @@ export class DiagnosticsPage {
         item.innerHTML = `<button class="calculation-summary"><strong></strong><small></small><span></span></button>
           <a class="decision-file" download>JSON</a>`;
         const label = item.querySelector('strong'), link = item.querySelector('a');
-        const stamp = evIncidentTime(row.at, this.timezone);
+        const stamp = localStamp(row.at, this.zone);
         label.textContent = calculationLabel(row, this.currentId);
         this.labels.set(label, row);
         item.querySelector('small').textContent = stamp + duration(row.seconds);
@@ -199,17 +309,21 @@ export class DiagnosticsPage {
     }
   }
 
+  canInitialize() {
+    // A late response can land between focusing a text box and the first input event.
+    return !this.initialized && !this.edited && !this.$('form').querySelector('.diagnostic-entry :focus');
+  }
+
   async loadDates() {
     try {
       const dates = await this.api('diagnostics/dates');
       this.dates = dates;
       this.$('all').disabled = !dates.first;
       this.$('inventory').textContent = dates.first
-        ? 'Available history ' + this.stamp(dates.first) + ' → ' + this.stamp(dates.last)
+        ? 'Available history ' + localStamp(dates.first, this.zone) + ' → ' + localStamp(dates.last, this.zone)
         : 'No dated history is available.';
-      if (!this.initialized && !this.edited && dates.first) {
+      if (dates.first && this.canInitialize()) {
         this.setRange();
-        this.initialized = true;
       }
     } catch (error) {
       this.$('inventory').textContent = 'Could not load available dates. You can still enter a period.';
@@ -217,22 +331,24 @@ export class DiagnosticsPage {
   }
 
   async poll(opening = false) {
-    if (!this.busy) await this.perform(() => this.api('diagnostics'));
+    if (!this.busy) await this.perform(() => this.api('diagnostics'), true);
     if (opening) await this.loadDates();
   }
 
-  async perform(operation) {
+  async perform(operation, polling = false) {
     // Serialize mutations behind an in-flight status poll; never drop a human click.
     const next = (this.pending || Promise.resolve()).then(async () => {
       this.busy = true;
       try {
         const result = await operation();
-        this.$('error').textContent = '';
+        if (!polling || this.pollError) this.$('error').textContent = '';
+        this.pollError = false;
         this.zone = result.timezone;
         this.job = result.job;
         this.artifacts = result.artifacts || [];
         this.render();
       } catch (error) {
+        this.pollError = polling;
         this.$('error').textContent = error.message;
       } finally {
         this.busy = false;
@@ -244,41 +360,68 @@ export class DiagnosticsPage {
   }
 
   setRange(all = false) {
-    const first = Date.parse(this.dates.first), last = Date.parse(this.dates.last) + 1;
-    if (!Number.isFinite(first) || !Number.isFinite(last)) return;
-    const start = all ? first : Math.max(first, last - 7 * 86400000);
-    this.exactRange = {start: new Date(start).toISOString(), end: new Date(last).toISOString()};
-    this.$('start').value = localDateTime(start, this.zone);
-    this.$('end').value = localDateTime(last, this.zone);
+    const {first, last} = this.dates;
+    const end = Date.parse(last) + 1;
+    const week = end - 7 * 86400000;
+    this.fillRange(all || Date.parse(first) >= week ? first : new Date(week).toISOString(), new Date(end).toISOString());
+  }
+
+  fillRange(start, end) {
+    this.initialized = true;
+    this.picker.setValue(this.$('start'), start);
+    this.picker.setValue(this.$('end'), end);
     this.resolve();
   }
 
-  range() {
-    if (this.exactRange?.start && this.exactRange.end) return this.exactRange;
-    const range = {};
-    for (const name of ['start', 'end']) {
-      range[name] = this.exactRange?.[name] || localInstant(this.$(name).value, this.zone);
-      if (!range[name]) return null;
-    }
-    return Date.parse(range.start) < Date.parse(range.end) ? range : null;
-  }
-
-  stamp(value) {
-    return new Date(value).toLocaleString('en-GB', {timeZone: this.zone, hourCycle: 'h23'});
-  }
-
   resolve() {
-    const range = this.range();
-    this.$('prepare').disabled = !range || this.job?.state === 'running';
-    this.$('range').textContent = range ?
-      `${this.stamp(range.start)} → ${this.stamp(range.end)} · ${((Date.parse(range.end)-Date.parse(range.start))/3600000).toFixed(3)} hours` :
-      'Select a start before end. Nonexistent local times are invalid.';
+    const range = {};
+    let error = '';
+    for (const name of ['start', 'end']) {
+      const field = this.$(name);
+      const label = name === 'start' ? 'Start' : 'End';
+      const value = parseDayFirst(field.value);
+      range[name] = localInstant(value, this.zone, field.dataset.instant);
+      let message = '';
+      if (!field.value.trim()) message = `Enter ${label} as DD/MM/YYYY HH:mm.`;
+      else if (!validLocal(value)) message = `Enter a valid ${label} date and 24-hour time as DD/MM/YYYY HH:mm.`;
+      else if (!range[name]) message = `${label} falls in a skipped hour. Choose an existing local time.`;
+      else if (name === 'end' && range.start && micros(range.end) <= micros(range.start)) {
+        message = 'Choose an End time after Start.';
+      }
+      field.setAttribute('aria-invalid', String(!!message && !!this.edited));
+      error ||= message;
+    }
+    const job = this.job;
+    const matchesPeriod = item => item.kind === 'dataset' && micros(range.start) === micros(item.start)
+      && micros(range.end) === micros(item.end);
+    const matches = !error && ((job?.state === 'ready' && matchesPeriod(job)) || this.artifacts?.some(matchesPeriod));
+    const summary = this.$('range');
+    const text = error ? (this.edited ? error : '') : matches ? '' : periodLabel(range, this.zone);
+    if (summary.textContent !== text) summary.textContent = text;
+    summary.className = error ? 'error' : '';
+    this.$('prepare').disabled = !!error || job?.state === 'running';
+    return error ? null : range;
   }
 
-  link(name, member) {
-    const anchor = this.$(name);
-    anchor.href = this.downloadUrl(`diagnostics/${this.job.id}/download/${member}`);
+  link(anchor, job, member) {
+    anchor.href = this.downloadUrl(`diagnostics/${job.id}/download/${member}`);
     anchor.download = `energymanager-${member}.${member === 'dataset' ? 'zip' : 'json'}`;
+  }
+
+  showExport(section, job, earlier = false) {
+    const field = name => section.querySelector(`[data-${name}]`);
+    const dataset = job.kind === 'dataset';
+    const title = dataset ? 'Dataset' : 'Full history analysis';
+    field('title').textContent = earlier ? 'Earlier ' + title.toLowerCase() : title + ' ready';
+    const details = dataset ? periodLabel(job, this.zone) : job.coverage ? historySummary(job.coverage, this.zone) : '';
+    field('included').textContent = [details, fileSize(job.bytes)].filter(Boolean).join(' · ');
+    field('download').hidden = !dataset;
+    if (dataset) this.link(field('download'), job, 'dataset');
+    this.link(field('coverage'), job, 'coverage');
+    field('delete').onclick = () => this.perform(() => this.api(`diagnostics/${job.id}/delete`, 'POST', {}));
+    field('warnings').textContent = earlier ? '' : coverageWarnings(job.coverage, dataset);
+    field('expiry').textContent = 'Expires ' + localStamp(job.expires_at, this.zone, false);
+    section.hidden = false;
   }
 
   render() {
@@ -290,56 +433,30 @@ export class DiagnosticsPage {
       if (job.identified) progress.push(job.decisions.toLocaleString() + ' of ' + job.identified.toLocaleString() + ' decisions');
       if (job.packed_bytes) progress.push(job.packed_bytes.toLocaleString() + ' bytes processed');
     }
-    if (ready) progress.push(job.bytes.toLocaleString() + ' bytes', 'expires ' + this.stamp(job.expires_at));
-    this.$('status').textContent = job ? [job.stage, ...progress].join(' · ') : '';
+    const status = this.$('status');
+    const text = job && !ready ? [job.stage, ...progress].join(' · ') : '';
+    if (status.textContent !== text) status.textContent = text;
+    status.className = job?.state === 'failed' ? 'error' : '';
     this.$('check').disabled = !!running;
     this.$('cancel').hidden = !running;
-    this.$('delete').hidden = !ready;
-    this.$('coverage').hidden = !ready;
-    this.$('download').hidden = !(ready && job.kind === 'dataset');
-    this.$('included').textContent = ready && job.kind === 'dataset' ?
-      `Dataset interval: ${this.stamp(job.start)} → ${this.stamp(job.end)}. ${Object.values(job.coverage?.omissions || {}).reduce((a,b) => a+b,0)} omissions/validation findings; review completeness details below.` : '';
-    if (ready) {
-      this.link('coverage', 'coverage');
-      if (job.kind === 'dataset') this.link('download', 'dataset');
+    this.$('ready').hidden = !ready;
+    if (ready && this.readyId !== job.id) {
+      this.showExport(this.$('ready'), job);
+      if (job.kind === 'dataset' && this.canInitialize()) this.fillRange(job.start, job.end);
     }
-    if (ready && job.coverage) {
-      const changed = this.coverage?.capture.id !== job.coverage.capture.id;
-      this.coverage = job.coverage;
-      if (changed) {
-        const details = document.createElement('details'), summary = document.createElement('summary'), pre = document.createElement('pre');
-        summary.textContent = 'Counts, gaps and omissions for ' + (job.coverage.scope || 'full history');
-        pre.textContent = JSON.stringify({event_kinds: this.coverage.event_kinds,
-          decision_dispositions: this.coverage.decision_dispositions, series: this.coverage.series,
-          omissions: this.coverage.omissions, excluded_tables: this.coverage.excluded_tables},
-          (_, value) => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d.*(Z|[+-]\d\d:\d\d)$/.test(value)
-            ? this.stamp(value) : value, 2);
-        pre.style.whiteSpace = 'pre-wrap';
-        details.append(summary, pre);
-        this.$('warnings').replaceChildren(details);
-        const note = document.createElement('p');
-        note.textContent = this.coverage.limitations.join(' ');
-        this.$('warnings').prepend(note);
+    this.readyId = ready ? job.id : null;
+    // Keep focused links in place while status polling returns the same immutable artifacts.
+    const earlier = this.artifacts.filter(artifact => artifact.id !== job?.id);
+    const ids = earlier.map(artifact => artifact.id).join(',');
+    if (ids !== this.retainedIds) {
+      this.$('retained').replaceChildren();
+      for (const artifact of earlier) {
+        const section = this.$('ready').cloneNode(true);
+        section.removeAttribute('data-ready');
+        this.showExport(section, artifact, true);
+        this.$('retained').append(section);
       }
-      if (!this.initialized && !this.edited && job.kind === 'dataset' && job.start && job.end) {
-        this.exactRange = {start: job.start, end: job.end};
-        this.$('start').value = localDateTime(job.start, this.zone);
-        this.$('end').value = localDateTime(job.end, this.zone);
-        this.initialized = true;
-      }
-    }
-    this.$('retained').replaceChildren();
-    for (const artifact of this.artifacts || []) {
-      if (artifact.id === job?.id) continue;
-      const row = document.createElement('p'), link = document.createElement('a'), remove = document.createElement('button');
-      const member = artifact.kind === 'dataset' ? 'dataset' : 'coverage';
-      link.href = this.downloadUrl(`diagnostics/${artifact.id}/download/${member}`);
-      link.textContent = `Earlier ${member} · ${artifact.bytes.toLocaleString()} bytes · expires ${this.stamp(artifact.expires_at)}`;
-      link.download = `energymanager-${member}.${member === 'dataset' ? 'zip' : 'json'}`;
-      remove.textContent = 'Remove';
-      remove.onclick = () => this.perform(() => this.api(`diagnostics/${artifact.id}/delete`, 'POST', {}));
-      row.append(link, ' ', remove);
-      this.$('retained').append(row);
+      this.retainedIds = ids;
     }
     this.resolve();
   }

@@ -1,4 +1,4 @@
-import {DiagnosticsPage, calculationLabel, diagnosticsAttention} from '../src/energymanager/assets/diagnostics.js';
+import {DiagnosticsPage, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -2123,6 +2123,7 @@ test('shared progress details distinguish repeated daily titles and expose only 
   assert.equal((native.match(/data-shared-progress=/g)||[]).length,1);
   assert.match(native,/Affected goals \(2\)/);assert.match(native,/data-goal-id="daily-1"/);
   assert.match(native,/data-goal-id="daily-2" data-goal-revision="2"/);
+  assert.match(native,/09\/11\/2026 \d\d:00:00/);
   assert.match(native,/2026-11-09T06:00Z/);assert.match(native,/2026-11-10T06:00Z/);
   assert.match(native,/data-ha-entities="sensor.actual"/);assert.match(native,/&lt;SYNTHETIC unavailable&gt;/);
   assert.doesNotMatch(native,/Awaiting measured reconnection/);
@@ -2460,17 +2461,86 @@ test('Diagnostics marks pending choices, prioritizes active errors and clears re
   assert.equal(diagnosticsAttention({issues: [], ev_incident: {status: 'acknowledged'}}), '');
 });
 
-test('Local entries use the earlier match, preserve saved times and reject skipped times', () => {
-  const controls = {start: {value: '2026-10-25T02:30'}, end: {value: '2026-10-25T04:00'}};
-  const page = {zone: 'Europe/Brussels', $: name => controls[name]};
-  const saved = '2026-10-25T01:30:12.000Z';
-  assert.equal(localInstant(controls.start.value, page.zone, saved), saved);
+function diagnosticPeriod(start, end) {
+  const page = Object.create(DiagnosticsPage.prototype);
+  const fields = {};
+  page.$ = name => fields[name] ??= {dataset: {}, setAttribute(key, value) { this[key] = value; }};
+  page.zone = 'Europe/Brussels';
+  page.edited = true;
+  page.$('start').value = start;
+  page.$('end').value = end;
+  return page;
+}
+
+test('Diagnostics validates both local fields and keeps the completed period separate from new edits', () => {
+  const page = diagnosticPeriod('18/12/2026 13:29', '18/12/2026 13:45');
+  const range = page.resolve();
+  assert.deepEqual(range, {start: '2026-12-18T12:29:00.000Z', end: '2026-12-18T12:45:00.000Z'});
+  const label = '18/12/2026 13:29 – 13:45 · 16 minutes';
+  assert.equal(page.$('range').textContent, label);
+  page.job = {state: 'ready', kind: 'dataset', ...range, end: '2026-12-18T12:45:00+00:00'};
+  page.resolve();
+  assert.equal(page.$('range').textContent, '');
+  page.artifacts = [page.job];
+  page.job = {kind: 'coverage', state: 'running'};
+  page.resolve();
+  assert.equal(page.$('range').textContent, '');
+  assert.equal(page.$('prepare').disabled, true);
+  page.job = page.artifacts[0];
+  page.$('end').value = '18/12/2026 13:46';
+  page.resolve();
+  assert.match(page.$('range').textContent, /17 minutes/);
+  assert.equal(periodLabel(page.job, page.zone), label);
+  for (const [name, value, reason] of [
+    ['end', '', /Enter End/], ['end', '18/12/2026 13:29', /End time after Start/],
+    ['end', '17/12/2026 13:45', /End time after Start/], ['start', '', /Enter Start/],
+    ['start', '31/02/2026 13:29', /valid Start/], ['start', '18/12/2026 24:00', /24-hour/],
+    ['start', '29/03/2026 02:30', /skipped hour/], ['start', '12/18/2026 13:29', /DD\/MM/]
+  ]) {
+    page.$(name).value = value;
+    assert.equal(page.resolve(), null);
+    assert.equal(page.$('prepare').disabled, true);
+    assert.equal(page.$(name)['aria-invalid'], 'true');
+    assert.match(page.$('range').textContent, reason);
+  }
+});
+
+test('Local entries use the earlier match and preserve untouched repeated times and microseconds', () => {
+  const page = diagnosticPeriod('25/10/2026 02:30', '25/10/2026 04:00');
+  const saved = '2026-10-25T01:30:12.123456+00:00';
+  assert.equal(localInstant('2026-10-25T02:30', page.zone, saved), saved);
   assert.equal(localInstant('2026-10-25T02:31', page.zone, saved), '2026-10-25T00:31:00.000Z');
-  assert.deepEqual(DiagnosticsPage.prototype.range.call(page), {start: '2026-10-25T00:30:00.000Z', end: '2026-10-25T03:00:00.000Z'});
-  assert.deepEqual(DiagnosticsPage.prototype.range.call({...page, exactRange: {start: saved}}),
-    {start: saved, end: '2026-10-25T03:00:00.000Z'});
-  controls.start.value = '2026-03-29T02:30';
-  assert.equal(DiagnosticsPage.prototype.range.call(page), null);
+  assert.deepEqual(page.resolve(), {start: '2026-10-25T00:30:00.000Z', end: '2026-10-25T03:00:00.000Z'});
+  page.$('start').dataset.instant = saved;
+  page.$('end').value = '25/10/2026 04:01';
+  assert.deepEqual(page.resolve(), {start: saved, end: '2026-10-25T03:01:00.000Z'});
+  page.$('end').value = '25/10/2026 02:30';
+  page.$('end').dataset.instant = '2026-10-25T01:30:12.123457+00:00';
+  assert.equal(page.resolve().start, saved);
+});
+
+test('Diagnostics separates field exclusions, omitted decisions, unavailable context and gaps by scope', () => {
+  const omissions = {};
+  for (const [kind, fields, records] of [['measurement', 4, 1582], ['command_intent', 2, 764]]) {
+    for (let i = 0; i < fields; i++) omissions[`unsupported_event_field:${kind}:synthetic${i}`] = records;
+  }
+  assert.equal(Object.values(omissions).reduce((a,b) => a+b), 7856);
+  assert.equal(coverageWarnings({omissions}, true), '');
+  const series = {load_samples: {selected_gap_count: 3}, background_samples: {selected_gap_count: 2},
+    measurement: {selected_gap_count: 0, gap_count: 4}};
+  assert.equal(coverageWarnings({omissions, series}, true), 'Sampling gaps over 5 minutes occurred in load and background history.');
+  assert.equal(coverageWarnings({omissions, series}, false), 'Sampling gaps over 5 minutes occurred in measurement history.');
+  omissions.corrupt_sensitive_or_unsupported_decision = 1;
+  const boundary = {applicable: true, missing_accepted_baseline: true, missing_observation_context: ['observed']};
+  const text = coverageWarnings({omissions, series, boundary}, true);
+  assert.match(text, /1 decision was omitted/);
+  assert.match(text, /accepted schedule before the start/);
+  assert.match(text, /No observation/);
+  assert.doesNotMatch(text, /7,?85|measurement/);
+  assert.equal(coverageWarnings({boundary: {...boundary, applicable: false}}, false), '');
+  assert.match(coverageWarnings({omissions: {invalid_timestamp: 1}}, true), /invalid timestamps/);
+  assert.match(coverageWarnings({omissions: {unresolved_predecessor: 1}}, true), /earlier decision/);
+  assert.match(coverageWarnings(null, true), /unavailable/);
 });
 
 test('Diagnostics only offers the accepted schedule and the open issue without reading the archive', () => {
@@ -2510,10 +2580,12 @@ test('Calculation history distinguishes recorded outcomes from the current sched
 
 test('Diagnostics preserves exact captured boundaries and uses discovered ingress download paths', () => {
   const exactRange = {start: '2026-10-23T00:00:00.123Z', end: '2026-10-24T00:00:00.124Z'};
-  assert.equal(DiagnosticsPage.prototype.range.call({exactRange}), exactRange);
+  const page = diagnosticPeriod('23/10/2026 02:00', '24/10/2026 02:00');
+  for (const name of ['start', 'end']) page.$(name).dataset.instant = exactRange[name];
+  assert.deepEqual(page.resolve(), exactRange);
   const anchor = {};
-  DiagnosticsPage.prototype.link.call({job: {id: 'opaque'}, $: () => anchor,
-    downloadUrl: path => `/api/hassio_ingress/synthetic/${path}`}, 'download', 'dataset');
+  DiagnosticsPage.prototype.link.call({
+    downloadUrl: path => `/api/hassio_ingress/synthetic/${path}`}, anchor, {id: 'opaque'}, 'dataset');
   assert.equal(anchor.href, '/api/hassio_ingress/synthetic/diagnostics/opaque/download/dataset');
   assert.equal(anchor.download, 'energymanager-dataset.zip');
 });
@@ -2527,10 +2599,20 @@ test('Diagnostics renders cancellation, expiry and failure without starting anot
     };
     DiagnosticsPage.prototype.render.call({job: {state, stage: `Synthetic ${state}`}, artifacts: [], $, resolve() {}});
     assert.equal($('status').textContent, `Synthetic ${state}`);
-    assert.equal($('download').hidden, true);
+    assert.equal($('ready').hidden, true);
     assert.equal($('cancel').hidden, true);
     assert.equal($('check').disabled, false);
   }
+});
+
+test('Diagnostics keeps an export request error visible through routine status refreshes', async () => {
+  const error = {};
+  const page = Object.assign(Object.create(DiagnosticsPage.prototype), {$: () => error, render() {}});
+  await page.perform(async () => { throw new Error('Remove an earlier export'); });
+  await page.perform(async () => ({timezone: 'UTC', job: null}), true);
+  assert.equal(error.textContent, 'Remove an earlier export');
+  await page.perform(async () => ({timezone: 'UTC', job: {state: 'running'}}));
+  assert.equal(error.textContent, '');
 });
 
 test('Diagnostics never drops a human action while status polling is in flight', async () => {
@@ -2667,7 +2749,7 @@ test('A later input refresh keeps the failed attempt and shows remaining authori
 });
 
 test('Loading available dates preserves a period edited before the query returned', async () => {
-  const page = {edited: true, $: () => ({}), stamp: value => value,
+  const page = {edited: true, canInitialize: DiagnosticsPage.prototype.canInitialize, $: () => ({}), zone: 'Europe/Brussels',
     api: async path => {
       assert.equal(path, 'diagnostics/dates');
       return {first: '2026-12-01T05:30:00Z', last: '2026-12-18T07:00:00Z'};

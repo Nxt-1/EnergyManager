@@ -1,3 +1,4 @@
+import {localStamp} from './date-time.js';
 import {DiagnosticsPage, diagnosticsAttention} from './diagnostics.js';
 import {ApplianceProfilesPage} from './appliance-profiles.js';
 import {
@@ -117,9 +118,9 @@ export async function mountApplication(root, options = {}) {
   const measured = (content, key, label, className = 'history-reading') => historyReading(content, sourceIds(key),
     {native: options.native, demo: state.demo, label, className});
   const profilesPage = new ApplianceProfilesPage($('profiles-panel'), api, lifecycle.signal, {native: options.native});
-  const diagnosticsPage = new DiagnosticsPage($('diagnostics-panel'), api, lifecycle.signal, options.downloadUrl);
   const settingsPage = new SettingsPage($('settings-panel'), api, lifecycle.signal);
   const dateTimePicker = new DateTimePicker(() => state.policy.timezone, () => state.now, root);
+  const diagnosticsPage = new DiagnosticsPage($('diagnostics-panel'), api, lifecycle.signal, dateTimePicker, options.downloadUrl);
   const evPage = new EVSchedulePage($('ev-panel'), {
     api,
     dateTimePicker,
@@ -434,7 +435,7 @@ export async function mountApplication(root, options = {}) {
     const choiceText = issue => {
       let text = issue.text;
       for (const at of [issue.expiry, issue.option?.deadline]) {
-        if (at) text = text.replaceAll(at, evIncidentTime(at, state.policy.timezone));
+        if (at) text = text.replaceAll(at, localStamp(at, state.policy.timezone));
       }
       return text;
     };

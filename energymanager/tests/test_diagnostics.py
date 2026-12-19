@@ -90,6 +90,9 @@ def test_consistent_archive_selection_boundary_hashes_and_privacy(tmp_path):
         assert {row['sequence'] for row in boundary} == {1, 2}
         coverage = json.loads(archive.read('coverage.json'))
         assert coverage['boundary']['accepted_decision_included']
+        assert manifest['completeness_limitations'] == coverage['limitations']
+        assert manifest['validation_failures'] == coverage['omissions']
+        assert manifest['boundary'] == coverage['boundary']
         assert coverage['boundary']['missing_observation_context'] == ['measurement']
         assert coverage['omissions']['corrupt_sensitive_or_unsupported_decision'] == 1
         assert coverage['series']['measurement']['gap_count'] >= 1
@@ -447,3 +450,24 @@ def test_short_export_reads_only_period_and_context(tmp_path):
     assert job['coverage']['boundary']['latest_context_sequences'] == {'measurement': 5001}
     manager.executor.shutdown()
     store.close()
+
+
+def test_brussels_sixteen_minute_dataset_excludes_end(tmp_path):
+    source = tmp_path / 'synthetic.sqlite'
+    store = Store(source)
+    start = datetime(2026, 12, 18, 12, 29, tzinfo=UTC).timestamp()
+    store.connection.executemany('INSERT INTO load_samples VALUES (?,?)',
+                                 [(start + delta, 123) for delta in (0, 300, 601, 959, 960)])
+    store.connection.commit()
+    store.close()
+    manager = Diagnostics(source, 'Europe/Brussels')
+    manager.initialize()
+    manager.start('dataset', {'start': '2026-12-18T12:29:00.000Z', 'end': '2026-12-18T12:45:00.000Z'})
+    job = wait(manager)
+    assert job['state'] == 'ready', job
+    assert job['coverage']['series']['load_samples']['selected_gap_count'] == 2
+    with zipfile.ZipFile(manager.acquire(job['id'], 'dataset')) as archive:
+        samples = [json.loads(line)['at'] for line in archive.read('load_samples.jsonl').splitlines()]
+        assert sorted(samples) == [start, start + 300, start + 601, start + 959]
+    manager.release(job['id'])
+    manager.executor.shutdown()

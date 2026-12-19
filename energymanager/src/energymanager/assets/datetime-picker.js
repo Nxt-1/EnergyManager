@@ -1,4 +1,4 @@
-import {clockValue, localDateTime, localInstant, monthDays, validLocal} from './date-time.js';
+import {clockValue, dayFirst, parseDayFirst, localDateTime, localInstant, monthDays, validLocal} from './date-time.js';
 
 const pad = value => String(value).padStart(2, '0');
 const dateLabel = (value, options) => new Date(value + 'T12:00Z').toLocaleDateString('en-GB', {
@@ -32,6 +32,7 @@ export class DateTimePicker {
     this.dialog.querySelector('#picker-apply').onclick = () => this.apply();
     this.dialog.querySelector('#picker-clear').onclick = () => {
       this.setValue(this.input, null);
+      if (this.inline) this.input.dispatchEvent(new Event('input', {bubbles: true}));
       this.dialog.close();
     };
     this.dialog.querySelector('#picker-keyboard').onclick = () => {
@@ -59,21 +60,31 @@ export class DateTimePicker {
     this.dialog.addEventListener('close', () => this.fields.get(this.input)?.button.focus());
   }
 
-  bind(input, label, required = false) {
-    input.type = 'hidden';
+  bind(input, label, required = false, {inline = false} = {}) {
+    if (!inline) input.type = 'hidden';
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'datetime-field';
     button.onclick = () => this.open(input);
     input.after(button);
-    this.fields.set(input, {label, required, button});
+    if (inline) {
+      button.textContent = 'Pick';
+      button.setAttribute('aria-label', `Choose ${label} date and time`);
+      button.setAttribute('aria-haspopup', 'dialog');
+    }
+    this.fields.set(input, {label, required, button, inline});
     this.setValue(input, null);
   }
 
   setValue(input, instant) {
     input.value = instant ? localDateTime(instant, this.zone()) : '';
+    const {label, button, inline} = this.fields.get(input);
+    if (inline) {
+      input.value = dayFirst(input.value);
+      input.dataset.instant = instant || '';
+      return;
+    }
     input.dataset.instant = instant ? new Date(instant).toISOString() : '';
-    const {label, button} = this.fields.get(input);
     const text = instant ? `${dateLabel(input.value.slice(0, 10), {
       day: 'numeric', month: 'short', year: 'numeric'
     })} · ${input.value.slice(11)}` : 'Choose date & time';
@@ -97,7 +108,10 @@ export class DateTimePicker {
   open(input) {
     this.input = input;
     const departure = [...this.fields].find(([field, metadata]) => metadata.required && field.form === input.form)?.[0].value;
-    this.draft = input.value || departure || localDateTime(this.now(), this.zone());
+    this.inline = this.fields.get(input).inline;
+    const value = this.inline ? parseDayFirst(input.value) : input.value;
+    this.draft = (this.inline && !validLocal(value) ? '' : value) || departure || localDateTime(this.now(), this.zone());
+    this.dialog.querySelector('#picker-keyboard').hidden = this.inline;
     this.month = this.draft.slice(0, 7);
     this.view = 'date';
     this.part = 'hour';
@@ -112,7 +126,7 @@ export class DateTimePicker {
   render() {
     const date = this.draft.slice(0, 10);
     const dateButton = this.dialog.querySelector('#picker-date');
-    dateButton.textContent = dateLabel(date, {weekday: 'short', day: 'numeric', month: 'short'});
+    dateButton.textContent = this.inline ? dayFirst(date) : dateLabel(date, {weekday: 'short', day: 'numeric', month: 'short'});
     const timeButton = this.dialog.querySelector('#picker-time');
     timeButton.textContent = this.draft.slice(11);
     dateButton.setAttribute('aria-pressed', String(this.view === 'date'));
@@ -248,7 +262,7 @@ export class DateTimePicker {
       return;
     }
     this.setValue(this.input, selected);
-    this.input.dispatchEvent(new Event('change', {bubbles: true}));
+    this.input.dispatchEvent(new Event(this.inline ? 'input' : 'change', {bubbles: true}));
     this.dialog.close();
   }
 }

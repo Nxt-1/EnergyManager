@@ -1,3 +1,4 @@
+import {localStamp} from './date-time.js';
 import {connectionIcon, evFaultText, evIncidentTime, powerText, watts} from './display.js';
 import {historyReading} from './ha-history.js';
 import {manualSoCMarkup} from './manual-soc.js';
@@ -8,7 +9,7 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
 
 export function progressWarningMarkup(issue, state, {native = false} = {}) {
   const affected = issue.affected_goals || [];
-  const stamp = value => evIncidentTime(value, state.policy?.timezone || 'UTC');
+  const stamp = value => localStamp(value, state.policy?.timezone || 'UTC');
   return `<section class="issue" data-shared-progress="${esc(issue.id)}"><strong>${esc(issue.title)}</strong>
     <p>${esc(issue.action)}</p><details data-progress-warning="${esc(issue.id)}"><summary>Affected goals (${affected.length})</summary>
     <ul>${affected.map(goal => `<li data-goal-id="${esc(goal.id)}" data-goal-revision="${esc(goal.revision)}"><strong>${esc(goal.title)}</strong> · <time datetime="${esc(goal.deadline)}">${esc(stamp(goal.deadline))}</time></li>`).join('')}</ul>

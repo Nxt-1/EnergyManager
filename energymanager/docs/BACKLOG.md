@@ -108,7 +108,7 @@ Specify scope, categories and presentation. Keep measured, planned and model-der
 
 ### ARCH-031 — Date and time retrofit
 
-Accepted convention with deferred implementation. See [date/time proposal](proposals/DATE-TIME.md).
+[Diagnostics](specifications/FRONTEND.md#display-and-source-attribution) implements the convention. The remaining [date/time proposal](proposals/DATE-TIME.md) is deferred.
 
 ### ARCH-032 — Diagnostics page
 

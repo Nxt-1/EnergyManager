@@ -1,3 +1,8 @@
+## 6.0.16 - Diagnostics dates and dataset downloads
+
+- Type installation-local dates and times as DD/MM/YYYY HH:mm or use the calendar and clock. Each dataset keeps its own period, duration and coverage download when you change the selection.
+- Diagnostics now highlights omitted decisions, missing context and sampling gaps. Field exclusions and archive details stay in the coverage file.
+
 ## 6.0.15 - Referee departure reminders
 
 - New outbound referee drives get a Google Calendar popup 15 minutes before departure. It moves with the drive. If you change or remove the reminder in Google Calendar, later syncs keep your choice. Existing drives, returns and manual drives stay unchanged.

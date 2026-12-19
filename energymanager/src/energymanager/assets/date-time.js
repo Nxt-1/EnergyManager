@@ -10,6 +10,21 @@ export function localDateTime(instant, zone) {
   return `${parts.year}-${parts.month}-${parts.day}T${parts.hour}:${parts.minute}`;
 }
 
+export function dayFirst(value) {
+  return value.replace(/^(\d{4})-(\d{2})-(\d{2})T?/, '$3/$2/$1 ').trim();
+}
+
+export function parseDayFirst(value) {
+  const match = /^(\d{2})\/(\d{2})\/(\d{4}) (\d{2}):(\d{2})$/.exec(value.trim());
+  return match ? `${match[3]}-${match[2]}-${match[1]}T${match[4]}:${match[5]}` : '';
+}
+
+export function localStamp(instant, zone, seconds = true) {
+  if (!instant || !Number.isFinite(Date.parse(instant))) return 'Unknown time';
+  const stamp = dayFirst(localDateTime(instant, zone));
+  return seconds ? stamp + ':' + String(new Date(instant).getUTCSeconds()).padStart(2, '0') : stamp;
+}
+
 export function validLocal(value) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value)) return false;
   const [year, month, day, hour, minute] = value.split(/[-T:]/).map(Number);
