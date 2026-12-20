@@ -4,15 +4,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Published baseline
 
-| Evidence as of 19 December 2026 | Version | Source |
+| Evidence as of 20 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.6** · [1acf420](https://github.com/Nxt-1/EnergyManager/commit/1acf420a442eae71dd886a04096e921845a67ee3) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50514312932), including publication. Registry verification remains open. |
-| Last independently verified image | **6.1.5** · [6ba41bb](https://github.com/Nxt-1/EnergyManager/commit/6ba41bb1ba023397d20f384a4e01cbb519c8d98e) | GHCR version and linux/amd64 provenance in `runs/heat-pump-615/registry-615/verified.json`. |
+| On main and published | **6.1.7** · [c9c580c](https://github.com/Nxt-1/EnergyManager/commit/c9c580ce97992ae52eaac9e30e87b4b2437813a5) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50526135014), including publication. |
+| Last independently verified image | **6.1.7** · [c9c580c](https://github.com/Nxt-1/EnergyManager/commit/c9c580ce97992ae52eaac9e30e87b4b2437813a5) | GHCR version and linux/amd64 provenance in `runs/market-617/registry-617/verified.json`. See `checkpoints/market-617.md`. |
 | Last operator-reported installation | **6.1.5** | `checkpoints/heat-pump-615.md`. Live sensor archiving remains unverified. |
 
 ## Active implementations
 
-**Implementation - Market and diagnostics 6.1.7** (`01a28f94-64eb-7772-898c-f746fd38aab1`), paired with Evaluate Elia data collection handoff (`01a28e88-7dc8-75c3-b811-468566fa586c`), owns `codex/market-617` in worktree 6870. Authorized for main and publication of the informational Market tab, editable import estimate and Data collection details only. Verify offline, then check CI, publication and registry provenance in `checkpoints/market-617.md`. No installation.
+**Implementation - Market labels and browser…** (`01a2933e-32ca-7db0-987d-e4aeb46820e7`), paired with Evaluate Elia data collection handoff (`01a28e88-7dc8-75c3-b811-468566fa586c`), owns `codex/market-618` in `runs/market-618/source` for worktree 9d98. Authorized for 6.1.8 on main and publication of Market headings, Diagnostics timing and browser price-mode preference. Verify offline, then check CI, publication and image provenance in `checkpoints/market-618.md`. No installation.
 
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 
@@ -32,5 +32,5 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 ## Preserved local work
 
 - **Project cleanup** (`01a28ea8-96cd-7933-9f8a-34b7b165eb83`). See `checkpoints/project-cleanup-20261219/README.md` for the cleanup report.
-- Keep `codex/dashboard-cleanup-agents` and `backup/dashboard-cleanup` pending a dashboard decision. Review stashes and modified or historical checkouts separately, including `checkouts/ev-a002`, `checkouts/v4-7` and `codex/v6-f7`. Keep LP research and original datasets.
+- Keep `codex/dashboard-cleanup-agents` and `backup/dashboard-cleanup` pending a dashboard decision. Review remaining modified or historical checkouts separately, including `codex/v6-f7`. Windows blocked removal of some EV-A002 and V4.7 test and package files. See the cleanup report for paths. Keep LP research and original datasets.
 - Earlier drafts remain in `checkpoints/docs-restructure-20261129T082434Z/before.zip`, `history/documentation-review-2026-11-18/` and `history/instruction-review-2026-11-13/`. Preserve installation backups and user-supplied evidence.

@@ -87,7 +87,11 @@ Support tap, click and keyboard access to the segments. Start the compact dialog
 
 Show two Brussels delivery days starting today or earlier. Provide previous, next and return-to-today actions. Plot signed [Elia](PERSISTENCE.md#belgian-market-archive) steps in c€/kWh at archived resolution with touch, pointer and keyboard inspection. Keep gaps open. Distinguish pending publication from retries. Mark now when visible.
 
-Switch between wholesale and [estimated import](ECONOMICS.md#informational-import-estimate). Show the first day's low, average and high over known intervals with partial counts, plus current price or, in history, next-day average. Highlight the selected cheapest contiguous 1, 2 or 4 elapsed hours by duration-weighted average across both days. Start at interval boundaries, from now for today's view. Skip incomplete windows. Prefer the earliest tie. Show unavailability explicitly. Preview tariff edits in the inspected interval's breakdown.
+Centre headings over the plotted days. Use Today and Tomorrow without dates in the current view and dates in history and tooltips. While tomorrow’s publication is pending, show **Tomorrow · expected at 13:00** before 13:30 Brussels time and **Tomorrow · awaiting publication** from 13:30. Use the same wording in the Diagnostics summary. When complete, show **Tomorrow** above the chart and **Tomorrow published** in Diagnostics. Keep missing counts, partial data, retries and unavailability distinct. Omit publication status from the legend.
+
+Remember Wholesale or My tariff ([estimated import](ECONOMICS.md#informational-import-estimate)) in browser-local storage only. Default to Wholesale without a valid preference and keep switching available if storage fails.
+
+Show the first day's low, average and high over known intervals with partial counts, plus current price or, in history, next-day average. Highlight the selected cheapest contiguous 1, 2 or 4 elapsed hours by duration-weighted average across both days. Start at interval boundaries, from now for today's view. Skip incomplete windows. Prefer the earliest tie. Show unavailability explicitly. Preview tariff edits in the inspected interval's breakdown.
 
 ## Graph history and quarter peaks
 

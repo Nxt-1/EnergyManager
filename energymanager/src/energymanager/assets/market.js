@@ -2,6 +2,7 @@ import {dayFirst, localDateTime, localStamp} from './date-time.js';
 
 const zone = 'Europe/Brussels';
 const hour = 3600000;
+const modeKey = 'energymanager.market.mode.v1';
 const clock = time => localDateTime(time, zone).slice(11);
 const stamp = slot => slot ? `${clock(slot.start)} – ${clock(slot.end)}` : 'No price';
 const price = value => Number.isFinite(value) ? value.toFixed(2) : '—';
@@ -60,11 +61,21 @@ function daily(slots, index) {
   return {low: valid[0], high: valid.at(-1), average, count: valid.length, missing: day.length - valid.length};
 }
 
-export function publication(state, count, missing) {
-  if (missing === 0 && count) return 'Tomorrow published';
+export function publication(state, now, missing) {
+  if (state === 'complete') return 'Tomorrow published';
   if (state === 'retry') return 'Tomorrow · retry pending';
-  if (count) return missing == null ? 'Tomorrow partial' : `Tomorrow partial · ${missing} missing`;
-  return state === 'awaiting publication' ? 'Tomorrow awaiting publication' : 'Tomorrow unavailable';
+  if (state === 'partial') return missing ? `Tomorrow partial · ${missing} missing` : 'Tomorrow partial';
+  if (state !== 'awaiting publication') return 'Tomorrow unavailable';
+  return clock(now) < '13:30' ? 'Tomorrow · expected at 13:00' : 'Tomorrow · awaiting publication';
+}
+
+function tomorrowHeading(state, now, day) {
+  if (!day.missing) return 'Tomorrow';
+  if (day.count) {
+    const partial = publication('partial', now, day.missing);
+    return state === 'retry' ? partial + ' · retry pending' : partial;
+  }
+  return publication(state === 'complete' ? null : state, now);
 }
 
 function drawChart(svg, slots, now, best, current, boundary) {
@@ -144,8 +155,7 @@ const template = `<section data-main>
     <div class="market-days" data-days></div>
     <div class="market-chart"><svg data-chart tabindex="0" role="slider" aria-label="Inspect delivery price"
       aria-valuemin="0"></svg><output data-tip hidden></output></div>
-    <div class="market-row market-legend"><span data-series></span><span data-best></span>
-      <span data-publication></span></div>
+    <div class="market-row market-legend"><span data-series></span><span data-best></span></div>
   </article>
   <article class="card"><div class="market-row"><h2 data-periods></h2><small>Average price · c€/kWh</small></div>
     <div class="market-windows">${[1,2,4].map(h => `<button data-hours="${h}"></button>`).join('')}</div>
@@ -188,6 +198,11 @@ export class MarketPage {
     this.hours = 2;
     this.request = 0;
     this.today = true;
+    try {
+      this.tariff = globalThis.localStorage?.getItem(modeKey) === 'tariff';
+    } catch {
+      this.tariff = false;
+    }
     get('main').hidden = true;
     get('wholesale').onclick = () => this.setMode(false);
     get('import').onclick = () => this.setMode(true);
@@ -281,6 +296,10 @@ export class MarketPage {
     } catch (error) {
       if (id !== this.request) return;
       this.failedDay = day;
+      if (this.today && this.data?.publication === 'awaiting publication') {
+        this.data.publication = null;
+        this.render();
+      }
       get('status').textContent = error.message;
       get('reload').hidden = false;
     } finally {
@@ -290,6 +309,11 @@ export class MarketPage {
 
   setMode(tariff) {
     this.tariff = tariff;
+    try {
+      globalThis.localStorage?.setItem(modeKey, tariff ? 'tariff' : 'wholesale');
+    } catch {
+      // Storage can be blocked or full. Keep the selection for this page.
+    }
     this.render();
   }
 
@@ -351,18 +375,18 @@ export class MarketPage {
     const stat = (title, value, note) => `<div><span>${title}</span><div><b>${price(value)}</b> c€/kWh</div>
       <small>${note}</small></div>`;
     const average = (day, title, caption) => stat(title, day.average,
-      day.missing ? `${day.count} of ${day.count + day.missing} intervals` : caption);
+      day.missing ? `${day.count} of ${day.count + day.missing} intervals · ${day.missing} missing` : caption);
     get('metrics').innerHTML = (this.today ?
       stat('Current price', this.current?.value, stamp(this.current)) : average(first, 'Average', label(0))) +
       stat('Lowest', first.low?.value, stamp(first.low)) +
       (this.today ? average(first, 'Average', `Today · ${first.count * data.days[0].minutes / 60} hours`) :
         average(second, 'Next day avg.', label(1))) +
       stat('Highest', first.high?.value, stamp(first.high));
-    get('days').innerHTML = data.days.map((d,i) =>
-      `<span>${this.today ? label(i) + ' · ' : ''}${dayFirst(d.date)}</span>`).join('');
-    get('publication').textContent = this.today ?
-      (first.missing ? `${first.missing} missing today · ` : '') + publication(data.publication, second.count, second.missing) :
-      (first.missing + second.missing ? `${first.missing + second.missing} missing intervals` : 'Historical prices');
+    const headings = get('days');
+    // Match the plot's elapsed-time split even on 23- and 25-hour delivery days.
+    headings.style.gridTemplateColumns = data.days.map(d => d.minutes * d.eur_mwh.length + 'fr').join(' ');
+    const tomorrow = this.today ? tomorrowHeading(data.publication, this.now, second) : label(1);
+    headings.innerHTML = `<span>${label(0)}</span><span>${tomorrow}</span>`;
     get('periods').textContent = this.today ? 'Cheapest upcoming periods' : 'Cheapest periods in view';
     for (const button of this.root.querySelectorAll('[data-hours]')) {
       const hours = Number(button.dataset.hours), selected = hours === this.hours;

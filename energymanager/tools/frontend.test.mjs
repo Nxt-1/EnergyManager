@@ -2929,9 +2929,24 @@ test('Synthetic collection summary distinguishes current publications, retries, 
     current_tomorrow:{day:'2026-12-20',state:'awaiting publication',missing:96},
     history_price:{coverage:{missing:3}}};
   assert.deepEqual(collectionSummary(market,now,'Europe/Brussels'),['1 of 4 Elia feeds current',
-    'Updated 19/12/2026 14:00:00','Tomorrow awaiting publication','3 historical price gaps']);
+    'Updated 19/12/2026 14:00:00','Tomorrow · awaiting publication','3 historical price gaps']);
   assert.equal(collectionSummary(market,'2026-12-19T23:01Z','Europe/Brussels')[2],'Tomorrow unavailable');
-  assert.match(publication('retry',0,96),/retry/);
-  assert.equal(publication('complete',96,0),'Tomorrow published');
-  assert.match(publication('partial',95,1),/1 missing/);
+  assert.match(publication('retry',now,96),/retry/);
+  assert.equal(publication('complete',now,0),'Tomorrow published');
+  assert.match(publication('partial',now,1),/1 missing/);
+});
+
+test('Synthetic publication timing follows Brussels in winter and summer regardless of display zone', () => {
+  for (const [day,hour] of [['2026-12-19',12],['2026-06-19',11]]) {
+    const row = {day:day.slice(0,8)+'20',state:'awaiting publication',missing:96};
+    const summary = time => collectionSummary({current_tomorrow:row},day+'T'+hour+time+'Z','America/New_York')[2];
+    assert.equal(summary(':29:59'),'Tomorrow · expected at 13:00');
+    assert.equal(summary(':30:00'),'Tomorrow · awaiting publication');
+    row.state = 'complete';
+    assert.equal(summary(':25:00'),'Tomorrow published');
+    row.state = 'retry';
+    assert.equal(summary(':25:00'),'Tomorrow · retry pending');
+    row.state = 'checking';
+    assert.equal(summary(':25:00'),'Tomorrow unavailable');
+  }
 });

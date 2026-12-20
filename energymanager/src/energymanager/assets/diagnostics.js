@@ -124,7 +124,7 @@ export function collectionSummary(market, now, zone) {
   const partial = current.filter(row => row.state === 'partial').length;
   return [current.length + ' of 4 Elia feeds current' + (partial ? ' · ' + partial + ' partial' : ''),
     latest ? 'Updated ' + localStamp(latest, zone) : 'Awaiting update',
-    publication(state, ['complete', 'partial'].includes(state), state === 'complete' ? 0 : row?.missing),
+    publication(state, now, row?.missing),
     gaps == null ? 'History unavailable' : gaps + ' historical price gap' + (gaps === 1 ? '' : 's')];
 }
 
@@ -510,6 +510,7 @@ export class DiagnosticsPage {
         this.render();
       } catch (error) {
         this.pollError = polling;
+        if (polling) this.$('feeds').textContent = 'Elia update unavailable';
         this.$('error').textContent = error.message;
       } finally {
         this.busy = false;

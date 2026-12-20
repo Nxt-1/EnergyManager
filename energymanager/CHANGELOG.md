@@ -1,3 +1,8 @@
+## 6.1.8 - Market headings and browser preference
+
+- Market now centres each day above its prices. Tomorrow’s heading and Diagnostics show “expected at 13:00” until 13:30 Brussels time, then “awaiting publication” if prices are still pending. History keeps the dates.
+- The browser remembers your last choice of Wholesale or My tariff.
+
 ## 6.1.7 - Electricity market and data collection
 
 - Explore Belgian wholesale prices and the cheapest available 1, 2 and 4 hour periods in Market. Switch to My tariff for estimated import prices and edit the Energie.be preset for Fluvius Antwerpen. Planning, forecasts and control are unchanged.
