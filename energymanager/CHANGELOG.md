@@ -1,3 +1,8 @@
+## 6.1.11 - Automatic washing machine recordings
+
+- Choose a program and arm the recorder. EnergyManager detects when laundry is ready and adds usable cycles to the average automatically. It learns from confirmed cycles and updates earlier estimates.
+- Interrupted runs and suspected dryer overlap stay outside the average with an explanation. You can inspect, adjust or remove recordings at any time. Existing saved trims and membership choices are preserved.
+
 ## 6.1.10 - EV consumption learning
 
 - EnergyManager learns from FordConnect Query drives, including unscheduled journeys and available Recorder history. Diagnostics shows measurement quality and compares shadow estimates with the fixed rate.

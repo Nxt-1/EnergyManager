@@ -2054,6 +2054,32 @@ test('folded program headers retain average/count summaries and recording entrie
 });
 
 
+test('washer confidence is diagnostic and excluded cycles have no save or review prompt',async () => {
+  const panel={scrollIntoView(){},querySelector:()=>({})};
+  const container={dataset:{profileRecordings:'washing_machine'},contains:()=>false,querySelector:()=>null};
+  const base={machine:'washing_machine',program:'white',source:'washer',armed_at:'2026-11-08T12:00Z',
+    points:[{seconds:0,power_w:20},{seconds:3000,power_w:3}],sample_count:2,entity_id:'sensor.synthetic'};
+  const recordings=[{...base,id:'a',status:'excluded',error:'Possible <dryer> overlap'},
+    {...base,id:'b',status:'saved',included:true,summary:{duration_seconds:2500,energy_kwh:0.4,start_seconds:0,end_seconds:2500},
+      detection:{confidence:'fallback',reason:'Learned delay',spin_seconds:2440,end_seconds:2500}}];
+  const page={library:{revision:7,programs:{washing_machine:{white:'Synthetic'}},profiles:{},recordings},
+    signal:{aborted:false},api:async path=>recordings.find(r=>path.endsWith(r.id)),closeReview(){},
+    root:{querySelector:()=>panel,querySelectorAll:()=>[container],getRootNode:()=>({activeElement:null}),append(){}},
+    renderRecordings(){},mountChart(){},syncTrim(){}};
+  assert.equal(recorderFeedback(page.library,'washing_machine'),null);
+  ApplianceProfilesPage.prototype.renderRecordings.call(page);
+  assert.match(container.innerHTML,/Included .* Estimated/);
+  assert.match(container.innerHTML,/Remove from average/);
+  assert.match(container.innerHTML,/Possible &lt;dryer&gt; overlap/);
+  await ApplianceProfilesPage.prototype.review.call(page,'a');
+  assert.match(panel.innerHTML,/Excluded from the program average/);
+  assert.doesNotMatch(panel.innerHTML,/data-profile-trim|Save and add|Finish the recording/);
+  await ApplianceProfilesPage.prototype.review.call(page,'b');
+  assert.match(panel.innerHTML,/Learned delay.*2440.0 s.*2500.0 s/);
+  assert.match(panel.innerHTML,/Adjust trim/);
+  assert.match(panel.innerHTML,/data-profile-form="revise"/);
+});
+
 test('monthly peak history holds exact values through rises and resets, breaking at missing readings', async () => {
   const {stepPoints} = await import('../src/energymanager/assets/graph-history.js');
   const start = Date.parse('2026-11-01T00:00Z');

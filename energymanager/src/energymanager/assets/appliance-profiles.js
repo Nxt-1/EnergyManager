@@ -13,12 +13,21 @@ const programLabel = value => {
 };
 const decimal = (value, digits = 2) => value === null || value === undefined ? '—' : Number(value).toFixed(digits);
 
+function washerEvidence(recording) {
+  const detection = recording.detection;
+  if (!detection?.confidence) return '';
+  const label = detection.confidence === 'fallback' ? 'Estimated' : 'Detected';
+  const timing = `Final spin ended at ${decimal(detection.spin_seconds, 1)} s. Laundry ready at ${decimal(detection.end_seconds, 1)} s.`;
+  return `<p>${label} · ${escapeHTML(detection.confidence)} · ${escapeHTML(detection.reason)}. ${timing}
+    ${recording.manual_trim ? 'The manual trim takes precedence.' : ''}</p>`;
+}
+
 export function recorderFeedback(library, machine, elapsedSeconds = 0, statusAvailable = true) {
   if (machine === 'dishwasher' && library.bosch?.enabled) return null;
   const unavailable = program => ({state:'unavailable', text:`⚠ ${program ? program+' · ' : ''}Recorder status unavailable · Power unavailable`});
   if (!Array.isArray(library.recordings)) return unavailable('');
   const recording = library.recordings.find(row => row.machine === machine && row.source !== 'bosch'
-    && !['saved','review','cancelled','discarded'].includes(row.status));
+    && !['saved','review','excluded','cancelled','discarded'].includes(row.status));
   if (!recording) return null;
   const program = library.programs?.[machine]?.[recording.program] ?? recording.program ?? '';
   const snapshotAt = Date.parse(library.now), maximumAge = library.maximum_gap_seconds;
@@ -171,7 +180,7 @@ export class ApplianceProfilesPage {
       <button type="button" data-profile-command="bosch-power">Power on</button></form>
       <p data-bosch-command role="status"></p><div data-managed-deadline></div>
       <p data-managed-warning role="status"></p><div class="actions"><button type="button" data-profile-command="run-ready">Ready</button>
-      <button type="button" data-profile-command="run-cancel" hidden>Cancel queued run</button></div><div data-managed-state></div>` : '<p>Manually started cycles · recorded with a dedicated power sensor.</p>'}
+      <button type="button" data-profile-command="run-cancel" hidden>Cancel queued run</button></div><div data-managed-state></div>` : '<p>Choose a program and arm the recorder. Usable cycles join the average automatically.</p>'}
       <div data-appliance-detail="${machine}" hidden>
       ${bosch ? `<p class="notice">With Bosch connected, the dishwasher reports when a program starts and finishes, including starts from the panel or app. The Refoss meter records power use. Complete cycles join the program average automatically. You can inspect them or remove them from the average later. Start now sends a command immediately. Ready uses the profile and your latest finish to plan a start.</p>
       <p class="muted" data-bosch-details></p><div class="actions" data-bosch-modifiers></div>
@@ -183,11 +192,12 @@ export class ApplianceProfilesPage {
       <button type="submit">Save Bosch mappings</button></form></details>` : ''}
       <details><summary>Recording settings</summary>
       <form data-profile-form="configure" data-machine="${machine}" data-revision="${library.revision}" class="profile-form">
-      <label>Dedicated power sensor<input name="entity_id" list="profile-power-entities" value="${escapeHTML(settings.entity_id)}" placeholder="sensor.…" autocomplete="off"></label>
+      <label>${bosch ? 'Dedicated power sensor' : 'Washer power sensor'}<input name="entity_id" list="profile-power-entities" value="${escapeHTML(settings.entity_id)}" placeholder="sensor.…" autocomplete="off"></label>
       <label>Idle / start threshold (W)<input name="start_threshold_w" type="number" min="0.1" max="100000" step="0.1" required value="${settings.start_threshold_w}"></label>
-      <label>Finish after idle (minutes)<input name="idle_timeout_minutes" type="number" min="1" max="120" step="0.1" required value="${settings.idle_timeout_minutes}"></label>
+      <label>${bosch ? 'Finish after idle' : 'Idle timeout without a final spin'} (minutes)<input name="idle_timeout_minutes" type="number" min="1" max="120" step="0.1" required value="${settings.idle_timeout_minutes}"></label>
       <button type="submit">Save recording settings</button></form>
-      <p class="muted" data-manual-idle>Idle settings apply to manually armed captures. Bosch automatic captures finish from operation feedback.</p></details>
+      <p class="muted" data-manual-idle>${bosch ? 'Idle settings apply to manually armed captures. Bosch automatic captures finish from operation feedback.' :
+        'After the final spin, recording continues for up to 15 minutes to check when laundry was ready. Without a spin, the idle timeout is at least three minutes. Suspected dryer overlap stays outside the average.'}</p></details>
       <form data-profile-form="arm" data-machine="${machine}" class="profile-form" ${bosch ? 'data-dishwasher-arm' : ''}>
       ${machine === 'washing_machine' ? `<div class="profile-program-field">
       <span id="washer-program-label">Program</span>
@@ -395,7 +405,7 @@ export class ApplianceProfilesPage {
     this.manualProgramMarkup=markup;
     if (this.reviewed?.machine === 'washing_machine') {
       const heading=this.root.querySelector('[data-profile-review-title]');
-      if (heading) heading.textContent=`${this.reviewed.averaged?'Average':'Review'} · Washing machine · ${programs[this.reviewed.program] ?? this.reviewed.program}`;
+      if (heading) heading.textContent=`${this.reviewed.averaged?'Average':this.reviewed.source==='washer'?'Inspect':'Review'} · Washing machine · ${programs[this.reviewed.program] ?? this.reviewed.program}`;
     }
   }
 
@@ -434,24 +444,27 @@ export class ApplianceProfilesPage {
       const markup = Object.entries(library.programs[machine]).map(([program,label])=>{
         const key = machine+'/'+program, profile = library.profiles[key];
         const recordings = rows.filter(row=>row.program === program), open = this.openPrograms.has(key);
-        const average = profile ? `${profile.recording_count} included · ${decimal(profile.summary.mean_duration_seconds/60,1)} min mean · ${decimal(profile.summary.energy_kwh,3)} kWh mean` : machine === 'dishwasher' ? 'No recordings included' : 'No reviewed recordings included';
+        const average = profile ? `${profile.recording_count} included · ${decimal(profile.summary.mean_duration_seconds/60,1)} min mean · ${decimal(profile.summary.energy_kwh,3)} kWh mean` : 'No recordings included';
         return `<section class="profile-program"><div class="profile-program-heading">
           <button type="button" data-profile-command="program" data-machine="${machine}" data-program="${escapeHTML(program)}" aria-expanded="${open}">
           <strong>${open?'▾':'▸'} ${escapeHTML(machine==='washing_machine'?label:programLabel(label))}</strong><span>${recordings.length} recording${recordings.length===1?'':'s'} · ${escapeHTML(average)}</span></button>
           ${profile?`<button type="button" data-profile-command="average" data-machine="${machine}" data-program="${escapeHTML(program)}">Inspect average</button>`:''}</div>
           <div class="profile-program-recordings" ${open?'':'hidden'}>${recordings.length ? recordings.map(recording=>{
             const identity=escapeHTML(recording.id), expanded=this.expandedRecording===recording.id;
+            const confidence=recording.detection?.confidence;
             const status=recording.source==='bosch' && recording.interrupted ? 'Incomplete' :
               recording.status==='armed'?(recording.idle_seen?'Armed · waiting for start':'Armed · waiting for idle'):recording.status;
             const date=new Date(recording.armed_at).toLocaleString('en-GB',{timeZone:this.timezone || 'Europe/Brussels'});
             return `<section class="profile-recording" data-recording="${identity}"><div class="profile-recording-row">
               <button type="button" class="profile-recording-open" data-profile-command="review" data-id="${identity}" aria-expanded="${expanded}">${expanded?'▾':'▸'} ${escapeHTML(date)}</button>
               <span class="profile-recording-stats">${recording.summary?`${decimal(recording.summary.duration_seconds/60,1)} min · ${decimal(recording.summary.energy_kwh,3)} kWh`:`${recording.sample_count} samples`}</span>
-              <span class="profile-recording-included">${recording.included?'✓ Included':recording.status==='saved'?'Not included':escapeHTML(programLabel(status))}</span>
+              <span class="profile-recording-included">${recording.included?'✓ Included':recording.status==='saved'?'Not included':escapeHTML(programLabel(status))}${recording.manual_trim ? ' · Manual trim' :
+                confidence ? ' · '+(confidence==='fallback'?'Estimated':escapeHTML(programLabel(confidence))) : ''}</span>
               ${recording.status==='saved'?`<button type="button" data-profile-command="select" data-id="${identity}" data-included="${!recording.included}">${recording.included?'Remove from average':'Add to average'}</button>`:
-                recording.status==='recording'?`<button type="button" data-profile-command="finish" data-id="${identity}">Finish recording now</button>`:`<button type="button" data-profile-command="discard" data-id="${identity}">Discard recording</button>`}
+                recording.status==='excluded'?'':recording.status==='recording'?`<button type="button" data-profile-command="finish" data-id="${identity}">${recording.source==='washer'?'Stop and exclude':'Finish recording now'}</button>`:`<button type="button" data-profile-command="discard" data-id="${identity}">Discard recording</button>`}
               </div><div class="profile-recording-details"><details><summary>Details</summary><p>${escapeHTML(recording.notes)}</p>
               <p>${escapeHTML(status)}${recording.source==='bosch'?' · automatic Bosch capture':''} · ${recording.sample_count} samples · ${escapeHTML(recording.entity_id)} · ${historyReading(recording.last_power_w===null?'— W':Math.round(recording.last_power_w)+' W',[recording.entity_id],{native:this.interaction?.native,demo:library.mode==='demo',label:'Recorded power'})}</p>
+              ${washerEvidence(recording)}
               ${recording.error || recording.interruption_reason?`<p class="notice">${escapeHTML(recording.error || recording.interruption_reason)}</p>`:''}
               ${recording.modifiers?`<p>Modifiers at start: ${escapeHTML(Object.entries(recording.modifiers).map(([name,value])=>name+': '+(value??'unavailable')).join(', '))}</p>`:''}</details>
               <details class="profile-delete"><summary>Delete recording…</summary><p>Permanently delete this physical recording, its samples and its contribution. This cannot be undone.</p>
@@ -591,7 +604,7 @@ export class ApplianceProfilesPage {
       this.root.querySelector('#profile-ha-entities').innerHTML = result.entities.map(entity=>`<option value="${escapeHTML(entity.entity_id)}">${escapeHTML(entity.name)} · ${escapeHTML(entity.state)}</option>`).join('');
       this.root.querySelector('#profile-power-entities').innerHTML = result.entities.filter(entity => entity.entity_id.startsWith('sensor.') && ['W', 'kW'].includes(entity.unit))
         .map(entity => `<option value="${escapeHTML(entity.entity_id)}">${escapeHTML(entity.name)} · ${escapeHTML(entity.state)} ${escapeHTML(entity.unit)}</option>`).join('');
-      this.message('Power sensors loaded. Select a dedicated sensor for each machine.');
+      this.message('Power sensors loaded. Select a power sensor for each machine.');
       return;
     }
     if (command === 'review') {
@@ -686,7 +699,7 @@ export class ApplianceProfilesPage {
     const panel = this.root.querySelector('[data-profile-review]');
     panel.hidden = false;
     panel.innerHTML = `<h2 data-profile-review-title>Average · ${machineName(machine)} · ${escapeHTML(this.library.programs[machine][program])}</h2>
-      <p>${profile.recording_count} ${machine === 'dishwasher' ? 'included' : 'reviewed'} recording${profile.recording_count === 1 ? '' : 's'} ·
+      <p>${profile.recording_count} included recording${profile.recording_count === 1 ? '' : 's'} ·
       ${escapeHTML(this.summaryText(profile.summary))}</p>
       <p class="muted">Starts are aligned without stretching time. Each complete cycle contributes zero after its selected end.
       Mean cycle duration: ${decimal(profile.summary.mean_duration_seconds/60,1)} min;
@@ -723,16 +736,19 @@ export class ApplianceProfilesPage {
       end_seconds:recording.suggested_end_seconds ?? duration};
     const saved = recording.status === 'saved';
     const bosch = recording.source === 'bosch';
-    const incomplete = bosch && recording.interrupted;
+    const automatic = bosch || recording.source === 'washer';
+    const incomplete = recording.status === 'excluded' || (automatic && recording.interrupted);
     const editable = !incomplete && (recording.status === 'review' || saved) && duration > 0;
     panel.hidden = false;
-    panel.innerHTML = `<h2 data-profile-review-title>${bosch ? 'Inspect' : 'Review'} · ${machineName(recording.machine)} · ${escapeHTML(recording.machine==='washing_machine' ? (this.library.programs[recording.machine][recording.program] ?? recording.program) : programLabel(this.library.programs[recording.machine][recording.program] ?? recording.program))}</h2>
+    panel.innerHTML = `<h2 data-profile-review-title>${automatic ? 'Inspect' : 'Review'} · ${machineName(recording.machine)} · ${escapeHTML(recording.machine==='washing_machine' ? (this.library.programs[recording.machine][recording.program] ?? recording.program) : programLabel(this.library.programs[recording.machine][recording.program] ?? recording.program))}</h2>
       <p>${escapeHTML(recording.notes)} · ${historyReading(escapeHTML(recording.entity_id || 'History'),[recording.entity_id],{native:this.interaction?.native,demo:this.library.mode==='demo',label:'Recording source'})} · ${escapeHTML(recording.status)}${recording.interruption_reason ? ' · ' + escapeHTML(recording.interruption_reason) : ''}</p>
+      ${washerEvidence(recording)}
+      ${recording.status === 'excluded' && !recording.interruption_reason ? `<p class="notice">${escapeHTML(recording.error)}</p>` : ''}
       ${saved ? '<p class="notice">Changing the trim keeps the original readings and the current inclusion setting.</p>' : ''}
       <div data-profile-graph></div>
       <p class="muted">Gaps are unknown; short measured peaks remain visible. Trim seconds are relative to the detected start.</p>
       ${recording.interrupted ? '<p class="error">Recording interrupted. Record a complete cycle before saving a profile.</p>' : ''}
-      ${bosch && saved ? '<details><summary>Adjust trim</summary>' : ''}
+      ${automatic && saved ? '<details><summary>Adjust trim</summary>' : ''}
       ${editable ? `<form data-profile-trim data-profile-form="${saved ? 'revise' : 'accept'}" data-id="${id}" data-revision="${revision}" class="profile-form">
       <label>Start (seconds)<input name="start_seconds" type="number" min="0" max="${duration}" step="any" value="${selection.start_seconds}" required></label>
       <label>End (seconds)<input name="end_seconds" type="number" min="0" max="${duration}" step="any" value="${selection.end_seconds}" required></label>
@@ -740,8 +756,9 @@ export class ApplianceProfilesPage {
       <label class="profile-check"><input name="reviewed" type="checkbox" required>${saved ? 'Confirm this selection is a complete cycle.' : 'Confirm this is a complete cycle and include it in the program average.'}</label>
       <button type="submit">${saved ? 'Save revised trim' : 'Save and add to average'}</button></form>` : recording.summary ?
       `<p>${escapeHTML(this.summaryText(recording.summary))} · Selected ${selection.start_seconds}–${selection.end_seconds} seconds (shaded)</p>` :
-      incomplete ? '<p>Excluded from the program average.</p>' : '<p>Finish the recording before saving a profile.</p>'}
-      ${bosch && saved ? '</details>' : ''}`;
+      incomplete ? '<p>Excluded from the program average.</p>' :
+      recording.source === 'washer' ? '<p>The recorder checks for laundry readiness automatically.</p>' : '<p>Finish the recording before saving a profile.</p>'}
+      ${automatic && saved ? '</details>' : ''}`;
     this.mountChart(recording,duration > 0 ? selection : null,editable);
     if (editable) this.syncTrim(panel.querySelector('form'));
     panel.scrollIntoView({block:'start'});

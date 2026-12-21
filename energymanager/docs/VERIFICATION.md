@@ -2,6 +2,12 @@
 
 Read the tested revision, scope and limitations before reusing an outcome. Current requirements are in [Architecture](ARCHITECTURE.md). External references below are relative to the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). For moved artifacts use `checkpoints/storage-migration-2026-11-13/migration.json`. Keep supplied data there and preserve original evidence.
 
+## Automatic washer recording
+
+Offline replay on the washer branch based on 6.1.10 used a disposable SQLite store, a synthetic clock and an idle reading before each exported trace. In chronological order, the recorder consumed raw measurements with the supplied program grouping and thresholds. Saved labels, trims, membership and interruption flags were withheld. For seven short tails, simulated sensor unavailability ended observation after the measured evidence. A service restart closed the remaining unfinished trace.
+
+All 24 usable runs contributed once. The initial split of 14 high, five medium and five fallback matched the retrospective comparison. Run 24 had no final spin and remained excluded. All spin times matched within 0.001 s and initial energies within 0.001 Wh of the comparison. The final median moved one fallback endpoint by about 0.16 s. This is regression evidence from the development set. The export contains neither timed completion beeps nor known dryer overlaps. Synthetic tests exercise those load guards, missed measurements, restarts, correction, deletion and frozen plans. See `checkpoints/washer-recording.md` and the private `runs/washer-recording/` replay.
+
 ## 6.1.0 EV continuity
 
 In the 6.0.15 offline replay of the December export, the search produced seven Sunday charging starts even without the previous plan. Rounding power requests below the charger's 1.38 kW minimum produced intermittent 6 A commands. The search missed continuous alternatives that the existing scoring rules preferred. All 16 single-run alternatives tested on 20 or 25 December improved the total score while delivering the same EV energy and meeting all nine goals. Only three reduced stock-adjusted cost. See `checkpoints/ev-fragmentation-20261219.md` and `research/ev-fragmentation-20261219/comparisons.json`.

@@ -9,11 +9,13 @@ import unicodedata
 from collections import deque
 from datetime import datetime
 from hashlib import sha256
+from statistics import median
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import aiohttp
 
+from . import washer
 from .domain import instant, encode
 from .appliance_average import average_recordings
 from .appliance_migration import consolidate_captures
@@ -74,6 +76,9 @@ class ApplianceProfiles:
         self.settings = consolidate_captures(self.store, self.mode, self.key, self.settings)
         # A stopped service cannot establish what happened in its absence.
         for row in self._rows("status='recording'"):
+            if row["machine"] == "washing_machine":
+                self._exclude_washer(row, "Service restarted during recording")
+                continue
             row.update(status="review", interrupted=True, error="Service restarted during recording")
             self._save(row)
         for row in self._rows("status='armed'"):
@@ -82,6 +87,111 @@ class ApplianceProfiles:
             self._save(row)
 
         self.bosch = BoschDishwasher(self)
+        self._legacy_delays: dict[str, float] = {}
+        self._restore_washers()
+
+    def _restore_washers(self) -> None:
+        # Legacy reviewed trims are never labels. Only independently confirmed raw transitions teach.
+        rows = self._rows("status IN ('saved','review')")
+        for row in reversed(rows):
+            if row["machine"] != "washing_machine":
+                continue
+            if row["interrupted"]:
+                if row["status"] == "review":
+                    self._exclude_washer(row, row.get("error") or "Interrupted washer cycle")
+                continue
+            if row.get("source") == "washer":
+                continue
+            points = self.detail(row["id"])["points"]
+            state: dict[str, float] = {}
+            for point in points:
+                if washer.observe(state, point["seconds"], point["power_w"], 0):
+                    break
+            if row["status"] == "saved":
+                if "drop" in state:
+                    evidence = washer.detect(points, state, 0, None, MAX_GAP_SECONDS)
+                    if evidence.get("confidence") == "high":
+                        self._legacy_delays[row["id"]] = evidence["end_seconds"] - state["drop"]
+            else:
+                row.update(source="washer", washer_state=state)
+                self._complete_washer(row, points=points)
+        self._update_estimates()
+
+    def _washer_delay(self, rows: list[dict[str, Any]], entity: str) -> float | None:
+        delays = []
+        for row in rows:
+            if (row["machine"] != "washing_machine" or row["entity_id"] != entity
+                    or row.get("manual_trim") or row["status"] != "saved"
+                    or row["id"] not in self.members(f"washing_machine/{row['program']}")):
+                continue
+            evidence = row.get("detection", {})
+            if evidence.get("confidence") == "high":
+                delays.append(evidence["end_seconds"] - evidence["spin_seconds"])
+            elif row["id"] in self._legacy_delays:
+                delays.append(self._legacy_delays[row["id"]])
+        return median(delays) if delays else None
+
+    def _update_estimates(self) -> None:
+        """Retry safely after restart. Never reselect an existing contributor or change a manual trim."""
+        rows = self._rows("status IN ('saved','excluded')")
+        delays: dict[str, float | None] = {}
+        for row in rows:
+            evidence = row.get("detection", {})
+            if (row.get("source") != "washer" or row.get("manual_trim")
+                    or not (evidence.get("awaiting_delay") or evidence.get("confidence") == "fallback")):
+                continue
+            if row["status"] == "saved" and row["id"] not in self.members(f"washing_machine/{row['program']}"):
+                continue
+            entity = row["entity_id"]
+            if entity not in delays:
+                delays[entity] = self._washer_delay(rows, entity)
+            delay = delays[entity]
+            if delay is None or evidence.get("end_seconds") == evidence["spin_seconds"] + delay:
+                continue
+            end = evidence["spin_seconds"] + delay
+            summary = self.preview(row["id"], {"end_seconds": end})
+            if summary["complete"]:
+                first = row["status"] == "excluded"
+                row.update(status="saved", summary=summary, saved_at=self.app.now().isoformat(),
+                           error=None, suggested_end_seconds=end,
+                           detection=washer.estimate(evidence["spin_seconds"], delay))
+                self._save(row, select=first, edit=not first)
+
+    def _exclude_washer(self, row: dict[str, Any], reason: str,
+                        sample: tuple[float, float | None, str | None] | None = None) -> None:
+        row.pop("washer_state", None)
+        row.update(source="washer", status="excluded", error=reason, interrupted=True,
+                   interruption_reason=reason)
+        self._save(row, edit=True, sample=sample)
+
+    def _complete_washer(self, row: dict[str, Any],
+                         sample: tuple[float, float | None, str | None] | None = None,
+                         points: list[dict[str, Any]] | None = None) -> None:
+        state = row.pop("washer_state", {})
+        row["finished_at"] = row.get("finished_at") or row["last_at"]
+        if row["interrupted"] or "drop" not in state:
+            self._exclude_washer(row, row.get("interruption_reason") or "No sustained final spin observed", sample)
+            return
+        if points is None:
+            points = self.detail(row["id"])["points"]
+        if sample:
+            seconds = sample[0] - instant(row["started_at"]).timestamp()
+            points.append({"seconds": seconds, "power_w": sample[1], "error": sample[2]})
+        delay = self._washer_delay(self._rows("status='saved'"), row["entity_id"])
+        evidence = washer.detect(points, state, row.get("background_w", 0), delay, MAX_GAP_SECONDS)
+        row.update(detection=evidence, status="excluded", error=evidence["reason"])
+        if "end_seconds" in evidence:
+            end = evidence["end_seconds"]
+            summary = self._summary(points, 0, end)
+            if summary["complete"]:
+                row.update(status="saved", summary=summary, saved_at=self.app.now().isoformat(),
+                           suggested_end_seconds=end, error=None)
+            else:
+                row["error"] = "Missing measurements through laundry readiness"
+        saved = row["status"] == "saved"
+        self._save(row, sample=sample, select=saved, edit=not saved)
+        if saved and evidence["confidence"] == "high":
+            self._update_estimates()
 
     def programs(self) -> dict[str, dict[str, str]]:
         return {
@@ -125,6 +235,9 @@ class ApplianceProfiles:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
         for row in self._rows("status='recording'"):
+            if row["machine"] == "washing_machine":
+                self._exclude_washer(row, "Service stopped during recording")
+                continue
             row.update(status="review", interrupted=True, error="Service stopped during recording")
             self._save(row)
 
@@ -211,7 +324,7 @@ class ApplianceProfiles:
         key = f"{machine}/{program}"
         identities = self.members(key)
         if not identities:
-            if machine == "dishwasher" and self.bosch.enabled:
+            if machine == "washing_machine" or self.bosch.enabled:
                 raise ValueError("No recordings are included in this profile")
             raise ValueError("No reviewed recordings are included in this profile")
         revision = self.settings["revision"]
@@ -371,6 +484,8 @@ class ApplianceProfiles:
                      "armed_at": self.app.now().isoformat(), "started_at": None, "last_at": None,
                      "idle_seen": False, "interrupted": False, "error": None,
                      "sample_count": 0, "invalid_samples": 0, "last_power_w": None}
+        if machine == "washing_machine":
+            recording["source"] = "washer"
         self._save(recording)
         return recording
 
@@ -395,10 +510,15 @@ class ApplianceProfiles:
             recording["idle_since"] = None
             if recording["status"] == "armed":
                 recording["idle_seen"] = False
+        if error and recording["machine"] == "washing_machine":
+            power_w = None
         if power_w is None and recording["status"] == "armed":
             recording["idle_seen"] = False
         recording.update(last_at=at.isoformat(), last_power_w=power_w, error=error)
         if (at - instant(recording["armed_at"])).total_seconds() >= MAX_CAPTURE_SECONDS:
+            if recording["machine"] == "washing_machine" and recording["started_at"]:
+                self._exclude_washer(recording, "24-hour recording limit reached")
+                return
             recording.update(status="review" if recording["started_at"] else "cancelled",
                              interrupted=True, error="24-hour recording limit reached")
             self._save(recording)
@@ -406,6 +526,8 @@ class ApplianceProfiles:
         if recording["status"] == "armed":
             if power_w is not None and power_w <= recording["start_threshold_w"]:
                 recording["idle_seen"] = True
+                if recording["machine"] == "washing_machine":
+                    recording.update(source="washer", background_w=power_w)
             elif power_w is not None and recording["idle_seen"]:
                 recording.update(status="recording", started_at=at.isoformat())
         sample = None
@@ -416,12 +538,25 @@ class ApplianceProfiles:
             if recording.get("source") == "bosch":
                 self._save(recording, sample=sample)
                 return  # Bosch completion is feedback-driven, including quiet drying phases.
+            if recording.get("source") == "washer":
+                elapsed = at.timestamp() - instant(recording["started_at"]).timestamp()
+                state = recording.setdefault("washer_state", {})
+                if washer.observe(state, elapsed, power_w, recording["background_w"]):
+                    self._complete_washer(recording, sample)
+                    return
             if power_w is None or power_w > recording["start_threshold_w"]:
                 recording["idle_since"] = None
             else:
                 recording["idle_since"] = recording["idle_since"] or at.isoformat()
                 idle_since = instant(recording["idle_since"])
-                if (at - idle_since).total_seconds() >= recording["idle_timeout_minutes"] * 60:
+                idle_seconds = (at - idle_since).total_seconds()
+                timeout = recording["idle_timeout_minutes"] * 60
+                if recording.get("source") == "washer":
+                    if "drop" not in state and idle_seconds >= max(timeout, washer.MIN_TAIL_SECONDS):
+                        recording["finished_at"] = at.isoformat()
+                        self._exclude_washer(recording, "No sustained final spin observed or possible dryer overlap", sample)
+                        return
+                elif idle_seconds >= timeout:
                     recording.update(status="review", finished_at=at.isoformat(),
                                      suggested_end_seconds=(idle_since - instant(recording["started_at"])).total_seconds())
         self._save(recording, sample=sample)
@@ -430,6 +565,10 @@ class ApplianceProfiles:
         recording = self.get(identity)
         if recording["status"] != "recording":
             raise ValueError("Only a running recording can be finished")
+        if recording.get("source") == "washer":
+            recording["finished_at"] = self.app.now().isoformat()
+            self._exclude_washer(recording, "Washer recording stopped manually")
+            return self.detail(identity)
         recording.update(status="review", finished_at=self.app.now().isoformat())
         if recording.get("source") == "bosch":
             recording.update(interrupted=True, interruption_reason="Recording stopped before Bosch finished feedback")
@@ -438,7 +577,7 @@ class ApplianceProfiles:
 
     def discard(self, identity: str) -> None:
         recording = self.get(identity)
-        if recording["status"] == "saved":
+        if recording["status"] in ("saved", "excluded"):
             raise ValueError("Saved profile evidence is retained; select another recording to replace it")
         recording["status"] = "discarded"
         self._save(recording)
@@ -462,6 +601,10 @@ class ApplianceProfiles:
         end = number(body.get("end_seconds", suggested_end if suggested_end is not None else maximum), "Trim end seconds", 0, maximum)
         if end <= start:
             raise ValueError("Trim end must be after trim start")
+        return self._summary(points, start, end)
+
+    @staticmethod
+    def _summary(points: list[dict[str, Any]], start: float, end: float) -> dict[str, Any]:
         energy_ws, covered = 0.0, 0.0
         peak: float | None = None
         for left, right in zip(points, points[1:]):
@@ -507,6 +650,8 @@ class ApplianceProfiles:
         if recording["status"] != "saved":
             raise ValueError("Only saved recordings can have a revised trim")
         summary = self._review_summary(recording, body)
+        if recording["machine"] == "washing_machine":
+            recording["manual_trim"] = True
         recording.update(summary=summary, saved_at=self.app.now().isoformat())
         self._save(recording, edit=True)
         return recording

@@ -616,12 +616,13 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         beginning = application.now() - timedelta(hours=3)
                         with patch.object(application, "now", return_value=beginning):
                             washer = profiles.arm({"machine": "washing_machine", "program": "whites_60",
-                                "notes": "SYNTHETIC short legacy washer fixture; not an installation cycle"})
-                        for seconds, power in ((0, 0), (5, 1800), (10, 80), (15, 0)):
+                                "notes": "SYNTHETIC automatic washer cycle with a ten-minute return"})
+                        for seconds in range(0, 3310, 5):
+                            power = 2 if not seconds else 1800 if seconds < 300 else 70 if seconds < 2205 else 240
+                            if seconds >= 2405:
+                                power = 3.5 if 2465 <= seconds < 3065 else 3
                             profiles.ingest(washer["id"], beginning+timedelta(seconds=seconds), power)
-                        with patch.object(application, "now", return_value=beginning+timedelta(seconds=15)):
-                            profiles.finish(washer["id"])
-                            profiles.accept(washer["id"], {"revision": profiles.settings["revision"], "reviewed": True})
+                        assert profiles.get(washer["id"])["detection"]["confidence"] == "high"
                         for cycle in range(4):
                             with patch.object(application, "now", return_value=beginning):
                                 recording = profiles.arm({"machine": "dishwasher", "program": "eco",

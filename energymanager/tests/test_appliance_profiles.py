@@ -617,9 +617,14 @@ async def test_washing_program_metadata_preserves_legacy_capture_average_and_fro
     profiles.configure({"revision": profiles.settings["revision"], "machine": "washing_machine",
                         "entity_id": "sensor.synthetic_washer", "start_threshold_w": 10, "idle_timeout_minutes": 1})
     row = profiles.arm({"machine": "washing_machine", "program": "whites_60", "notes": "SYNTHETIC legacy washer"})
+    # Seed the pre-automation recording format and its original reviewed membership.
     for seconds, power in ((0, 0), (5, 1000), (10, 500), (15, 0)):
         profiles.ingest(row["id"], AT+timedelta(seconds=seconds), power)
-    profiles.finish(row["id"])
+    legacy = profiles.get(row["id"])
+    for field in ("source", "washer_state", "background_w"):
+        legacy.pop(field)
+    legacy.update(status="review", finished_at=legacy["last_at"])
+    profiles._save(legacy)
     profiles.accept(row["id"], {"revision": profiles.settings["revision"], "reviewed": True})
     before = profiles.detail(row["id"])
     average = await profiles.profile_detail("washing_machine", "whites_60")
