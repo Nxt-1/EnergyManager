@@ -1,3 +1,8 @@
+## 6.1.9 - EV status after a fault
+
+- Clear the previous controller message on reset and hide controller messages while EV control is hands-off. Current faults and communication warnings remain visible.
+- Charger diagnostics now label the seconds since the last charger status change separately from the latest device frame.
+
 ## 6.1.8 - Market headings and browser preference
 
 - Market now centres each day above its prices. Tomorrow’s heading and Diagnostics show “expected at 13:00” until 13:30 Brussels time, then “awaiting publication” if prices are still pending. History keeps the dates.

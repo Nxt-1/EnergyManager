@@ -482,6 +482,9 @@ async def test_phase_readback_does_not_bypass_active_transition_and_it_eventuall
 
 async def test_unchanged_device_heartbeat_expires_even_with_successful_ha_reads():
     f = ChargerFixture()
+    f.set("heartbeat", 2165)
+    f.refresh(heartbeat=False)
+    assert f.readings.device_at == f.at and not f.readings.issue(f.at)
     f.refresh(31, heartbeat=False)
     assert "cached" in f.readings.issue(f.at)
     await f.tick()

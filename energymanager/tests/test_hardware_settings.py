@@ -389,6 +389,47 @@ async def test_incomplete_saved_settings_keep_the_editor_available_without_plann
         assert application.accepted is None and not store.decisions()
 
 
+@pytest.mark.parametrize("acknowledge", [False, True])
+async def test_hands_off_resets_message_but_only_acknowledgement_clears_fault(installation, acknowledge):
+    from energymanager.ev_faults import EVFaults
+    from test_goe import ChargerFixture
+
+    app, _, control, _, _ = installation
+    charger = ChargerFixture()
+    app.actuator = charger.actuator
+    app.now = lambda: charger.at
+    app.ev_faults = EVFaults(app)
+    charger.set("charger_error", 1)
+    charger.refresh()
+    await charger.tick()
+    charger.refresh()
+    await charger.tick()
+    controller = app.actuator.goe_control
+    assert controller.status == "EV fault; stopped"
+    await control.set_ev_requested(False)
+    assert not controller.status and app.actuator.delivery_fault
+    assert app.ev_faults.current["status"] == "unresolved"
+
+    charger.set("charger_error", 0)
+    charger.set("force", 2)
+    charger.set("charger_status", 3)
+    charger.refresh()
+    charger.calls.clear()
+    _, app.observation = await charger.tick(power=1.146)
+    assert not any(data["entity_id"] == charger.actuators["force"] for _, _, data in charger.calls)
+    if acknowledge:
+        app.ev_faults.acknowledge(app.ev_faults.current["id"])
+    await control.set_ev_requested(True)
+    assert not controller.status
+    # Let plan invalidation settle before supplying a fresh charge request.
+    await asyncio.gather(*app.protective_tasks)
+    charger.refresh()
+    await charger.start()
+    assert app.actuator.delivery_fault is not acknowledge
+    assert charger.rows[charger.actuators["force"]]["state"] == ("2" if acknowledge else "1")
+    assert controller.status == ("Charging command confirmed" if acknowledge else "EV fault; stopped")
+
+
 async def test_ev_hands_off_preserves_ess_and_master_stop(installation):
     app, editor, control, _, calls = installation
     await control.set_requested(True)

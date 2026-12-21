@@ -217,6 +217,15 @@ export function evStatusModel(state) {
     flowing: power > 0.1, demo: !!state.demo, controlled: !!state.control_enabled && state.ev_control?.requested !== false};
 }
 
+export function evHeaderMessage(state) {
+  const {charger, controlled, tone, summary} = evStatusModel(state);
+  if (charger?.issue) return charger.issue;
+  if (tone === 'fault') return summary;
+  if (!controlled || state.revision < state.ev_control?.revision) return '';
+  if (['EV stopped', 'Charging command confirmed'].includes(charger?.control)) return '';
+  return charger?.control || '';
+}
+
 export function evStatusMarkup(state, interaction = {}) {
   const model = evStatusModel(state);
   const number = value => value === null ? '—' : String(Math.round(value * 10) / 10);
@@ -236,7 +245,7 @@ export function evStatusMarkup(state, interaction = {}) {
     `<button type="button" data-ev-phase="${value}" aria-label="Set charger phase mode to ${label}" aria-pressed="${selector?.value === value}" ${!selector?.options?.includes(value) || interaction.phaseChanging || state.ev_control?.enabled === false ? 'disabled' : ''}>${label}</button>`).join('');
   const extraFields = [
     ['Phase selector code', model.states.phase, 'phase'],
-    ['Device status age (s)', model.states.heartbeat, 'heartbeat'],
+    ['Time since last charger status change (s)', model.states.heartbeat, 'heartbeat'],
     ['HA read', time(model.charger?.at), null], ['Device frame', time(model.charger?.device_at), null]
   ];
   const progress = state.observation?.ev_progress;

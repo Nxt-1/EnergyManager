@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 20 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.7** · [c9c580c](https://github.com/Nxt-1/EnergyManager/commit/c9c580ce97992ae52eaac9e30e87b4b2437813a5) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50526135014), including publication. |
-| Last independently verified image | **6.1.7** · [c9c580c](https://github.com/Nxt-1/EnergyManager/commit/c9c580ce97992ae52eaac9e30e87b4b2437813a5) | GHCR version and linux/amd64 provenance in `runs/market-617/registry-617/verified.json`. See `checkpoints/market-617.md`. |
+| On main and published | **6.1.8** · [921842d](https://github.com/Nxt-1/EnergyManager/commit/921842d2406ae5684ea6f88f1a6f3847026f842d) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50621081404), including publication. |
+| Last independently verified image | **6.1.8** · [921842d](https://github.com/Nxt-1/EnergyManager/commit/921842d2406ae5684ea6f88f1a6f3847026f842d) | GHCR version and linux/amd64 provenance in `runs/market-618/registry-618/verified.json`. See `checkpoints/market-618.md`. |
 | Last operator-reported installation | **6.1.5** | `checkpoints/heat-pump-615.md`. Live sensor archiving remains unverified. |
 
 ## Active implementations
 
-**Implementation - Market labels and browser…** (`01a2933e-32ca-7db0-987d-e4aeb46820e7`), paired with Evaluate Elia data collection handoff (`01a28e88-7dc8-75c3-b811-468566fa586c`), owns `codex/market-618` in `runs/market-618/source` for worktree 9d98. Authorized for 6.1.8 on main and publication of Market headings, Diagnostics timing and browser price-mode preference. Verify offline, then check CI, publication and image provenance in `checkpoints/market-618.md`. No installation.
+**EV header · 6.1.9** (`01a299eb-45ee-7fb3-97bf-8561f050c778`) owns `codex/ev-header-619` for direct release to main. Reset controller text, respect hands-off and clarify the heartbeat label. Independent of Ford experiments (`01a1b5ee-a26d-7481-8cfe-f160c58f7efc`). Verify offline, CI, publication and registry provenance in `checkpoints/ev-header-619.md`. No installation.
 
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 
@@ -32,5 +32,5 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 ## Preserved local work
 
 - **Project cleanup** (`01a28ea8-96cd-7933-9f8a-34b7b165eb83`). See `checkpoints/project-cleanup-20261219/README.md` for the cleanup report.
-- Keep `codex/dashboard-cleanup-agents` and `backup/dashboard-cleanup` pending a dashboard decision. Review remaining modified or historical checkouts separately, including `codex/v6-f7`. Windows blocked removal of some EV-A002 and V4.7 test and package files. See the cleanup report for paths. Keep LP research and original datasets.
+- Keep `codex/dashboard-cleanup-agents` and `backup/dashboard-cleanup` pending a dashboard decision. Review remaining checkouts separately, including the independent `checkouts/v6-f7-p0` clone. Preserve external F7 qualification evidence. See the cleanup report for the retired V6-F7 folder and remaining EV-A002 and V4.7 files. Keep LP research and original datasets.
 - Earlier drafts remain in `checkpoints/docs-restructure-20261129T082434Z/before.zip`, `history/documentation-review-2026-11-18/` and `history/instruction-review-2026-11-13/`. Preserve installation backups and user-supplied evidence.

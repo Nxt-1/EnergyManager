@@ -189,6 +189,7 @@ class GoEControl:
         self.status = "Waiting for charger inputs"
 
     def reset(self) -> None:
+        self.status = ""
         self.pending.clear()
         self.phase_started = self.waiting_since = self.no_power_since = self.unhealthy_since = self.stop_sent = None
         self.stopping_since = self.disabled_stop_at = None

@@ -29,7 +29,7 @@ import {GraphCursor, plotInsets, clipSeries} from './graph-cursor.js';
 import {graphDisplay, requestError, StatePoller} from './dashboard-client.js';
 import {hasTextSelection, clearTextSelection} from './text-selection.js';
 import {PlanningActivity} from './planning-activity.js';
-import {evMeasuredPower, progressWarningMarkup} from './ev-status.js';
+import {evHeaderMessage, evMeasuredPower, progressWarningMarkup} from './ev-status.js';
 import {historySources, historyReading} from './ha-history.js';
 import {peakDisplay, quarterMeasurement, quarterBands} from './peak-display.js';
 import {essSegments, essLane, essDetail} from './ess-timeline.js';
@@ -146,6 +146,7 @@ export async function mountApplication(root, options = {}) {
       state = {...state, ev_control: control};
       backendState = {...backendState, ev_control: control};
       evPage.updateStatus(state);
+      renderChargerStatus();
       void refresh(true);
     },
     phase: async option => {
@@ -456,17 +457,19 @@ export async function mountApplication(root, options = {}) {
     for (const item of $('approvals').querySelectorAll('[data-progress-warning]')) item.open = expandedProgress.has(item.dataset.progressWarning);
   }
 
+  function renderChargerStatus() {
+    const chargerMessage = evHeaderMessage(state);
+    $('charger-status').hidden = !chargerMessage || Boolean(evFaultText(state.ev_incident, state.policy.timezone));
+    $('charger-status').title = chargerMessage ? `EV · ${userMessage(chargerMessage)}` : '';
+    $('charger-status').querySelector('span').textContent = $('charger-status').title;
+  }
+
   function render() {
     if (!state) return;
     renderHardware();
     if (viewLocked()) return;
     const fault = state.ev_incident;
-    const charger = state.charger;
-    const chargerMessage = charger?.issue || (state.control_enabled &&
-      !['EV stopped', 'Charging command confirmed'].includes(charger?.control) ? charger?.control : '');
-    $('charger-status').hidden = !chargerMessage || Boolean(evFaultText(fault, state.policy.timezone));
-    $('charger-status').title = chargerMessage ? `EV · ${userMessage(chargerMessage)}` : '';
-    $('charger-status').querySelector('span').textContent = $('charger-status').title;
+    renderChargerStatus();
     const faultText = evFaultText(fault, state.policy.timezone);
     $('ev-fault-banner').hidden = !faultText;
     $('ev-fault-banner').innerHTML = faultText ? `<strong>${['pending','rebooting','verifying'].includes(fault.status) ? 'EV recovery in progress' : 'EV charging needs attention'}</strong><button data-incident="${esc(fault.id)}">Incident details & logs</button>${fault.status === 'unresolved' ? ` <button data-ack-incident="${esc(fault.id)}">Acknowledge after checking</button>` : ''}` : '';

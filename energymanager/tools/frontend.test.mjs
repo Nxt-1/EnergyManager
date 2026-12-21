@@ -10,7 +10,7 @@ import {clockValue, localDateTime, localInstant, localInstants, monthDays, valid
 import {EVSchedulePage, eventsOnDay, evSchedule, scheduleDays} from '../src/energymanager/assets/ev-schedule.js';
 import {TripCalendarPage} from '../src/energymanager/assets/trip-calendar.js';
 import {nativeLiveState, phaseSelector} from '../src/energymanager/assets/native-live.js';
-import {evControlActivityModel, evDiagnosisMarkup, evMeasuredPower, evStatusModel, evStatusMarkup, progressWarningMarkup} from '../src/energymanager/assets/ev-status.js';
+import {evControlActivityModel, evDiagnosisMarkup, evHeaderMessage, evMeasuredPower, evStatusModel, evStatusMarkup, progressWarningMarkup} from '../src/energymanager/assets/ev-status.js';
 import {PlanningActivity, planningActivityModel} from '../src/energymanager/assets/planning-activity.js';
 
 test('planning activity reports real stages and elapsed time without a fabricated percentage', () => {
@@ -138,6 +138,33 @@ function syntheticEVStatus() {
     charger: {at, device_at: at, issue: null, waiting: null, control: 'SYNTHETIC control',
       states: {phase: '2', current: '6', force: '2', ev_status: '2', charger_status: '3', charger_error: '0'}}};
 }
+
+test('hands-off hides controller text during external charging but keeps faults and read warnings', () => {
+  const state = syntheticEVStatus();
+  state.ev_control = {requested: false};
+  state.command.ev_kw = 0;
+  state.observation.ev_power_kw = 1.146;
+  state.ev_incident = {status: 'acknowledged'};
+  state.charger.control = 'EV fault; stopped';
+  assert.equal(evHeaderMessage(state), '');
+  assert.equal(evStatusModel(state).status, 'Charging');
+  state.charger.states.charger_error = '1';
+  assert.equal(evHeaderMessage(state), 'EV charging needs attention');
+  state.charger.states.charger_error = '0';
+  state.actuator_health = {delivery_fault: true};
+  assert.equal(evHeaderMessage(state), 'EV charging needs attention');
+  state.actuator_health.delivery_fault = false;
+  state.charger.issue = 'go-e read watchdog expired';
+  assert.equal(evHeaderMessage(state), state.charger.issue);
+  state.charger.issue = null;
+  state.ev_control = {requested: true, revision: state.revision + 1};
+  assert.equal(evHeaderMessage(state), '');
+  state.revision++;
+  state.charger.control = 'Preparing charger phase change';
+  assert.equal(evHeaderMessage(state), state.charger.control);
+  state.control_enabled = false;
+  assert.equal(evHeaderMessage(state), '');
+});
 
 test('EV diagnosis shows a single planned status only when the measurement and request agree', () => {
   const state = syntheticEVStatus();
@@ -329,7 +356,7 @@ test('EV sidebar retains raw diagnostics without the removed details foldout and
   assert.doesNotMatch(markup,/data-ev-phase="0"/);
   assert.match(markup,/Guarded one-time phase change/);
   assert.match(markup,/Allowed \(on\)/);
-  assert.match(markup,/Device status age \(s\)[\s\S]*1234/);
+  assert.match(markup,/Time since last charger status change \(s\)[\s\S]*1234/);
   assert.match(markup,/HA read[\s\S]*Device frame/);
   assert.doesNotMatch(markup,/ev-device-details|per-phase currents unavailable/);
   state.now='2026-10-25T12:01:00Z';
