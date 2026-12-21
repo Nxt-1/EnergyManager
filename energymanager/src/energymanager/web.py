@@ -171,7 +171,22 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def diagnostics_status(request: web.Request) -> web.Response:
-        return web.json_response(diagnostics.status(), headers={"Cache-Control": "no-store"})
+        status = diagnostics.status()
+        if application.ev_learning:
+            status["ev_learning"] = application.ev_learning.status
+        elif not application.demo:
+            status["ev_learning"] = {"message": "Waiting for a FordConnect Query SoC or charging mapping"}
+        return web.json_response(status, headers={"Cache-Control": "no-store"})
+
+    async def reset_ev_learning(request: web.Request) -> web.Response:
+        body = await request.json()
+        if not application.ev_learning or not isinstance(body, dict) or body.get("confirm") is not True:
+            raise ValueError("Confirm the reset of EV consumption learning.")
+        try:
+            await application.ev_learning.reset(application.now().timestamp())
+        except (OSError, sqlite3.Error, TimeoutError, StorageUnavailable):
+            raise StorageUnavailable("Could not confirm the learning reset. Check Diagnostics.") from None
+        return await diagnostics_status(request)
 
     async def diagnostics_dates(request: web.Request) -> web.Response:
         async with archive_readers:
@@ -674,6 +689,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             web.post("/api/market/tariff", market_tariff),
             web.get("/api/diagnostics/meters", archived_meters),
             web.get("/api/diagnostics", diagnostics_status),
+            web.post("/api/diagnostics/ev-learning/reset", reset_ev_learning),
             web.get("/api/diagnostics/dates", diagnostics_dates),
             web.get("/api/diagnostics/recent", diagnostics_recent),
             web.post("/api/diagnostics/{kind}", diagnostics_start),

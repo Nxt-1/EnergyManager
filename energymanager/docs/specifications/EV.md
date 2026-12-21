@@ -66,6 +66,16 @@ Use traffic-aware arrival routing with bounded exact-departure recheck and 60 se
 
 The [published cutover](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications/EV.md#trip-calendar-and-synchronization) retains legacy identities and configuration compatibility. Retired subscription settings cannot supply a second planning feed.
 
+## Passive consumption learning
+
+[ARCH-003](../BACKLOG.md#arch-003--trip-energy-calibration) Phase 1 is observational. The configured Journey consumption remains the only rate for planning. No sample count enables predictions. The learner cannot request planning, change calendar projections, query Maps, update stock, reconcile progress, wake the car or issue commands. Use [existing readings](INPUTS.md#passive-vehicle-readings), [compact history](PERSISTENCE.md#ev-consumption-history) and [Diagnostics](DIAGNOSTICS.md#ev-consumption).
+
+Recognize ignition ON to OFF with preceding stationary odometer evidence and positive km. Keep Ford elapsed time, start air and battery temperature when fresh, and actual distance even on detours. A continuous interval with no observed stop remains one aggregate. Skip uncertain starts, unaligned endpoints, missing battery evidence, odometer resets, likely charging, incompatible timing and implausible consumption. Separate stationary changes and charging. Check Ford plug, charging state and power, plus available go-e connection and total counter changes. Home evidence alone cannot rule out away charging.
+
+The following screens are exploratory. Use a two-minute settling delay and align updates within three seconds. Require Ford ignition and odometer samples within two minutes of one another, ignition no more than five minutes late, no gap over 15 minutes within a drive, no more than 200 km/h average and 3–80 kWh/100 km. Weight by the smallest of 1, km / 10 and displayed percentage points lost / 3. Treat smaller changes as lower confidence. Use displayed SoC loss × configured usable kWh / 100 as estimated depletion. Compare Ford remaining energy and actual charge separately. Their units, alignment and stability remain unverified. Never infer usable capacity from reported maximum capacity.
+
+Score against that depletion **before** fitting the outcome. Compare configured rate, personal rate with a 100 km fixed-rate prior, and a regularized fit of total kWh to distance and start cost with cold and hot terms below 15 °C and above 23 °C. Weather falls back to fixed without support in observed temperatures. Retrospective scores use actual distance and start air. For already projected trips within 30 minutes freeze estimates with the declared or resolved km and cached Open-Meteo departure weather. Match once to an unambiguous ignition start within 20 minutes in either direction, only if predicted before the start. Score both the original and the same forecast with only km replaced. Unmatched and historical drives still train without inventing forecasts or departures.
+
 ## Delivered energy, return stock and reconciliation
 
 Use go-e Car connected to detect the actual home return. A future return projection cannot serve as a measurement. Reconcile only the affected scope and preserve independently valid progress.

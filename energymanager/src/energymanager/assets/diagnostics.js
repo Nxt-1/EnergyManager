@@ -165,6 +165,25 @@ function historySummary(coverage, zone) {
     fileSize(database_bytes) + ' source', 'Captured ' + localStamp(capture.backup_completed_at, zone)].join(' · ');
 }
 
+export function consumptionSummary(data) {
+  const {journeys = 0, km = 0, kwh = 0, lower_confidence = 0, with_air = 0, errors = {}, excluded = {}} = data;
+  const progress = journeys
+    ? `${journeys} drives · ${km.toFixed(1)} km · ${(100 * kwh / km).toFixed(1)} kWh/100 km estimated from SoC`
+    : 'No eligible drives yet';
+  const reasons = Object.entries(excluded).map(([reason, count]) => `${reason} (${count})`).join(' · ');
+  const quality = `${lower_confidence} lower confidence · ${with_air} with outside temperature` +
+    (reasons ? ` · Excluded — ${reasons}` : '');
+  const scores = [];
+  for (const [key, label] of [['forecast', 'Before departure'], ['actual_distance', 'Forecast at actual distance'],
+    ['retrospective', 'Retrospective · recorded distance and temperature']]) {
+    const row = errors[key];
+    if (!row?.count) continue;
+    const values = ['fixed', 'personal', 'weather'].map(name => (row[name].absolute / row.count).toFixed(2));
+    scores.push(`${label} (${row.count}) — ${values.join(' / ')} kWh`);
+  }
+  return {progress, quality, scores};
+}
+
 export class DiagnosticsPage {
   constructor(root, api, signal, picker, downloadUrl = path => `./api/${path}`, native = false) {
     this.native = native;
@@ -201,6 +220,18 @@ export class DiagnosticsPage {
         <h2 data-outcome></h2><p data-result></p><p data-recorded></p><p data-identity></p>
         <a data-archive class="decision-file primary" download>Download JSON</a>
       </section></article>
+      <article class="card" data-learning hidden>
+        <div class="diagnostic-row"><h2>EV consumption</h2><small>Shadow estimates only</small></div>
+        <small data-learning-status></small>
+        <p data-learning-progress></p>
+        <small data-learning-quality></small>
+        <div data-learning-accuracy hidden>
+          <p>Mean absolute error · fixed / personal / weather</p>
+          <div data-learning-scores></div>
+          <small>Weather uses the fixed rate outside the observed range or without a forecast.</small>
+        </div>
+        <button data-learning-reset class="diagnostic-nav" hidden>Reset learning</button>
+      </article>
       <article class="card" data-collection hidden>
         <div class="diagnostic-row"><h2>Data collection</h2>
           <button data-details class="diagnostic-nav">Details →</button></div>
@@ -250,6 +281,11 @@ export class DiagnosticsPage {
       <small>Downloads contain household data. Keep them private.</small>`;
     this.$ = name => root.querySelector(`[data-${name}]`);
     this.$('trace').href = this.downloadUrl('diagnostics/recent');
+    this.$('learning-reset').onclick = () => {
+      if (confirm('Clear EV learning and scores? Only new drives will count. Charging settings stay unchanged.')) {
+        this.perform(() => api('diagnostics/ev-learning/reset', 'POST', {confirm: true}));
+      }
+    };
     this.$('details').onclick = () => {
       this.root.classList.add('collection-open');
       this.$('collection-detail').hidden = false;
@@ -490,6 +526,22 @@ export class DiagnosticsPage {
     }
   }
 
+  renderLearning(data) {
+    const {progress, quality, scores} = consumptionSummary(data);
+    this.$('learning').hidden = false;
+    this.$('learning-status').textContent = data.message + (Number.isFinite(data.fixed)
+      ? ` · Planning stays at ${data.fixed} kWh/100 km` : '');
+    this.$('learning-progress').textContent = progress;
+    this.$('learning-quality').textContent = quality;
+    this.$('learning-accuracy').hidden = !scores.length;
+    this.$('learning-scores').replaceChildren(...scores.map(text => {
+      const line = document.createElement('div');
+      line.textContent = text;
+      return line;
+    }));
+    this.$('learning-reset').hidden = !Number.isFinite(data.fixed);
+  }
+
   async poll(opening = false) {
     if (!this.busy) await this.perform(() => this.api('diagnostics'), true);
     if (opening) await this.loadDates();
@@ -505,6 +557,7 @@ export class DiagnosticsPage {
         this.pollError = false;
         this.zone = result.timezone;
         if (result.market) this.renderCollection(result.market);
+        if (result.ev_learning) this.renderLearning(result.ev_learning);
         this.job = result.job;
         this.artifacts = result.artifacts || [];
         this.render();

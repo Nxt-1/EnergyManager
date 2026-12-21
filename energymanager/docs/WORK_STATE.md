@@ -4,15 +4,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Published baseline
 
-| Evidence as of 20 December 2026 | Version | Source |
+| Evidence as of 21 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.8** · [921842d](https://github.com/Nxt-1/EnergyManager/commit/921842d2406ae5684ea6f88f1a6f3847026f842d) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50621081404), including publication. |
-| Last independently verified image | **6.1.8** · [921842d](https://github.com/Nxt-1/EnergyManager/commit/921842d2406ae5684ea6f88f1a6f3847026f842d) | GHCR version and linux/amd64 provenance in `runs/market-618/registry-618/verified.json`. See `checkpoints/market-618.md`. |
-| Last operator-reported installation | **6.1.5** | `checkpoints/heat-pump-615.md`. Live sensor archiving remains unverified. |
+| On main and published | **6.1.9** · [a46f708](https://github.com/Nxt-1/EnergyManager/commit/a46f708da6f58d2f6fff213f5858cfbbd3c4b345) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50875226523/attempts/2), including publication. |
+| Last independently verified image | **6.1.9** · [a46f708](https://github.com/Nxt-1/EnergyManager/commit/a46f708da6f58d2f6fff213f5858cfbbd3c4b345) | GHCR version and linux/amd64 provenance in `runs/ev-header-619/registry-619/verified.json`. See `checkpoints/ev-header-619.md`. |
+| Last operator-reported installation | **6.1.9** | `checkpoints/ev-header-619.md`. Live sensor archiving remains unverified. |
 
 ## Active implementations
 
-**EV header · 6.1.9** (`01a299eb-45ee-7fb3-97bf-8561f050c778`) owns `codex/ev-header-619` for direct release to main. Reset controller text, respect hands-off and clarify the heartbeat label. Independent of Ford experiments (`01a1b5ee-a26d-7481-8cfe-f160c58f7efc`). Verify offline, CI, publication and registry provenance in `checkpoints/ev-header-619.md`. No installation.
+**[EV consumption learning](specifications/EV.md#passive-consumption-learning) · Phase 1, 6.1.10.** Implementation - EV consumption learning (`01a29a4f-3e95-75f3-8635-d0358775d6df`) with architecture `01a29a01-81d2-74b0-b5de-9f6a04d26067` owns `codex/ev-consumption-learning` for direct release to main. Passive backfill, shadow comparisons and Diagnostics only. Preserve planning and charging. Verify offline, CI, publication and registry provenance in `checkpoints/ev-consumption-learning.md`. No live access or installation.
 
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 

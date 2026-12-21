@@ -128,6 +128,15 @@ class Store:
         self.put("ev_task", task)
         return True
 
+    def save_ev_learning(self, key: str, state: dict[str, Any]) -> None:
+        payload = encode(state)
+        connection = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=1)
+        try:
+            with connection:
+                connection.execute(STATE_UPSERT, (key, payload))
+        finally:
+            connection.close()
+
     def save_ess_reserve_use(self, used_at: str | None) -> bool:
         self.put("ess_reserve_used_at", used_at)
         return True

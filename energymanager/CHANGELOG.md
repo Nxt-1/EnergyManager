@@ -1,3 +1,8 @@
+## 6.1.10 - EV consumption learning
+
+- EnergyManager learns from FordConnect Query drives, including unscheduled journeys and available Recorder history. Diagnostics shows measurement quality and compares shadow estimates with the fixed rate.
+- Planning and charging still use the configured consumption. Learning makes no additional Maps requests.
+
 ## 6.1.9 - EV status after a fault
 
 - Clear the previous controller message on reset and hide controller messages while EV control is hands-off. Current faults and communication warnings remain visible.

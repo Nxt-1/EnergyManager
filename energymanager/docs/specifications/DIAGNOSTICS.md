@@ -56,6 +56,10 @@ One active job, 30-minute runtime, 32 MiB decoded-record cap and 256 MiB free-di
 
 Retain completed artifacts for 24 hours including across validated restart. Expire links immediately and protect active downloads. Cancel, explicitly remove or expire only managed artifacts. Clean partial/orphaned jobs and report interruption instead of resuming unknown state. [ARCH-032](../BACKLOG.md#arch-032--diagnostics-page) tracks the unresolved page disposition.
 
+## EV consumption
+
+In configured mode show [shadow learning](EV.md#passive-consumption-learning) status, configured fixed rate, accepted drives, kilometres, estimated consumption, lower-confidence and weather coverage counts and exclusions. Compare mean absolute kWh errors on common samples for each group. Separate pre-departure forecasts, distance-corrected forecasts and retrospective estimates. Missing scores remain absent. Confirm Reset learning explicitly. Only new observations count afterwards. Keep Journey consumption in Settings and all charging behaviour unchanged.
+
 ## Belgian market status
 
 When the [Elia archive](PERSISTENCE.md#belgian-market-archive) is enabled, show Data collection separately from Planning dataset. Summarize current feeds, last update, tomorrow's publication state, historical price gaps and how many configured local meters have saved readings. Details shows current and historical attempts, successes, errors and retries, stored ranges, checked days, missing intervals by component, rejected timestamps and storage size. Distinguish pending publication from transport failure. Keep the unverified price reference visible in Details. Omit backfill monitoring and completion estimates.

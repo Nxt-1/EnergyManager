@@ -1,5 +1,5 @@
 import {breakdown, cheapest, deliverySlots, publication} from '../src/energymanager/assets/market.js';
-import {DiagnosticsPage, collectionSummary, marketSummary, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
+import {DiagnosticsPage, consumptionSummary, collectionSummary, marketSummary, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -2976,4 +2976,18 @@ test('Synthetic publication timing follows Brussels in winter and summer regardl
     row.state = 'checking';
     assert.equal(summary(':25:00'),'Tomorrow unavailable');
   }
+});
+
+test('EV Diagnostics separates retrospective errors from matched shadow forecasts', () => {
+  const empty = consumptionSummary({});
+  assert.equal(empty.progress, 'No eligible drives yet');
+  assert.deepEqual(empty.scores, []);
+  const error = {fixed: {absolute: 2}, personal: {absolute: 1}, weather: {absolute: 3}};
+  const result = consumptionSummary({journeys: 4, km: 50, kwh: 9, with_air: 3, lower_confidence: 1,
+    errors: {forecast: {count: 2, ...error}, retrospective: {count: 4, ...error}},
+    excluded: {'Possible charging': 2}});
+  assert.match(result.progress, /18.0 kWh\/100 km estimated from SoC/);
+  assert.match(result.quality, /1 lower confidence .*3 with outside temperature .*Possible charging \(2\)/);
+  assert.match(result.scores[0], /Before departure .*1.00 \/ 0.50 \/ 1.50 kWh/);
+  assert.match(result.scores[1], /Retrospective .*0.50 \/ 0.25 \/ 0.75 kWh/);
 });

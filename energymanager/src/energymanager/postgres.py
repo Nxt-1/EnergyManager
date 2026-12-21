@@ -218,6 +218,13 @@ class PostgresStore(Store):
         with self.history(5) as connection:
             return connection.execute(statement, parameters).fetchall()
 
+    def save_ev_learning(self, key: str, state: dict[str, Any]) -> None:
+        connection = PostgresSession(self._dsn, ARCHIVE_TIMEOUT)
+        try:
+            connection.execute(STATE_UPSERT, (key, encode(state)))
+        finally:
+            connection.close()
+
     def recorder_state_at(self, entity: str, at: datetime) -> dict[str, Any] | None:
         rows = self.archive_rows(
             "SELECT s.state, s.last_updated_ts, s.last_changed_ts, a.shared_attrs "

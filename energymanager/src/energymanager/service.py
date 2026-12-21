@@ -37,6 +37,7 @@ from .worker import PlanningOverrun, WorkerExited
 from .hardware import HardwareControl
 from .trip_calendar import TripCalendar
 from .ev_faults import EVFaults
+from .ev_learning import EVLearning
 from .daily_estimates import DailyEstimates
 from .plan_recovery import PlanRecovery
 from .planner import Planner
@@ -69,6 +70,8 @@ class Application:
         self.input_task: asyncio.Task[None] | None = None
         self.forecast_task: asyncio.Task[None] | None = None
         self.learning_task: asyncio.Task[None] | None = None
+        self.ev_learning: EVLearning | None = None
+        self.ev_learning_task: asyncio.Task[None] | None = None
         self.control_changed = asyncio.Event()
         self.control_inputs_pending = False
         self.forecast_inputs_ready = asyncio.Event()
@@ -185,6 +188,8 @@ class Application:
                 self.forecast_task = asyncio.create_task(self.forecast_loop())
             if isinstance(self.forecast, InstallationForecast):
                 self.learning_task = asyncio.create_task(self.learning_loop(self.forecast))
+            if self.ev_learning:
+                self.ev_learning_task = asyncio.create_task(self.ev_learning.run())
         elif not self.configuration_error:
             self.request_plan("startup")
         if self.ev_faults:
@@ -208,7 +213,8 @@ class Application:
         self.revision += 1
         at = self.now()
         live_tasks = (self.control_task, self.input_task, self.forecast_task,
-                      self.learning_task, self.plan_recovery.archive_task, *self.dispatch_tasks.values())
+                      self.learning_task, self.ev_learning_task, self.plan_recovery.archive_task,
+                      *self.dispatch_tasks.values())
         for task in live_tasks:
             if task:
                 task.cancel()

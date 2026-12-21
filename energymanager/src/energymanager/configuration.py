@@ -18,8 +18,10 @@ from .notifications import Notifications, NotificationTarget
 from .connections import HomeAssistantConnection
 from .measurements import MeasurementOptions, installation_configuration
 from .forecast_service import InstallationForecast
+from .pv_forecast import PlaneWeatherHour
 from .open_meteo import FORECAST_URL
 from .ev_faults import EVFaults
+from .ev_learning import Departures, EVLearning, vehicle_entities
 from .goe import GoEReadings
 from .settings import ENTITY_ID, HEAT_PUMP_KEYS
 
@@ -97,6 +99,25 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         provenance="Inputs pending · placeholder has no measurement or command authority",
     )
     application = Application(store, policy=p, snapshot=placeholder, demo=False, ha=ha, forecast=forecast)
+    learning = vehicle_entities(measurements, data.get("ev_diagnostics", {}).get("vehicle_charging", ""))
+    if learning:
+        def departures(now: float) -> Departures:
+            hours: tuple[PlaneWeatherHour, ...] = ()
+            if forecast.pv and forecast.air_series:
+                age = now - forecast.pv.generated_at_utc.timestamp()
+                if 0 <= age <= forecast.max_age_seconds:
+                    hours = forecast.air_series.hours
+            result: Departures = []
+            for goal in application.goals:
+                at = goal.deadline.timestamp()
+                if goal.kind == "trip" and 0 < at - now <= 1800:
+                    air = next((hour.temperature_c for hour in hours
+                                if 0 < hour.period_end_local.timestamp() - at <= 3600), None)
+                    result.append((at, goal.distance_km, air))
+            return result
+
+        application.ev_learning = EVLearning(store, ha, learning, c.ev_capacity_kwh,
+                                             p.consumption_kwh_per_100km, departures)
     if store.postgres:
         from .postgres import PostgresStore
         application.archive_meters = {key: entity for key, entity in heat.items()

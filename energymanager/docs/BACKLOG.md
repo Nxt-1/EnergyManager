@@ -40,7 +40,7 @@ Omitted from ordinary V5. If reconsidered, distinguish cycle wear and calendar/S
 
 ### ARCH-003 — Trip-energy calibration
 
-Automatic route distance has shipped. Real temperature compensation, vehicle efficiency/conditioning and scope of any retained trip-history evidence remain deferred. Preserve explicit goals and distinguish measured from estimated energy. The user prefers avoiding a new trip-history collection requirement.
+The [passive learner](specifications/EV.md#passive-consumption-learning) compares consumption estimates in Diagnostics. [Phase 2](proposals/EV-TRIP-ENERGY.md) requires separate approval before predictions can affect planning or charging.
 
 ### ARCH-008 — ESS reserve commissioning
 

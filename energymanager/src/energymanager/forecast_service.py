@@ -17,7 +17,7 @@ from .domain import Observation, json_data
 from .load_forecast import LoadSample
 from .background import MeasuredBackground, constant_estimate, BackgroundCoverageError, MODEL as MODEL_VERSION
 from .open_meteo import FORECAST_MODEL, FORECAST_URL, OpenMeteoClient
-from .pv_forecast import CALIBRATION_VERSION, PV_PLANES, PvForecast, build_pv_forecast
+from .pv_forecast import CALIBRATION_VERSION, PV_PLANES, PlaneWeatherSeries, PvForecast, build_pv_forecast
 from .store import Store
 
 
@@ -35,6 +35,7 @@ class InstallationForecast:
         self.measurement_max_age_seconds = measurement_max_age_seconds
         self.weather_task: asyncio.Task[None] | None = None
         self.pv: PvForecast | None = None
+        self.air_series: PlaneWeatherSeries | None = None
         self.data: dict[str, Any] | None = None
         self.last_attempt: datetime | None = None
         self.last_sample = self.store.load_samples(datetime.now(UTC) - timedelta(days=35))[-1:]
@@ -60,6 +61,7 @@ class InstallationForecast:
             # Do not adopt a partial new forecast in place of a still-valid previous one.
             self.check_coverage(pv, at)
             self.pv = pv
+            self.air_series = next(iter(series.values()), None)
             self.data = None
             self.status.update(weather_at=at.isoformat(), weather_error=None)
             self.store.put("pv_forecast_evidence", {

@@ -24,6 +24,10 @@ Scope degraded quality to the affected decisions. Continue independently valid l
 
 At the [request boundary](PLANNING.md#immutable-inputs-and-time), validate each consumed value against its source, epoch, units, validity interval, applicable freshness rule, physical domain and current configuration or contract revision. Check finite rates, capacities and limits, conversion efficiencies in (0, 1] and compatible capability and execution metadata. Preserve legitimate asynchronous timestamps. Re-evaluating the cache cannot renew stale evidence. Keep unavailable stock and incomplete run evidence explicit. Missing required evidence blocks the dependent decision with an input reason. It cannot prove a physical shortfall or justify a permission change.
 
+## Passive vehicle readings
+
+[Consumption learning](EV.md#passive-consumption-learning) uses the standard FordConnect Query entity prefix of the configured SoC or vehicle charging sensor. Missing or conflicting vehicle identity disables only learning. A separate filtered read-only HA subscription observes ignition, odometer in km, vehicle battery attributes, charging, plug and outside temperature in °C, plus mapped go-e connection and energy counter. Use the outside sensor state, never the ambient attribute. Distinguish Ford update time, HA update and local receipt. Missing temperatures reduce model coverage. No extra weather requests or changes to the control subscription.
+
 ## Meter boundaries
 
 Known starter P1 mappings are `sensor.p1_dongle_momentary_active_import`, `sensor.p1_dongle_momentary_active_export` and `sensor.p1_dongle_current_quarter_average_demand`. Apply these to missing/generated placeholders and retain user overrides. The grid import and export channels are positive magnitudes. Normalize W/kW from declared units. Household AC demand is `import - export + AC PV + signed ESS AC output - signed EV power`. ESS output is positive when supplying the AC bus. Separate DC PV is not an AC household feed. Use the inverter AC boundary, not battery DC power. No separate uncontrolled-house or phase-count mapping is required for this installation.
