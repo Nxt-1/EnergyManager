@@ -168,21 +168,105 @@ def test_stop_restart_and_timeout_cannot_train(recorder):
     assert all(restored.detail(i)["status"]=="excluded" for i in [stopped, unfinished, limit, no_spin])
 
 
-def test_legacy_review_capture_uses_raw_curve_and_preserves_saved_trim(recorder):
-    saved = cycle(recorder)
-    unsaved = cycle(recorder, tail=890)
-    for identity in (saved, unsaved):
-        row = recorder.get(identity)
-        for key in ("source", "washer_state", "background_w", "detection"):
-            row.pop(key, None)
-        if identity == saved:
-            row["summary"] = recorder.preview(saved, {"end_seconds": SPIN+300})
-        else:
-            row.update(status="review", finished_at=row["last_at"])
-        recorder._save(row)
-    before = recorder.detail(saved)
+def legacy_saved(recorder, *, start=25, **options):
+    identity = cycle(recorder, **options)
+    row = recorder.get(identity)
+    for key in ("source", "background_w", "detection"):
+        row.pop(key, None)
+    row.update(status="saved", error=None, suggested_end_seconds=SPIN+300,
+               summary=recorder.preview(identity, {"start_seconds": start, "end_seconds": SPIN+300}))
+    recorder._save(row, select=True)
+    return identity
+
+
+async def test_upgrade_replaces_only_endpoints_and_recovers_pending_review(recorder):
+    estimated = legacy_saved(recorder, rise=None)
+    removed = legacy_saved(recorder, fall=False)
+    recorder.select(removed, dict(revision=recorder.settings["revision"], included=False))
+    pending = cycle(recorder, tail=890)
+    row = recorder.get(pending)
+    for key in ("source", "washer_state", "background_w"):
+        row.pop(key)
+    row.update(status="review", finished_at=row["last_at"])
+    recorder._save(row)
+    before = recorder.detail(estimated)
+    original = await recorder.profile_detail(*PROGRAM.split("/"))
+    recorder.store.record(tiny(), {"id": "synthetic-before-upgrade", "curve": original}, "accepted")
+    query = "SELECT snapshot,result FROM decisions"
+    frozen = recorder.store.connection.execute(query).fetchone()
+
     restored = ApplianceProfiles(recorder.app)
-    assert restored.detail(saved) == before
-    assert restored.members(PROGRAM) == [saved, unsaved]
-    assert restored.get(unsaved)["summary"]["end_seconds"] < SPIN+100
+    assert restored.members(PROGRAM) == [estimated, pending]
+    assert restored.get(pending)["detection"]["confidence"] == "high"
+    end = restored.get(pending)["summary"]["end_seconds"]
+    for identity, confidence in [(estimated, "fallback"), (removed, "medium")]:
+        row = restored.detail(identity)
+        assert row["source"] == "washer" and row["detection"]["confidence"] == confidence
+        assert row["summary"] == restored.preview(identity, {"start_seconds": 25, "end_seconds": end})
+        assert row["suggested_end_seconds"] == row["detection"]["end_seconds"] == end
+    assert all(restored.detail(estimated)[key] == before[key] for key in ("id","points","program","notes","started_at"))
+    current = await restored.profile_detail(*PROGRAM.split("/"))
+    assert current["summary"]["mean_duration_seconds"] == end - 12.5
+    assert current["summary"]["energy_kwh"] == pytest.approx(sum(
+        restored.get(i)["summary"]["energy_kwh"] for i in [estimated, pending])/2)
+    assert current["selection_signature"] != original["selection_signature"]
+    assert restored.store.connection.execute(query).fetchone() == frozen
+    assert ApplianceProfiles(restored.app).settings == restored.settings
+
+    cycle(restored, rise=100)
+    updated = restored.get(estimated)["summary"]
+    assert updated["start_seconds"] == 25 and updated["end_seconds"] > end
+    restored.revise(estimated, dict(revision=restored.settings["revision"], reviewed=True,
+                                     start_seconds=15, end_seconds=SPIN+120))
+    corrected = restored.detail(estimated)
+    cycle(restored, rise=110)
+    assert ApplianceProfiles(restored.app).detail(estimated) == corrected
+
+
+def test_upgrade_without_valid_replacement_keeps_selection_once(recorder):
+    estimate = legacy_saved(recorder, rise=None)
+    unsafe = legacy_saved(recorder, change=lambda t,w: 3000 if t == 50 else w)
+    interrupted = legacy_saved(recorder)
+    recorder._save({**recorder.get(interrupted), "interrupted": True})
+    late_start = legacy_saved(recorder, start=SPIN+150)
+    corrected = legacy_saved(recorder)
+    recorder.revise(corrected, dict(revision=recorder.settings["revision"], reviewed=True, end_seconds=SPIN+90))
+    removed = legacy_saved(recorder)
+    recorder.select(removed, dict(revision=recorder.settings["revision"], included=False))
+    other = cycle(recorder)
+    recorder._save({**recorder.get(other), "entity_id": "sensor.other"})
+    dishwasher = legacy_saved(recorder)
+    recorder.select(dishwasher, dict(revision=recorder.settings["revision"], included=False))
+    recorder._save({**recorder.get(dishwasher), "machine": "dishwasher", "program": "eco"}, select=True)
+    protected = [estimate, unsafe, interrupted, late_start, corrected, other, dishwasher]
+    before = [recorder.detail(i) for i in protected]
+    restored = ApplianceProfiles(recorder.app)
+    assert restored.get(removed)["detection"]["confidence"] == "high"
+    assert restored.members(PROGRAM) == recorder.members(PROGRAM)
+    assert [restored.detail(i) for i in protected] == before
+    cycle(restored)
+    again = ApplianceProfiles(restored.app)
+    assert [again.detail(i) for i in protected] == before
+    assert again.settings == restored.settings
+
+
+def test_upgrade_retries_after_partial_save_without_reapplying_completed_edit(recorder, monkeypatch):
+    first = legacy_saved(recorder)
+    second = legacy_saved(recorder, fall=False)
+    save = recorder.store.save_recording
+
+    def fail_second(mode, row, settings, sample):
+        if row["id"] == second:
+            raise OSError("Synthetic write failure")
+        save(mode, row, settings, sample)
+
+    monkeypatch.setattr(recorder.store, "save_recording", fail_second)
+    with pytest.raises(OSError, match="Synthetic"):
+        ApplianceProfiles(recorder.app)
+    assert recorder.get(first)["source"] == "washer" and "source" not in recorder.get(second)
+    monkeypatch.setattr(recorder.store, "save_recording", save)
+    restored = ApplianceProfiles(recorder.app)
+    assert restored.get(second)["detection"]["confidence"] == "medium"
+    assert restored.settings["revision"] == recorder.settings["revision"] + 2
+    assert restored.members(PROGRAM) == [first, second]
     assert ApplianceProfiles(restored.app).settings == restored.settings

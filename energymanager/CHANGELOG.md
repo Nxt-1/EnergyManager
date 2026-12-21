@@ -1,3 +1,8 @@
+## 6.1.12 - Laundry readiness for saved washes
+
+- On upgrade, EnergyManager checks washing machine recordings saved manually before 6.1.11. If the measurements support a laundry-ready time, EnergyManager updates the endpoint and recalculates the program average. Otherwise it keeps the saved selection.
+- Start times, raw readings, notes, inclusion choices and manual corrections made since 6.1.11 are preserved.
+
 ## 6.1.11 - Automatic washing machine recordings
 
 - Choose a program and arm the recorder. EnergyManager detects when laundry is ready and adds usable cycles to the average automatically. It learns from confirmed cycles and updates earlier estimates.

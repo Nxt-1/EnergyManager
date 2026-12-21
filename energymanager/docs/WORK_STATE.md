@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 21 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.10** · [18c74c2](https://github.com/Nxt-1/EnergyManager/commit/18c74c20b32d3f95cbc6bc6adc394c88a0be1d2e) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50897102355), including publication. |
-| Last independently verified image | **6.1.10** · [18c74c2](https://github.com/Nxt-1/EnergyManager/commit/18c74c20b32d3f95cbc6bc6adc394c88a0be1d2e) | GHCR version and linux/amd64 provenance in `runs/ev-consumption/registry-6110/verified.json`. See `checkpoints/ev-consumption-learning.md`. |
+| On main and published | **6.1.11** · [7f2ce53](https://github.com/Nxt-1/EnergyManager/commit/7f2ce531c69ccbbe846a8347e3a19da1f47b2679) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50906454335), including publication. |
+| Last independently verified image | **6.1.11** · [7f2ce53](https://github.com/Nxt-1/EnergyManager/commit/7f2ce531c69ccbbe846a8347e3a19da1f47b2679) | GHCR version and linux/amd64 provenance in `runs/washer-recording/release-6111/registry-6111/verified.json`. See `checkpoints/washer-recording.md`. |
 | Last operator-reported installation | **6.1.9** | `checkpoints/ev-header-619.md`. Live sensor archiving remains unverified. |
 
 ## Active implementations
 
-**[Automatic washer recording](specifications/APPLIANCES.md#automatic-washer-recording) · 6.1.11.** Implementation — Automatic washer recording (`01a29a77-c923-7cc3-90bc-385643a88f12`) with architecture Automate washer energy tracking (`01a29a18-924f-7f73-8de5-2a6469d16d86`) owns `codex/washer-recording` in `checkouts/washer-recording`. User authorized direct release to main after offline verification. [Replay](VERIFICATION.md#automatic-washer-recording) matched 24 inclusions and one exclusion. The sandbox blocks the Windows process check on this branch and unchanged main. Verify CI, automatic publication and registry provenance in `checkpoints/washer-recording.md`. No live access or installation.
+**[Historical washer endpoints](specifications/APPLIANCES.md#automatic-washer-recording) · 6.1.12.** Implementation - Historical washer endpoints 6.1.12 (`01a29ae1-7101-7d51-a0de-e15be2f9e6df`) with architecture Automate washer energy tracking (`01a29a18-924f-7f73-8de5-2a6469d16d86`) owns `codex/washer-endpoints-6112` in `checkouts/washer-endpoints-6112`. User authorized automatic migration on upgrade for all installations and direct release to main. [Startup replay](VERIFICATION.md#automatic-washer-recording) converted all 22 saved runs. Verify CI, automatic publication and registry provenance. See `checkpoints/washer-endpoints-6112-launch.md`. No live access or installation.
 
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 

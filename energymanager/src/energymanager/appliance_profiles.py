@@ -87,48 +87,79 @@ class ApplianceProfiles:
             self._save(row)
 
         self.bosch = BoschDishwasher(self)
-        self._legacy_delays: dict[str, float] = {}
         self._restore_washers()
 
     def _restore_washers(self) -> None:
-        # Legacy reviewed trims are never labels. Only independently confirmed raw transitions teach.
-        rows = self._rows("status IN ('saved','review')")
-        for row in reversed(rows):
+        migration_key = f"{self.key}_washer_endpoints_6112"
+        migrated = self.store.get(migration_key, False)
+        legacy_saved = False
+        estimates: dict[str, list[tuple[dict[str, Any], float]]] = {}
+        for row in reversed(self._rows("status IN ('saved','review')")):
             if row["machine"] != "washing_machine":
                 continue
             if row["interrupted"]:
                 if row["status"] == "review":
                     self._exclude_washer(row, row.get("error") or "Interrupted washer cycle")
                 continue
-            if row.get("source") == "washer":
+            if row.get("source") == "washer" or row.get("manual_trim"):
                 continue
+            if row["status"] == "saved":
+                if migrated:
+                    continue
+                legacy_saved = True
             points = self.detail(row["id"])["points"]
             state: dict[str, float] = {}
             for point in points:
                 if washer.observe(state, point["seconds"], point["power_w"], 0):
                     break
-            if row["status"] == "saved":
-                if "drop" in state:
-                    evidence = washer.detect(points, state, 0, None, MAX_GAP_SECONDS)
-                    if evidence.get("confidence") == "high":
-                        self._legacy_delays[row["id"]] = evidence["end_seconds"] - state["drop"]
-            else:
+            if row["status"] == "review":
                 row.update(source="washer", washer_state=state)
                 self._complete_washer(row, points=points)
+            elif "drop" in state:
+                evidence = washer.detect(points, state, 0, None, MAX_GAP_SECONDS)
+                if "end_seconds" in evidence:
+                    self._save_washer_endpoint(row, evidence, points)
+                elif evidence.get("awaiting_delay"):
+                    estimates.setdefault(row["entity_id"], []).append((row, state["drop"]))
+
+        # Resolve estimates only after all confirmed transitions, including pending reviews, are saved.
+        if estimates:
+            saved = self._rows("status='saved'")
+            for entity, pending in estimates.items():
+                delay = self._washer_delay(saved, entity)
+                if delay is None:
+                    continue
+                for row, spin in pending:
+                    self._save_washer_endpoint(row, washer.estimate(spin, delay), self.detail(row["id"])["points"])
+        if legacy_saved:
+            # Successful edits already have source=washer on retry. Leave unmatched selections intact.
+            self.store.put(migration_key, True)
         self._update_estimates()
+
+    def _save_washer_endpoint(self, row: dict[str, Any], evidence: dict[str, Any],
+                              points: list[dict[str, Any]]) -> None:
+        first = row["status"] == "excluded"
+        start = 0 if first else row["summary"]["start_seconds"]
+        end = evidence["end_seconds"]
+        if not points or not start < end <= points[-1]["seconds"]:
+            return
+        summary = self._summary(points, start, end)
+        if not summary["complete"]:
+            return
+        row.update(source="washer", status="saved", summary=summary, saved_at=self.app.now().isoformat(),
+                   error=None, suggested_end_seconds=end, detection=evidence)
+        self._save(row, select=first, edit=not first)
 
     def _washer_delay(self, rows: list[dict[str, Any]], entity: str) -> float | None:
         delays = []
         for row in rows:
             if (row["machine"] != "washing_machine" or row["entity_id"] != entity
-                    or row.get("manual_trim") or row["status"] != "saved"
+                    or row["interrupted"] or row.get("manual_trim") or row["status"] != "saved"
                     or row["id"] not in self.members(f"washing_machine/{row['program']}")):
                 continue
             evidence = row.get("detection", {})
             if evidence.get("confidence") == "high":
                 delays.append(evidence["end_seconds"] - evidence["spin_seconds"])
-            elif row["id"] in self._legacy_delays:
-                delays.append(self._legacy_delays[row["id"]])
         return median(delays) if delays else None
 
     def _update_estimates(self) -> None:
@@ -137,7 +168,7 @@ class ApplianceProfiles:
         delays: dict[str, float | None] = {}
         for row in rows:
             evidence = row.get("detection", {})
-            if (row.get("source") != "washer" or row.get("manual_trim")
+            if (row.get("source") != "washer" or row["interrupted"] or row.get("manual_trim")
                     or not (evidence.get("awaiting_delay") or evidence.get("confidence") == "fallback")):
                 continue
             if row["status"] == "saved" and row["id"] not in self.members(f"washing_machine/{row['program']}"):
@@ -148,14 +179,8 @@ class ApplianceProfiles:
             delay = delays[entity]
             if delay is None or evidence.get("end_seconds") == evidence["spin_seconds"] + delay:
                 continue
-            end = evidence["spin_seconds"] + delay
-            summary = self.preview(row["id"], {"end_seconds": end})
-            if summary["complete"]:
-                first = row["status"] == "excluded"
-                row.update(status="saved", summary=summary, saved_at=self.app.now().isoformat(),
-                           error=None, suggested_end_seconds=end,
-                           detection=washer.estimate(evidence["spin_seconds"], delay))
-                self._save(row, select=first, edit=not first)
+            self._save_washer_endpoint(row, washer.estimate(evidence["spin_seconds"], delay),
+                                       self.detail(row["id"])["points"])
 
     def _exclude_washer(self, row: dict[str, Any], reason: str,
                         sample: tuple[float, float | None, str | None] | None = None) -> None:
