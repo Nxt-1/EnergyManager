@@ -264,7 +264,7 @@ def test_03_balance_conversion_meter_effect_and_hidden_peak():
         check(req, replace(c, dispatch=(first, replace(rest, export_kw=18))))
 
 
-@pytest.mark.parametrize("stock", [0.1, 0.7, 1.0, 2.66, 2.7, 2.8, 2.80001, 4.0])
+@pytest.mark.parametrize("stock", [0.1, 0.7, 1.0, 2.52, 2.52001, 2.66, 2.7, 2.8, 2.80001, 4.0])
 def test_04_measured_stock_and_reserve(stock):
     args = inputs(ess=stock)
     args["caps"] = Capabilities(ess_lower_soc_percent=5)
@@ -276,7 +276,7 @@ def test_04_measured_stock_and_reserve(stock):
     req = Request.capture(**args)
     assert check(req).ess_end == stock
     recovery = json.loads(req.context_bytes)["recovery"]
-    if stock <= 2.66:
+    if stock <= 2.52:
         assert recovery["solar_wait_until"] == (used + 180 * MIN).isoformat()
     else:
         assert recovery is None

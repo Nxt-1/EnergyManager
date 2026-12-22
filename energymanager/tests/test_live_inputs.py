@@ -303,7 +303,9 @@ async def test_ess_recovery_uses_independent_soc_during_meter_outage(inputs, tmp
     try:
         app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
         rows["grid_import_kw"]["state"] = "unavailable"
-        for second, soc, expected in [(0, "19.5", None), (1, "19", 1), (2, "unknown", 1), (3, "20", None)]:
+        # Whole-percent reports oscillating between 19 and 20 must not initiate recovery.
+        samples = [("19", None), ("20", None), ("19", None), ("18", 3), ("unknown", 3), ("19", 3), ("20", None)]
+        for second, (soc, expected) in enumerate(samples):
             now = at + timedelta(seconds=second)
             rows["ess_soc"]["state"] = soc
             pushed_frame(app, adapter, rows, now)

@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
-from .domain import Capabilities
+from .domain import DEFAULT_ESS_RECOVERY_HYSTERESIS_PP, Capabilities
 
 
 class EssReserve:
@@ -19,7 +19,9 @@ class EssReserve:
             return
         target = caps.ess_automatic_kwh
         band = caps.ess_recovery_hysteresis_pp
-        trigger = max(0., target - caps.ess_capacity_kwh * (1.0 if band is None else band) / 100)
+        if band is None:
+            band = DEFAULT_ESS_RECOVERY_HYSTERESIS_PP
+        trigger = max(0., target - caps.ess_capacity_kwh * band / 100)
         # The same percentage can round differently at the sensor and configuration boundaries.
         if stock_kwh >= target - 1e-12:
             self.used_at = None

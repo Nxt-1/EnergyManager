@@ -1,3 +1,8 @@
+## 6.1.16 - Fewer short ESS recovery charges
+
+- The default ESS recovery hysteresis is now 2 percentage points. With a 20% automatic minimum, recovery starts at 18% or below and continues to 20%. Readings alternating between 19% and 20% no longer trigger repeated top-ups with this default.
+- Upgrades preserve saved values, including 1 percentage point. To change a saved value, use **Settings** under **ESS and conversion** and restart EnergyManager.
+
 ## 6.1.15 - EV prediction comparisons after a capacity correction
 
 - Diagnostics starts a fresh comparison automatically on upgrade from 6.1.13 or earlier, even if you already corrected EV capacity. Later capacity changes also start a fresh comparison. Earlier predictions and scores no longer affect the displayed errors.

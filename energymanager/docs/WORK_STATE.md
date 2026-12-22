@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 22 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.14** · [276a18a](https://github.com/Nxt-1/EnergyManager/commit/276a18ab869fc690fafc4938d2abf4b0bcab02b3) | [CI passed](https://github.com/Nxt-1/EnergyManager/actions/runs/51012307734). Independent image verification remains with the release owner. |
-| Last independently verified image | **6.1.13** · [0f4e6bd](https://github.com/Nxt-1/EnergyManager/commit/0f4e6bdd7cb2f22a540447c1551062ffaefecfdc) | GHCR version and linux/amd64 provenance in `runs/ev-capacity/registry-6113/verified.json`. See `checkpoints/ev-consumption-learning.md`. |
-| Last operator-reported installation | **6.1.9** | `checkpoints/ev-header-619.md`. Live sensor archiving remains unverified. |
+| On main and published | **6.1.14** · [276a18a](https://github.com/Nxt-1/EnergyManager/commit/276a18ab869fc690fafc4938d2abf4b0bcab02b3) | [CI and publication passed](https://github.com/Nxt-1/EnergyManager/actions/runs/51012307734). |
+| Last independently verified image | **6.1.14** · [276a18a](https://github.com/Nxt-1/EnergyManager/commit/276a18ab869fc690fafc4938d2abf4b0bcab02b3) | GHCR version and linux/amd64 provenance in `runs/ess-hysteresis/registry-6114/verified.json`. See `checkpoints/ess-recovery-hysteresis.md`. |
+| Last operator-reported installation | **6.1.14** | `checkpoints/ess-recovery-hysteresis.md`. Live sensor archiving remains unverified. |
 
 ## Active implementations
 
-**[ESS recovery](specifications/ESS.md#reserve-recovery-and-refill) – 6.1.14.** Local chat `01a29cd0-daba-7782-85cf-9638112e0ba8` owns design and implementation on `codex/ess-recovery-hysteresis` in `runs/ess-hysteresis/integration`. User authorized cause-independent recovery with configurable hysteresis and direct release to main after 6.1.13. Verify offline, CI, publication and image provenance in `checkpoints/ess-recovery-hysteresis.md`. No installation.
+**[ESS recovery](specifications/ESS.md#reserve-recovery-and-refill) · 6.1.16.** Local chat `01a29cd0-daba-7782-85cf-9638112e0ba8` owns the 2 pp default on `codex/ess-recovery-default` in `runs/ess-default-6116/integration`. Preserve saved settings and release directly to main after 6.1.15. Track offline checks, CI, publication and registry verification in `checkpoints/ess-recovery-hysteresis.md`. No installation.
 
 **[EV consumption learning](specifications/EV.md#passive-consumption-learning) · 6.1.15.** Local chat `01a29a01-81d2-74b0-b5de-9f6a04d26067` owns the requested automatic comparison correction for existing installations and future capacity changes in `checkouts/ev-evaluation-6114` on `codex/ev-evaluation-capacity`. Preserve learned data. Verify offline and release directly to main. Track CI, publication and registry verification in `checkpoints/ev-evaluation-6115.md`. No live access or installation.
 

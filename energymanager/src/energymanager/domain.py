@@ -10,6 +10,8 @@ from hashlib import sha256
 from typing import Any
 from zoneinfo import ZoneInfo
 
+DEFAULT_ESS_RECOVERY_HYSTERESIS_PP = 2.0
+
 
 def instant(value: str | datetime) -> datetime:
     result = datetime.fromisoformat(value) if isinstance(value, str) else value

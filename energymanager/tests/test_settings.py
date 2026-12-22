@@ -109,11 +109,11 @@ def test_existing_installation_gets_recovery_default_and_accepts_fractional_band
     editor = configuration_file(tmp_path)
     data = json.loads(editor.path.read_bytes())
     key = "ess_recovery_hysteresis_pp"
-    assert data["capabilities"].pop(key) == 1
+    assert data["capabilities"].pop(key) == 2
     original = json.dumps(data).encode()
     editor.path.write_bytes(original)
     loaded = editor.read()
-    assert loaded["values"]["capabilities." + key] == 1
+    assert loaded["values"]["capabilities." + key] == 2
     assert editor.path.read_bytes() == original
     editor.save(loaded["revision"], {"capabilities." + key: .5})
     store = Store(tmp_path / "restart.sqlite")
@@ -121,6 +121,13 @@ def test_existing_installation_gets_recovery_default_and_accepts_fractional_band
         assert configured_application(editor.path, store).snapshot.capabilities.ess_recovery_hysteresis_pp == .5
     finally:
         store.close()
+
+
+def test_upgrade_preserves_saved_one_point_recovery_setting(tmp_path):
+    editor = configuration_file(tmp_path)
+    editor.save(editor.read()["revision"], {"capabilities.ess_recovery_hysteresis_pp": 1.0})
+    restarted = ConfigurationFile(editor.path)
+    assert restarted.read()["values"]["capabilities.ess_recovery_hysteresis_pp"] == 1.0
 
 
 def test_noop_unknown_fields_and_concurrent_edits(tmp_path):
