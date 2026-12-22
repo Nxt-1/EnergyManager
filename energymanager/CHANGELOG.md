@@ -1,3 +1,8 @@
+## 6.1.13 - Automatic EV consumption recalibration
+
+- After a change to usable EV capacity, restart EnergyManager to recalibrate existing learning. No reset is needed. The configured journey consumption still governs planning and charging.
+- Diagnostics shows the capacity used for consumption totals. Older drives trained with different capacities contribute an approximation to the models. Historical errors keep their original scores.
+
 ## 6.1.12 - Laundry readiness for saved washes
 
 - On upgrade, EnergyManager checks washing machine recordings saved manually before 6.1.11. If the measurements support a laundry-ready time, EnergyManager updates the endpoint and recalculates the program average. Otherwise it keeps the saved selection.

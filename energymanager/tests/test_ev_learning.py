@@ -52,6 +52,77 @@ def sample():
     return frame(-60, False, 100, 92) + frame(0, True, 100, 90) + frame(600, False, 110, 86)
 
 
+def legacy_state(first_capacity, second_capacity):
+    """6.1.10 aggregate format. Two synthetic drives lost 4 and 1 points with weights 1 and 0.2."""
+    first, second = 4 * first_capacity / 100, second_capacity / 100
+    cold = [0.1, 0.11, 0, 1, 1.1, 0]
+    mild = [0.02, 0, 0, 1, 0, 0]
+    return {"cursor": T, "stats": {
+        "journeys": 2, "km": 12, "seconds": 800, "lower_confidence": 1, "weighted_km": 10.4,
+        "kwh": first + second, "weighted_kwh": first + .2 * second,
+        "with_air": 2, "min_air": 4, "max_air": 20,
+        "rhs": [x * first + .2 * y * second for x, y in zip(cold, mild)],
+        "matrix": [[x * a + .2 * y * b for a, b in zip(cold, mild)] for x, y in zip(cold, mild)],
+        "bands": {"0/5/medium": {"count": 1, "km": 10, "soc": 4, "kwh": first},
+                  "20/5/short": {"count": 1, "km": 2, "soc": 1, "kwh": second}},
+        "signals": {"driving": {"soc": 5, "remaining": 1.9, "actual": 4}, "parked": {"soc": 1}},
+        "errors": {"retrospective": {"count": 2, **{name: {"absolute": .57, "bias": -.23, "worst_shortfall": .4}
+                                                     for name in ("personal", "weather", "fixed")}}},
+        "excluded": {"Timing gap": 3},
+    }}
+
+
+@pytest.mark.parametrize("old", [46.8, 43.6])
+def test_legacy_recalibration_matches_training_at_new_capacity(old):
+    state = legacy_state(old, old)
+    original = deepcopy(state["stats"])
+    migrated = Consumption(state, 43.6, 16)
+    direct = Consumption({}, 43.6, 16)
+    rows = sample() + frame(1000, True, 110, 86, air=20) + frame(1200, False, 112, 85, air=20)
+    replay(direct, events(rows, MAPPING), T + 1300)
+    for key in ("kwh", "weighted_kwh", "weighted_soc", "rhs", "soc_rhs"):
+        assert migrated.stats[key] == pytest.approx(direct.stats[key])
+    for key in ("signals", "errors", "excluded", "weighted_km", "matrix", "lower_confidence", "seconds"):
+        assert migrated.stats[key] == original[key]
+    for name, value in estimates(direct.stats, 16, 8).items():
+        assert estimates(migrated.stats, 16, 8)[name] == pytest.approx(value)
+    saved = deepcopy(state)
+    assert not Consumption(state, 43.6, 16).recalibrated
+    assert saved == state
+
+
+def test_mixed_legacy_capacity_uses_exact_band_totals_and_pooled_fit_only_once():
+    state = legacy_state(50, 40)
+    prior = deepcopy(state["stats"])
+    stats = Consumption(state, 45, 18).stats
+    assert stats["legacy_fit"] and stats["kwh"] == 2.25
+    assert stats["bands"]["0/5/medium"]["kwh"] == 1.8
+    assert stats["bands"]["20/5/short"]["kwh"] == .45
+    assert stats["weighted_kwh"] == pytest.approx(prior["weighted_kwh"] * 45 / 48)
+    assert stats["rhs"] == pytest.approx([v * 45 / 48 for v in prior["rhs"]])
+    saved = deepcopy(state)
+    for capacity in (80, 35, 35, 40, 45):
+        Consumption(state, capacity, 18)
+    assert saved == state
+    assert stats["errors"] == prior["errors"]
+
+
+def test_repeated_changes_include_new_drives_without_weather_or_rescreening():
+    model = Consumption({}, 40, 18)
+    replay(model, events([r for r in sample() if r["entity_id"] != IDS["outsidetemp"]], MAPPING), T + 700)
+    updated = Consumption(model.state, 60, 18)
+    assert "rhs" not in updated.stats and updated.stats["kwh"] == 2.4
+    replay(updated, events(frame(950, True, 110, 86) + frame(1100, False, 112, 85), MAPPING), T + 1200)
+    errors = deepcopy(updated.stats["errors"])
+    for capacity in (10, 200, 46, 46):
+        stats = Consumption(model.state, capacity, 18).stats
+        assert stats["journeys"] == 2 and stats["km"] == 12
+        assert stats["kwh"] == pytest.approx(.05 * capacity)
+        assert stats["weighted_kwh"] == pytest.approx(.042 * capacity)
+        assert stats["rhs"][3] == pytest.approx(.002 * capacity)
+        assert stats["errors"] == errors and not stats.get("legacy_fit")
+
+
 def test_scoring_before_fit_parked_drift_and_forecast_separation():
     model = Consumption({}, 40, 18)
     model.predict(T - 300, [(T, 20, 7)])
@@ -190,6 +261,59 @@ def authority(app):
                      [(g.withdrawal(app.policy), g.target(app.snapshot.capabilities, app.policy)) for g in app.goals],
                      app.store.connection.execute("SELECT * FROM state WHERE key NOT LIKE 'ev_consumption%'").fetchall(),
                      app.store.connection.execute("SELECT * FROM events").fetchall()))
+
+
+async def test_capacity_upgrade_without_new_frames_is_atomic_and_passive(configured, monkeypatch):
+    app, history, calls, path = configured
+    original = legacy_state(50, 40)
+    app.store.put(app.ev_learning.key, original)
+    before = authority(app)
+    async with aiohttp.ClientSession() as session:
+        with monkeypatch.context() as patch:
+            def failed(*args):
+                raise StorageUnavailable("Synthetic failure")
+            patch.setattr(app.store, "save_ev_learning", failed)
+            with pytest.raises(StorageUnavailable):
+                await app.ev_learning.update(session, T + 120)
+        assert app.ev_learning.load() == original and authority(app) == before
+        await app.ev_learning.update(session, T + 120)
+        assert app.ev_learning.status["legacy_fit"] and app.ev_learning.status["capacity_kwh"] == 40
+        assert app.ev_learning.status["kwh"] == 2 and not calls and authority(app) == before
+        for capacity in (40, 43.6, 43.6, 46.8, 43.6):
+            settings = json.loads(path.read_bytes())
+            settings["capabilities"]["ev_capacity_kwh"] = capacity
+            path.write_text(json.dumps(settings))
+            restarted = configured_application(path, app.store)
+            before = authority(restarted)
+            await restarted.ev_learning.update(session, T + 120)
+            stored = restarted.ev_learning.load()
+            assert stored["cursor"] == T and stored["stats"]["journeys"] == 2
+            assert stored["stats"]["kwh"] == pytest.approx(.05 * capacity)
+            assert stored["stats"]["errors"] == original["stats"]["errors"]
+            assert not calls and authority(restarted) == before
+            assert json.loads(path.read_bytes()) == settings
+
+
+async def test_capacity_change_keeps_open_drive_and_frozen_forecasts(configured):
+    app, history, calls, path = configured
+    model = Consumption({}, 50, 18)
+    replay(model, events(sample(), MAPPING), T + 700)
+    model.predict(T + 750, [(T + 1000, 10, 4), (T + 2300, 12, 4)])
+    replay(model, events(frame(1000, True, 110, 86), MAPPING), T + 1050)
+    frozen = model.state["drive"]["match"]["models"]["personal"][0]
+    app.store.put(app.ev_learning.key, model.state)
+    async with aiohttp.ClientSession() as session:
+        await app.ev_learning.update(session, T + 1170)
+        stored = app.ev_learning.load()
+        for key in ("pending", "drive", "cache", "cursor"):
+            assert stored[key] == model.state[key]
+        history.extend(frame(1600, False, 120, 81))
+        await app.ev_learning.update(session, T + 1800)
+        await app.ev_learning.update(session, T + 1900)
+    stats = app.ev_learning.load()["stats"]
+    assert stats["journeys"] == 2 and stats["kwh"] == 3.6
+    assert stats["errors"]["forecast"]["count"] == 1
+    assert stats["errors"]["forecast"]["personal"]["bias"] == pytest.approx(frozen / 10 - 2)
 
 
 async def test_backfill_live_overlap_storage_failure_restart_and_diagnostics(configured, monkeypatch):

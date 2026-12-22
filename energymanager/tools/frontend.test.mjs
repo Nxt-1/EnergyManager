@@ -3008,6 +3008,10 @@ test('EV Diagnostics separates retrospective errors from matched shadow forecast
   const empty = consumptionSummary({});
   assert.equal(empty.progress, 'No eligible drives yet');
   assert.deepEqual(empty.scores, []);
+  assert.doesNotMatch(empty.quality, /approximation/);
+  const migrated = consumptionSummary({journeys: 2, km: 12, kwh: 2.18, capacity_kwh: 43.6, legacy_fit: true});
+  assert.match(migrated.progress, /18.2 kWh\/100 km estimated from SoC at 43.6 kWh usable capacity/);
+  assert.match(migrated.quality, /approximation .*capacity settings varied/);
   const error = {fixed: {absolute: 2}, personal: {absolute: 1}, weather: {absolute: 3}};
   const result = consumptionSummary({journeys: 4, km: 50, kwh: 9, with_air: 3, lower_confidence: 1,
     errors: {forecast: {count: 2, ...error}, retrospective: {count: 4, ...error}},

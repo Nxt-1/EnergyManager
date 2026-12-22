@@ -106,12 +106,44 @@ def add(bucket: Record, **values: float) -> None:
 
 class Consumption:
     def __init__(self, state: Record, capacity: float, fixed: float) -> None:
+        if not math.isfinite(capacity) or capacity <= 0:
+            raise ValueError("Invalid EV learning capacity")
         self.state = state
         self.capacity = capacity
         self.fixed = fixed
         self.stats = state.setdefault("stats", {})
         self.cache = state.setdefault("cache", {})
         self.pending: list[Record] = state.setdefault("pending", [])
+        self.recalibrated = bool(self.stats.get("journeys")) and state.get("capacity_kwh") != capacity
+        if self.recalibrated:
+            self.recalibrate()
+        state["capacity_kwh"] = capacity
+
+    def recalibrate(self) -> None:
+        """Rebuild energy from displayed percentage points without replaying or rescoring drives."""
+        stats = self.stats
+        loss = stats["signals"]["driving"]["soc"]
+        if "capacity_kwh" not in self.state:
+            # 6.1.10–12 retained only kWh for the weighted sums. The pooled conversion is
+            # exact for one historical capacity, approximate if settings varied between drives.
+            if loss <= 0 or stats["kwh"] <= 0:
+                raise ValueError("Missing EV learning conversion basis")
+            points_per_kwh = loss / stats["kwh"]
+            stats["weighted_soc"] = stats["weighted_kwh"] * points_per_kwh
+            if "rhs" in stats:
+                stats["soc_rhs"] = [value * points_per_kwh for value in stats["rhs"]]
+            stats["legacy_fit"] = stats["journeys"] > 1
+
+        stats["kwh"] = loss * self.capacity / 100
+        for bucket in stats["bands"].values():
+            bucket["kwh"] = bucket["soc"] * self.capacity / 100
+        self.update_model_energy()
+
+    def update_model_energy(self) -> None:
+        stats = self.stats
+        stats["weighted_kwh"] = stats["weighted_soc"] * self.capacity / 100
+        if "soc_rhs" in stats:
+            stats["rhs"] = [value * self.capacity / 100 for value in stats["soc_rhs"]]
 
     def predict(self, now: float, departures: list[tuple[float, float, float | None]]) -> None:
         # A cancelled or revised projection before departure must not survive as a stale match.
@@ -223,15 +255,17 @@ class Consumption:
                 add(stats, temperature_error=abs(air - match["air"]), weather_pairs=1)
         # Only update the fit after all comparisons. Whole km and small SoC changes carry less weight.
         weight = min(1.0, km / 10, loss / 3)
-        add(stats, journeys=1, km=km, kwh=observed, seconds=seconds, weighted_km=km * weight,
-            weighted_kwh=observed * weight, lower_confidence=int(weight < 1))
+        add(stats, journeys=1, km=km, seconds=seconds, weighted_km=km * weight,
+            weighted_soc=loss * weight, lower_confidence=int(weight < 1))
+        stats["kwh"] = stats["signals"]["driving"]["soc"] * self.capacity / 100
         if air is not None:
             add(stats, with_air=1)
             stats["min_air"] = min(stats.get("min_air", air), air)
             stats["max_air"] = max(stats.get("max_air", air), air)
             x = features(km, air)
             stats["matrix"] = (stats.get("matrix", 0) + weight * np.outer(x, x)).tolist()
-            stats["rhs"] = (stats.get("rhs", 0) + weight * observed * x).tolist()
+            stats["soc_rhs"] = (stats.get("soc_rhs", 0) + weight * loss * x).tolist()
+        self.update_model_energy()
         battery = drive["battery"]
 
         def band(value: float | None) -> str:
@@ -239,7 +273,8 @@ class Consumption:
 
         key = f"{band(air)}/{band(battery)}/{'short' if km < 10 else 'medium' if km < 50 else 'long'}"
         bucket = stats.setdefault("bands", {}).setdefault(key, {})
-        add(bucket, count=1, km=km, seconds=seconds, kwh=observed, soc=loss)
+        add(bucket, count=1, km=km, seconds=seconds, soc=loss)
+        bucket["kwh"] = bucket["soc"] * self.capacity / 100
         if battery is not None:
             add(bucket, battery=battery)
         if air is not None:

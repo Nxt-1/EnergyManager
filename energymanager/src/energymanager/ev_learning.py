@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Callable
+from copy import deepcopy
 from datetime import UTC, datetime
 from hashlib import sha256
 from urllib.parse import quote
@@ -147,9 +148,9 @@ class EVLearning:
 
     async def save(self, model: Consumption, message: str) -> None:
         await asyncio.to_thread(self.store.save_ev_learning, self.key, model.state)
-        self.status = {"message": message, "fixed": self.fixed,
-                       **{key: value for key, value in model.stats.items()
-                          if key in ("journeys", "km", "kwh", "lower_confidence", "with_air", "excluded", "errors")}}
+        fields = ("journeys", "km", "kwh", "lower_confidence", "with_air", "excluded", "errors", "legacy_fit")
+        self.status = {"message": message, "fixed": self.fixed, "capacity_kwh": self.capacity,
+                       **{key: deepcopy(model.stats[key]) for key in fields if key in model.stats}}
 
     async def reset(self, now: float) -> None:
         async with self.lock:
@@ -164,6 +165,9 @@ class EVLearning:
             model.pending[:] = [p for p in model.pending if now - p["made"] < 2 * DAY]
             if (match := state.get("drive", {}).get("match")) and now - match["made"] >= 2 * DAY:
                 state["drive"]["match"] = None
+            if model.recalibrated:
+                # Save even when Recorder is unavailable or there is no new settled frame.
+                await self.save(model, "Updated consumption for the configured capacity")
             end = now - SETTLE
             cursor = state.get("cursor")
             if cursor is None:

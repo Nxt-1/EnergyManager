@@ -167,12 +167,14 @@ function historySummary(coverage, zone) {
 
 export function consumptionSummary(data) {
   const {journeys = 0, km = 0, kwh = 0, lower_confidence = 0, with_air = 0, errors = {}, excluded = {}} = data;
+  const capacity = Number.isFinite(data.capacity_kwh) ? ` at ${data.capacity_kwh} kWh usable capacity` : '';
   const progress = journeys
-    ? `${journeys} drives · ${km.toFixed(1)} km · ${(100 * kwh / km).toFixed(1)} kWh/100 km estimated from SoC`
+    ? `${journeys} drives · ${km.toFixed(1)} km · ${(100 * kwh / km).toFixed(1)} kWh/100 km estimated from SoC${capacity}`
     : 'No eligible drives yet';
   const reasons = Object.entries(excluded).map(([reason, count]) => `${reason} (${count})`).join(' · ');
   const quality = `${lower_confidence} lower confidence · ${with_air} with outside temperature` +
-    (reasons ? ` · Excluded — ${reasons}` : '');
+    (reasons ? ` · Excluded — ${reasons}` : '') +
+    (data.legacy_fit ? ' · Older drives contribute an approximation to the models if capacity settings varied.' : '');
   const scores = [];
   for (const [key, label] of [['forecast', 'Before departure'], ['actual_distance', 'Forecast at actual distance'],
     ['retrospective', 'Retrospective · recorded distance and temperature']]) {
@@ -227,6 +229,7 @@ export class DiagnosticsPage {
         <small data-learning-quality></small>
         <div data-learning-accuracy hidden>
           <p>Mean absolute error · fixed / personal / weather</p>
+          <small>Errors use the capacity in effect when each drive was scored.</small>
           <div data-learning-scores></div>
           <small>Weather uses the fixed rate outside the observed range or without a forecast.</small>
         </div>

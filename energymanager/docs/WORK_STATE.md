@@ -4,15 +4,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Published baseline
 
-| Evidence as of 21 December 2026 | Version | Source |
+| Evidence as of 22 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.11** · [7f2ce53](https://github.com/Nxt-1/EnergyManager/commit/7f2ce531c69ccbbe846a8347e3a19da1f47b2679) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50906454335), including publication. |
-| Last independently verified image | **6.1.11** · [7f2ce53](https://github.com/Nxt-1/EnergyManager/commit/7f2ce531c69ccbbe846a8347e3a19da1f47b2679) | GHCR version and linux/amd64 provenance in `runs/washer-recording/release-6111/registry-6111/verified.json`. See `checkpoints/washer-recording.md`. |
+| On main and published | **6.1.12** · [a88241d](https://github.com/Nxt-1/EnergyManager/commit/a88241d91f0d3fd2d5c5962131d5a44d11bc4865) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/50924731624), including publication. |
+| Last independently verified image | **6.1.12** · [a88241d](https://github.com/Nxt-1/EnergyManager/commit/a88241d91f0d3fd2d5c5962131d5a44d11bc4865) | GHCR version and linux/amd64 provenance in `runs/washer-endpoints-6112/registry-6112/verified.json`. See `checkpoints/washer-endpoints-6112-launch.md`. |
 | Last operator-reported installation | **6.1.9** | `checkpoints/ev-header-619.md`. Live sensor archiving remains unverified. |
 
 ## Active implementations
 
-**[Historical washer endpoints](specifications/APPLIANCES.md#automatic-washer-recording) · 6.1.12.** Implementation - Historical washer endpoints 6.1.12 (`01a29ae1-7101-7d51-a0de-e15be2f9e6df`) with architecture Automate washer energy tracking (`01a29a18-924f-7f73-8de5-2a6469d16d86`) owns `codex/washer-endpoints-6112` in `checkouts/washer-endpoints-6112`. User authorized automatic migration on upgrade for all installations and direct release to main. [Startup replay](VERIFICATION.md#automatic-washer-recording) converted all 22 saved runs. Verify CI, automatic publication and registry provenance. See `checkpoints/washer-endpoints-6112-launch.md`. No live access or installation.
+**[EV consumption learning](specifications/EV.md#passive-consumption-learning) · 6.1.13.** Implementation - EV consumption learning (`01a29a4f-3e95-75f3-8635-d0358775d6df`) with architecture `01a29a01-81d2-74b0-b5de-9f6a04d26067` owns `codex/ev-capacity-recalibration` in `runs/ev-capacity/release`. User authorized automatic capacity recalibration, retaining older learning with a labelled approximation for mixed capacities, and direct release to main. Verify offline, CI, publication and registry provenance in `checkpoints/ev-consumption-learning.md`. No live access or installation.
 
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 
