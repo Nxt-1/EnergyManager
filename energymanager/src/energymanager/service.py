@@ -312,6 +312,14 @@ class Application:
             self.last_command = json_data(command)
             self.store.event("protective_command", command)
 
+    def save_ess_reserve(self) -> bool:
+        used_at = self.controller.ess_reserve.used_at
+        stamp = used_at.isoformat() if used_at else None
+        if stamp == self.saved_reserve_used_at or not self.store.save_ess_reserve_use(stamp):
+            return False
+        self.saved_reserve_used_at = stamp
+        return True
+
     def build_snapshot(self) -> Snapshot:
         if self.configuration_error:
             raise ValueError("Complete the highlighted settings")
@@ -363,7 +371,13 @@ class Application:
         charger = (self.actuator.goe_control.planning_state(at, self.observation)
                    if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control
                    else {"phase": self.observation.ev_phases})
-        reserve=self.controller.ess_reserve.snapshot(at,self.observation.ess_kwh,prepared.capabilities.ess_automatic_kwh)
+        # A first plan can be captured before the first control tick.
+        reserve_state = self.controller.ess_reserve
+        if (self.observation.quality == "measured"
+                and -5 <= (at - self.observation.at).total_seconds() <= self.policy.measurement_max_age_seconds):
+            reserve_state.observe(at, self.observation.ess_kwh, prepared.capabilities)
+            self.save_ess_reserve()
+        reserve = reserve_state.snapshot(at, self.observation.ess_kwh, prepared.capabilities.ess_automatic_kwh)
         frozen=freeze_execution(prepared,None,charger,carry_ev_acknowledgements=True)
         reference=capture_required_work(frozen,self.required_work_reference)
         self.save_required_work(reference)
@@ -494,6 +508,15 @@ class Application:
             observation = self.ha.cached_observation(self.snapshot.capabilities, at)
         except (ValueError, KeyError) as exc:
             self.observation = replace(previous, quality="unknown")
+            # A missing meter or power reading need not invalidate the independent SoC.
+            if self.ha.subscription.ready:
+                try:
+                    soc = self.ha.inputs.number("ess_soc", at)
+                except (KeyError, ValueError):
+                    pass
+                else:
+                    caps = self.snapshot.capabilities
+                    self.controller.ess_reserve.observe(at, soc * caps.ess_capacity_kwh / 100, caps)
             reason = f"Inputs unavailable: {exc}"
             if self.status != "inputs_unavailable" or self.error != reason:
                 self.status, self.error = "inputs_unavailable", reason
@@ -1415,16 +1438,11 @@ class Application:
             except StorageUnavailable as exc:
                 self.ess_valid=False
                 self.error=str(exc)
-            used_at = self.controller.ess_reserve.used_at
-            reserve_use = used_at.isoformat() if used_at else None
-            if reserve_use != self.saved_reserve_used_at:
-                try:
-                    if self.store.save_ess_reserve_use(reserve_use):
-                        self.saved_reserve_used_at = reserve_use
-                        if self.accepted and self.accepted.get("planning_model") == "v6":
-                            self.request_plan("ess_reserve_changed", restart=True)
-                except StorageUnavailable as exc:
-                    self.error = str(exc)
+            try:
+                if self.save_ess_reserve() and (self.accepted or self.active_calculation):
+                    self.request_plan("ess_reserve_changed", restart=True)
+            except StorageUnavailable as exc:
+                self.error = str(exc)
             if pushed and isinstance(self.actuator, GuardedActuator):
                 self.queue_dispatch(command)
             else:

@@ -297,6 +297,23 @@ async def test_read_watchdog_expires_when_successful_polls_stop(inputs):
     assert not adapter.inputs.view(later, Capabilities())["cards"]["grid"]["issues"]
 
 
+async def test_ess_recovery_uses_independent_soc_during_meter_outage(inputs, tmp_path):
+    adapter, rows, at = inputs
+    store = Store(tmp_path / "recovery.sqlite")
+    try:
+        app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
+        rows["grid_import_kw"]["state"] = "unavailable"
+        for second, soc, expected in [(0, "19.5", None), (1, "19", 1), (2, "unknown", 1), (3, "20", None)]:
+            now = at + timedelta(seconds=second)
+            rows["ess_soc"]["state"] = soc
+            pushed_frame(app, adapter, rows, now)
+            app.refresh_live_observation(now)
+            assert app.observation.quality == "unknown"
+            assert app.controller.ess_reserve.used_at == (at + timedelta(seconds=expected) if expected else None)
+    finally:
+        store.close()
+
+
 async def test_implausible_house_is_withheld_immediately_and_recovers_at_the_boundary(inputs, tmp_path):
     adapter, rows, at = inputs
     observation = await adapter.observe(Capabilities(), at=at)

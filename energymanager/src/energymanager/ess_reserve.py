@@ -5,24 +5,25 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Any
 
+from .domain import Capabilities
+
 
 class EssReserve:
-    """Open a refill window only after measured discharge follows a peak request."""
+    """Latch the first measured low SoC until the automatic minimum is restored."""
 
     def __init__(self, used_at: datetime | None = None) -> None:
         self.used_at = used_at
-        self.pending_until: datetime | None = None
 
-    def requested(self, at: datetime, watchdog_seconds: float) -> None:
-        self.pending_until = at + timedelta(seconds=watchdog_seconds)
-
-    def observe(
-        self, at: datetime, stock_kwh: float, automatic_kwh: float, battery_output_kw: float,
-    ) -> None:
-        if stock_kwh >= automatic_kwh:
+    def observe(self, at: datetime, stock_kwh: float, caps: Capabilities) -> None:
+        if not 0 <= stock_kwh <= caps.ess_capacity_kwh:
+            return
+        target = caps.ess_automatic_kwh
+        band = caps.ess_recovery_hysteresis_pp
+        trigger = max(0., target - caps.ess_capacity_kwh * (1.0 if band is None else band) / 100)
+        # The same percentage can round differently at the sensor and configuration boundaries.
+        if stock_kwh >= target - 1e-12:
             self.used_at = None
-        elif (self.used_at is None and battery_output_kw > .01
-              and self.pending_until is not None and at <= self.pending_until):
+        elif self.used_at is None and stock_kwh <= trigger + 1e-12:
             self.used_at = at
 
     def snapshot(self, at: datetime, stock_kwh: float, automatic_kwh: float) -> dict[str, Any] | None:

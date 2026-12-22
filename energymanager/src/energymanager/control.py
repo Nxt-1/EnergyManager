@@ -103,9 +103,10 @@ class FastControl:
         elif fresh and not require_direct:
             measured_ess_kw = o.ess_power_kw
         self.ess_delivery.observe(at, measured_ess_kw, p.measurement_max_age_seconds)
-        if direct and measured_ess_kw is not None:
-            self.ess_reserve.observe(at, direct.ess_kwh, c.ess_automatic_kwh,
-                                     max(0., measured_ess_kw - direct.pv_dc_kw * c.ac_discharge_efficiency))
+        if direct:
+            self.ess_reserve.observe(at, direct.ess_kwh, c)
+        elif fresh and o.quality == "measured":
+            self.ess_reserve.observe(at, o.ess_kwh, c)
         measured_export_kw = None
         if fresh and measured_ess_kw is not None:
             residual = max(0., o.house_kw + max(0., o.ev_power_kw) - o.pv_ac_kw)
@@ -129,8 +130,6 @@ class FastControl:
             self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": prefix,
                                   "import_kw": direct.import_kw, "protection_target_kw": target,
                                   "ess_peak_override": discharge is not None}
-            if discharge:
-                self.ess_reserve.requested(at, p.measurement_max_age_seconds)
             return Command(generation, None, at, 0, discharge or 0., o.ev_phases, 0, target,
                            "Direct P1 peak protection while household inputs are uncertain")
         if not fresh:
@@ -358,8 +357,6 @@ class FastControl:
             peak_ess, target = self.peak.reserve(at, plan, position, limit, baseline, direct, ess,
                                                 o.ev_power_kw if ev_valid else 0., ev, physical_discharge)
             if peak_ess is not None:
-                if peak_ess > max(0., ess):
-                    self.ess_reserve.requested(at, p.measurement_max_age_seconds)
                 ess = peak_ess
                 emergency = True
             self.peak_evidence.update(protection_target_kw=target, ess_peak_override=peak_ess is not None)

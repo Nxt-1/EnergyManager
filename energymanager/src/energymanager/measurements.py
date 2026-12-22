@@ -21,6 +21,9 @@ def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
                 and isinstance(capacity, (float, int)) and not isinstance(capacity, bool) and capacity > 0):
             capabilities["ess_automatic_soc_percent"] = 100 * legacy_minimum / capacity
         if "ess_automatic_soc_percent" in capabilities:
+            minimum = capabilities["ess_automatic_soc_percent"]
+            if isinstance(minimum, (float, int)):
+                capabilities.setdefault("ess_recovery_hysteresis_pp", min(1.0, minimum))
             # Migrating a single floor does not grant new reserve authority.
             capabilities.setdefault("ess_lower_soc_percent", capabilities["ess_automatic_soc_percent"])
     measurements = prepared.setdefault("measurements", {})

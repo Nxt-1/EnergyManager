@@ -108,6 +108,7 @@ def setting_fields() -> tuple[SettingField, ...]:
         ("voltage", "Phase voltage (V)", "EV and charger", 1, None),
         ("ess_capacity_kwh", "ESS capacity (kWh)", "ESS and conversion", 0.01, None),
         ("ess_automatic_soc_percent", "ESS automatic minimum SoC (%)", "ESS and conversion", 0, 100),
+        ("ess_recovery_hysteresis_pp", "ESS recovery hysteresis (percentage points)", "ESS and conversion", 0, 100),
         ("ess_lower_soc_percent", "ESS true lower SoC limit (%)", "ESS and conversion", 0, 100),
         ("ac_charge_kw", "AC charging limit (kW)", "ESS and conversion", 0, None),
         ("ac_discharge_kw", "AC discharge limit (kW)", "ESS and conversion", 0, None),

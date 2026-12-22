@@ -12,6 +12,7 @@
     "ev_capacity_kwh": 60.0,
     "ess_capacity_kwh": 14.0,
     "ess_automatic_soc_percent": 20.0,
+    "ess_recovery_hysteresis_pp": 1.0,
     "ess_lower_soc_percent": 20.0,
     "ac_charge_kw": 2.5,
     "ac_discharge_kw": 2.5,

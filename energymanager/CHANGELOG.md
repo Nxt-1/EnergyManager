@@ -1,3 +1,8 @@
+## 6.1.14 - ESS recovery after standby losses
+
+- Recovery now starts on measured low battery charge regardless of cause. With a 20% automatic minimum and the default 1 percentage point of hysteresis, recovery starts at or below 19% and continues to 20%. Ordinary discharge still stops at 20%.
+- Set **ESS recovery hysteresis (percentage points)** under **ESS and conversion**. Recovery keeps its original three-hour solar window across replans and restarts. The grid can cover the forecast shortfall as soon as existing limits and required service allow.
+
 ## 6.1.13 - Automatic EV consumption recalibration
 
 - After a change to usable EV capacity, restart EnergyManager to recalibrate existing learning. No reset is needed. The configured journey consumption still governs planning and charging.

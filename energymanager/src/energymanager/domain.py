@@ -23,7 +23,7 @@ def json_data(value: Any) -> Any:
         data = asdict(value)
         if isinstance(value, (Snapshot, Capabilities)):
             capabilities = data["capabilities"] if isinstance(value, Snapshot) else data
-            for name in ("ess_automatic_soc_percent", "ess_lower_soc_percent"):
+            for name in ("ess_automatic_soc_percent", "ess_lower_soc_percent", "ess_recovery_hysteresis_pp"):
                 if capabilities[name] is None:
                     capabilities.pop(name)  # Retain historical snapshot checksums.
         if isinstance(value,Snapshot) and value.appliance is None:
@@ -71,6 +71,7 @@ class Capabilities:
     grid_connection_kw: float = 17.0
     ess_automatic_soc_percent: float | None = None
     ess_lower_soc_percent: float | None = None
+    ess_recovery_hysteresis_pp: float | None = None  # Absent in historical snapshots.
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phases", tuple(self.phases))
@@ -82,6 +83,9 @@ class Capabilities:
                 raise ValueError(f"Invalid efficiency {name}")
         if not 0 <= self.ess_lower_kwh <= self.ess_automatic_kwh < self.ess_capacity_kwh or self.ev_capacity_kwh <= 0:
             raise ValueError("Invalid battery capacity")
+        band = self.ess_recovery_hysteresis_pp
+        if isinstance(band, bool) or (band is not None and band * self.ess_capacity_kwh / 100 > self.ess_automatic_kwh):
+            raise ValueError("ESS recovery hysteresis cannot exceed the automatic minimum")
         if not self.phases or any(p not in (1, 3) for p in self.phases):
             raise ValueError("Supported phase counts are 1 and 3")
         if not 0 < self.minimum_current_a <= self.maximum_current_a:

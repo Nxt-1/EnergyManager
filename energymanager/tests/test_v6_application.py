@@ -103,6 +103,23 @@ async def test_07_08_18_19_20_whole_application(app, monkeypatch):
         await app.close()
 
 
+def test_first_snapshot_captures_low_soc_before_control_tick(app):
+    app.observation = replace(app.observation, at=app.now(), quality="measured", ess_kwh=2.38)
+    s = app.build_snapshot()
+    event = s.execution["ess_reserve_recovery"]
+    assert event["measured_deficit_kwh"] == pytest.approx(.42)
+    restarted = Application(app.store, policy=app.policy)
+    restarted.demo_origin = s.intervals[0].start + timedelta(hours=1)
+    restarted.observation = replace(app.observation, at=restarted.now(), ess_kwh=2.73)
+    resumed = restarted.build_snapshot().execution["ess_reserve_recovery"]
+    assert resumed["used_at"] == event["used_at"]
+    assert resumed["solar_wait_until"] == event["solar_wait_until"]
+    assert resumed["measured_deficit_kwh"] == pytest.approx(.07)
+    restarted.observation = replace(restarted.observation, ess_kwh=2.8)
+    assert "ess_reserve_recovery" not in restarted.build_snapshot().execution
+    assert app.store.get("ess_reserve_used_at") is None
+
+
 def test_01_02_freeze(app):
     s = app.build_snapshot()
     r = capture(s, "request", monotonic())
@@ -956,8 +973,7 @@ async def test_05_06_08_18_measured_return_refill_and_daily_replacement(app, mon
     reserve = app.controller.ess_reserve
     caps = replace(C, ac_charge_efficiency=1.0, ac_discharge_kw=0.0, dc_efficiency=1.0)
     floor = caps.ess_automatic_kwh
-    reserve.requested(used, 30)
-    reserve.observe(used, floor - 0.5, floor, 0.2)
+    reserve.observe(used, floor - 0.5, caps)
     app.policy = replace(
         P,
         planning_budget_seconds=30,
@@ -973,7 +989,7 @@ async def test_05_06_08_18_measured_return_refill_and_daily_replacement(app, mon
         monkeypatch.setattr(app, "now", lambda: at)
         reading = update(ledger, 1815 + 60 * minute, 100.002, soc=20.0)
         app.observation = replace(reading, ess_kwh=floor - deficit, monthly_peak_kw=6.0, pv_dc_kw=pv)
-        reserve.observe(at, floor - deficit, floor, 0.0)
+        reserve.observe(at, floor - deficit, caps)
         event = reserve.snapshot(at, floor - deficit, floor)
         assert bool(event) == bool(deficit)
         app.revision = revision

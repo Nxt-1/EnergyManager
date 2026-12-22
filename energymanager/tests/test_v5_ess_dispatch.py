@@ -217,23 +217,42 @@ def test_historical_capability_serialization_omits_new_fields_and_config_convert
     assert "ess_min_kwh" not in converted
     assert converted["ess_automatic_soc_percent"] == converted["ess_lower_soc_percent"] == 20.
 
-def test_reserve_recovery_window_uses_first_measured_discharge_after_peak_request():
-    at = tiny(hours=.25).observation.at
+def test_recovery_tracks_measured_soc_without_discharge_or_peak_request():
+    s = tiny()
+    at = s.observation.at
+    c = replace(s.capabilities, ess_capacity_kwh=15.36, ess_automatic_soc_percent=20, ess_lower_soc_percent=5)
+    control = FastControl(c, s.policy)
+    reserve = control.ess_reserve
+    low = replace(s.observation, ess_kwh=.17 * c.ess_capacity_kwh)
+    control.tick(replace(low, quality="unknown"), at, None, 1)
+    control.tick(low, at + timedelta(minutes=1), None, 1)
+    assert reserve.used_at is None
+    assert control.tick(low, at, None, 1).ess_kw == 0
+    assert reserve.snapshot(at, low.ess_kwh, c.ess_automatic_kwh)["measured_deficit_kwh"] == pytest.approx(.4608)
+
+
+@pytest.mark.parametrize("band", [0, .5, 1, 2])
+def test_recovery_boundaries_and_original_clock_survive_restart(band):
+    at = tiny().observation.at
+    c = Capabilities(ess_capacity_kwh=15.36, ess_automatic_soc_percent=20, ess_lower_soc_percent=5,
+                     ess_recovery_hysteresis_pp=band)
+    floor = c.ess_automatic_kwh
+    threshold = (20 - band) / 100 * c.ess_capacity_kwh
     reserve = EssReserve()
-    reserve.observe(at, 2.6, 2.8, .4)
-    assert reserve.snapshot(at, 2.6, 2.8) is None
-    reserve.requested(at, 15.)
-    reserve.observe(at, 2.6, 2.8, 0.)
-    assert reserve.snapshot(at, 2.6, 2.8) is None
-    response = at + timedelta(seconds=8)
-    reserve.observe(response, 2.55, 2.8, .4)
-    memo = reserve.snapshot(response, 2.55, 2.8)
-    assert memo["used_at"] == response.isoformat()
-    assert memo["measured_deficit_kwh"] == pytest.approx(.25)
-    restored = EssReserve(response)
-    later = at + timedelta(hours=1)
-    restored.requested(later, 15.)
-    restored.observe(later, 2.4, 2.8, .7)
-    assert restored.snapshot(later, 2.4, 2.8)["solar_wait_until"] == (response + timedelta(hours=3)).isoformat()
-    restored.observe(later, 2.8, 2.8, 0.)
-    assert restored.snapshot(later, 2.8, 2.8) is None
+    reserve.observe(at, threshold + .00001, c)
+    assert reserve.used_at is None
+    reserve.observe(at, threshold, c)
+    if band == 0:
+        assert reserve.used_at is None
+        reserve.observe(at, floor - .00001, c)
+    assert reserve.used_at == at
+    restored = EssReserve(reserve.used_at)
+    later = at + timedelta(hours=4)
+    restored.observe(later, threshold - .01, c)
+    restored.observe(later, floor - .001, c)
+    memo = restored.snapshot(later, floor - .001, floor)
+    assert memo["measured_deficit_kwh"] == pytest.approx(.001)
+    assert memo["solar_wait_until"] == (at + timedelta(hours=3)).isoformat()
+    restored.observe(later, floor, c)
+    restored.observe(later, threshold + .00001, c)
+    assert restored.used_at is None

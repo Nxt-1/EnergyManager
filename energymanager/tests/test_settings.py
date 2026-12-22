@@ -82,6 +82,8 @@ def test_retired_phase_cooldown_is_optional_hidden_and_old_configuration_remains
 @pytest.mark.parametrize("changes", [
     {"capabilities.ev_capacity_kwh": -1},
     {"capabilities.ess_automatic_soc_percent": 100},
+    {"capabilities.ess_recovery_hysteresis_pp": -1},
+    {"capabilities.ess_recovery_hysteresis_pp": 21},
         {"capabilities.ess_lower_soc_percent": 50},
     {"capabilities.minimum_current_a": 20},
     {"capabilities.phases": [2]},
@@ -101,6 +103,24 @@ def test_invalid_settings_never_replace_file_or_create_backup(tmp_path, changes)
         editor.save(editor.read()["revision"], changes)
     assert editor.path.read_bytes() == original
     assert list(tmp_path.iterdir()) == [editor.path]
+
+
+def test_existing_installation_gets_recovery_default_and_accepts_fractional_band(tmp_path):
+    editor = configuration_file(tmp_path)
+    data = json.loads(editor.path.read_bytes())
+    key = "ess_recovery_hysteresis_pp"
+    assert data["capabilities"].pop(key) == 1
+    original = json.dumps(data).encode()
+    editor.path.write_bytes(original)
+    loaded = editor.read()
+    assert loaded["values"]["capabilities." + key] == 1
+    assert editor.path.read_bytes() == original
+    editor.save(loaded["revision"], {"capabilities." + key: .5})
+    store = Store(tmp_path / "restart.sqlite")
+    try:
+        assert configured_application(editor.path, store).snapshot.capabilities.ess_recovery_hysteresis_pp == .5
+    finally:
+        store.close()
 
 
 def test_noop_unknown_fields_and_concurrent_edits(tmp_path):
