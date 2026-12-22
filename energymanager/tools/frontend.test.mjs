@@ -3012,12 +3012,15 @@ test('EV Diagnostics separates retrospective errors from matched shadow forecast
   const migrated = consumptionSummary({journeys: 2, km: 12, kwh: 2.18, capacity_kwh: 43.6, legacy_fit: true});
   assert.match(migrated.progress, /18.2 kWh\/100 km estimated from SoC at 43.6 kWh usable capacity/);
   assert.match(migrated.quality, /approximation .*capacity settings varied/);
+  assert.match(migrated.quality, /Learning retained/);
+  assert.deepEqual(migrated.scores, []);
   const error = {fixed: {absolute: 2}, personal: {absolute: 1}, weather: {absolute: 3}};
   const result = consumptionSummary({journeys: 4, km: 50, kwh: 9, with_air: 3, lower_confidence: 1,
     errors: {forecast: {count: 2, ...error}, retrospective: {count: 4, ...error}},
     excluded: {'Possible charging': 2}});
   assert.match(result.progress, /18.0 kWh\/100 km estimated from SoC/);
   assert.match(result.quality, /1 lower confidence .*3 with outside temperature .*Possible charging \(2\)/);
+  assert.doesNotMatch(result.quality, /Learning retained/);
   assert.match(result.scores[0], /Before departure .*1.00 \/ 0.50 \/ 1.50 kWh/);
   assert.match(result.scores[1], /Retrospective .*0.50 \/ 0.25 \/ 0.75 kWh/);
 });

@@ -1,3 +1,8 @@
+## 6.1.15 - EV prediction comparisons after a capacity correction
+
+- Diagnostics starts a fresh comparison automatically on upgrade from 6.1.13 or earlier, even if you already corrected EV capacity. Later capacity changes also start a fresh comparison. Earlier predictions and scores no longer affect the displayed errors.
+- Existing drives, consumption history and trained models carry forward. No learning reset is needed. Planning and charging are unchanged.
+
 ## 6.1.14 - ESS recovery after standby losses
 
 - Recovery now starts on measured low battery charge regardless of cause. With a 20% automatic minimum and the default 1 percentage point of hysteresis, recovery starts at or below 19% and continues to 20%. Ordinary discharge still stops at 20%.

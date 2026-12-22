@@ -5,7 +5,7 @@ import json
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import aiohttp
 import pytest
@@ -82,7 +82,9 @@ def test_legacy_recalibration_matches_training_at_new_capacity(old):
     replay(direct, events(rows, MAPPING), T + 1300)
     for key in ("kwh", "weighted_kwh", "weighted_soc", "rhs", "soc_rhs"):
         assert migrated.stats[key] == pytest.approx(direct.stats[key])
-    for key in ("signals", "errors", "excluded", "weighted_km", "matrix", "lower_confidence", "seconds"):
+    assert "errors" not in migrated.stats
+    assert state["score_history"] == [{"capacity_kwh": None, "errors": original["errors"]}]
+    for key in ("signals", "excluded", "weighted_km", "matrix", "lower_confidence", "seconds"):
         assert migrated.stats[key] == original[key]
     for name, value in estimates(direct.stats, 16, 8).items():
         assert estimates(migrated.stats, 16, 8)[name] == pytest.approx(value)
@@ -104,7 +106,8 @@ def test_mixed_legacy_capacity_uses_exact_band_totals_and_pooled_fit_only_once()
     for capacity in (80, 35, 35, 40, 45):
         Consumption(state, capacity, 18)
     assert saved == state
-    assert stats["errors"] == prior["errors"]
+    assert "errors" not in stats
+    assert state["score_history"] == [{"capacity_kwh": None, "errors": prior["errors"]}]
 
 
 def test_repeated_changes_include_new_drives_without_weather_or_rescreening():
@@ -120,7 +123,8 @@ def test_repeated_changes_include_new_drives_without_weather_or_rescreening():
         assert stats["kwh"] == pytest.approx(.05 * capacity)
         assert stats["weighted_kwh"] == pytest.approx(.042 * capacity)
         assert stats["rhs"][3] == pytest.approx(.002 * capacity)
-        assert stats["errors"] == errors and not stats.get("legacy_fit")
+        assert "errors" not in stats and not stats.get("legacy_fit")
+        assert model.state["score_history"][-1] == {"capacity_kwh": 60, "errors": errors}
 
 
 def test_scoring_before_fit_parked_drift_and_forecast_separation():
@@ -289,31 +293,104 @@ async def test_capacity_upgrade_without_new_frames_is_atomic_and_passive(configu
             stored = restarted.ev_learning.load()
             assert stored["cursor"] == T and stored["stats"]["journeys"] == 2
             assert stored["stats"]["kwh"] == pytest.approx(.05 * capacity)
-            assert stored["stats"]["errors"] == original["stats"]["errors"]
+            assert "errors" not in stored["stats"]
+            assert stored["score_history"] == [{"capacity_kwh": None, "errors": original["stats"]["errors"]}]
             assert not calls and authority(restarted) == before
             assert json.loads(path.read_bytes()) == settings
 
 
-async def test_capacity_change_keeps_open_drive_and_frozen_forecasts(configured):
+async def test_6113_existing_capacity_starts_one_comparison_before_history_access(configured, monkeypatch):
+    app, history, calls, path = configured
+    learner = app.ev_learning
+    model = Consumption({}, 40, 18)
+    model.predict(T - 5, [(T, 12, 4)])
+    replay(model, events(sample(), MAPPING), T + 700)
+    model.predict(T + 750, [(T + 1000, 10, 4)])
+    # 6.1.13 already recalibrated to the correct capacity, retaining mixed scores.
+    original = model.state
+    del original["evaluation_capacity_kwh"]
+    original["stats"]["legacy_fit"] = True
+    assert original["pending"]
+    fields = ("errors", "distance_error", "temperature_error", "weather_pairs")
+    archived = {key: original["stats"][key] for key in fields}
+    assert set(archived["errors"]) == {"forecast", "actual_distance", "retrospective"}
+    app.store.put(learner.key, original)
+    before = authority(app)
+    async with aiohttp.ClientSession() as session:
+        with monkeypatch.context() as patch:
+            patch.setattr(app.store, "save_ev_learning", Mock(side_effect=StorageUnavailable("synthetic")))
+            with pytest.raises(StorageUnavailable):
+                await learner.update(session, T + 820)
+        assert learner.load() == original
+        await learner.update(session, T + 820)
+        saved = learner.load()
+        assert not calls and authority(app) == before
+        assert saved["score_history"] == [{"capacity_kwh": None, **archived}]
+        assert saved["stats"] == {k: v for k, v in original["stats"].items() if k not in fields}
+        assert saved["pending"] == [] and saved["cursor"] == T + 700
+        assert "errors" not in learner.status and "score_history" not in learner.status
+        history.extend(frame(1000, True, 110, 86) + frame(1600, False, 120, 81))
+        await learner.update(session, T + 1800)
+        after = learner.load()
+        assert after["stats"]["journeys"] == 2
+        assert set(after["stats"]["errors"]) == {"retrospective"}
+        assert after["stats"]["errors"]["retrospective"]["count"] == 1
+        assert after["score_history"] == saved["score_history"]
+        restarted = configured_application(path, app.store).ev_learning
+        await restarted.update(session, T + 1800)
+        assert restarted.load() == after
+
+
+def test_capacity_change_replaces_pending_even_before_first_drive():
+    model = Consumption({}, 46.8, 16)
+    model.predict(T - 30, [(T, 10, 4)])
+    assert model.pending
+    model = Consumption(model.state, 43.6, 16)
+    assert not model.pending and model.new_comparison
+    model.predict(T - 10, [(T, 10, 4)])
+    assert model.pending[0]["made"] == T - 10
+    replay(model, events(sample(), MAPPING), T + 700)
+    assert model.stats["errors"]["forecast"]["count"] == 1
+    assert model.stats["errors"]["forecast"]["fixed"]["absolute"] == pytest.approx(.144)
+    saved = deepcopy(model.state)
+    Consumption(model.state, 43.6, 16)
+    assert model.state == saved
+    changed = Consumption(model.state, 46.8, 16)
+    assert changed.new_comparison and "errors" not in changed.stats
+    assert changed.state["score_history"] == [{"capacity_kwh": 43.6, **{
+        k: saved["stats"][k] for k in ("errors", "distance_error", "temperature_error", "weather_pairs")
+    }}]
+    changed.predict(T + 750, [(T + 1000, 10, 4)])
+    replay(changed, events(frame(1000, True, 110, 86) + frame(1600, False, 120, 81), MAPPING), T + 1700)
+    assert changed.stats["journeys"] == 2
+    assert changed.stats["errors"]["forecast"]["count"] == 1
+    assert changed.stats["errors"]["forecast"]["fixed"]["absolute"] == pytest.approx(.74)
+    assert changed.stats["errors"]["retrospective"]["count"] == 1
+
+
+async def test_capacity_change_keeps_open_drive_but_retires_frozen_forecasts(configured):
     app, history, calls, path = configured
     model = Consumption({}, 50, 18)
     replay(model, events(sample(), MAPPING), T + 700)
     model.predict(T + 750, [(T + 1000, 10, 4), (T + 2300, 12, 4)])
     replay(model, events(frame(1000, True, 110, 86), MAPPING), T + 1050)
-    frozen = model.state["drive"]["match"]["models"]["personal"][0]
+    assert model.state["drive"]["match"] and model.pending
     app.store.put(app.ev_learning.key, model.state)
     async with aiohttp.ClientSession() as session:
         await app.ev_learning.update(session, T + 1170)
         stored = app.ev_learning.load()
-        for key in ("pending", "drive", "cache", "cursor"):
+        assert not stored["pending"]
+        assert stored["drive"] == {**model.state["drive"], "match": None}
+        for key in ("cache", "cursor"):
             assert stored[key] == model.state[key]
         history.extend(frame(1600, False, 120, 81))
         await app.ev_learning.update(session, T + 1800)
         await app.ev_learning.update(session, T + 1900)
     stats = app.ev_learning.load()["stats"]
     assert stats["journeys"] == 2 and stats["kwh"] == 3.6
-    assert stats["errors"]["forecast"]["count"] == 1
-    assert stats["errors"]["forecast"]["personal"]["bias"] == pytest.approx(frozen / 10 - 2)
+    assert set(stats["errors"]) == {"retrospective"}
+    assert stats["errors"]["retrospective"]["count"] == 1
+    assert stats["errors"]["retrospective"]["fixed"]["bias"] == pytest.approx(app.ev_learning.fixed / 10 - 2)
 
 
 async def test_backfill_live_overlap_storage_failure_restart_and_diagnostics(configured, monkeypatch):

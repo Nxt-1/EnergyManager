@@ -60,7 +60,7 @@ Retain completed artifacts for 24 hours including across validated restart. Expi
 
 In configured mode show [shadow learning](EV.md#passive-consumption-learning) status, configured fixed rate, accepted drives, kilometres, estimated consumption, lower-confidence and weather coverage counts and exclusions. Compare mean absolute kWh errors on common samples for each group. Separate pre-departure forecasts, distance-corrected forecasts and retrospective estimates. Missing scores remain absent. Confirm Reset learning explicitly. Only new observations count afterwards. Keep Journey consumption in Settings and all charging behaviour unchanged.
 
-Show the usable capacity behind estimated consumption. For models migrated from multiple older drives, explain that varying capacity settings could make their contributions approximate. Historical errors reflect the capacity used when scoring each outcome. Aggregate errors cannot reconstruct individual past predictions.
+Show the usable capacity behind estimated consumption. For models migrated from multiple older drives, explain that varying capacity settings could make their contributions approximate. Display only the current [comparison period](PERSISTENCE.md#ev-consumption-history). When learning exists but no new drives have been scored, show that learning is retained and the comparison awaits its first eligible drive. Older aggregate errors cannot reconstruct individual past predictions.
 
 ## Belgian market status
 

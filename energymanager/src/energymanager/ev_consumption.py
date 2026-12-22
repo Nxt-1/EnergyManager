@@ -119,6 +119,25 @@ class Consumption:
             self.recalibrate()
         state["capacity_kwh"] = capacity
 
+        # Through 6.1.14 even a matching applied capacity could hide mixed scores.
+        self.new_comparison = state.get("evaluation_capacity_kwh") != capacity and bool(
+            self.stats.get("journeys") or self.pending or state.get("drive")
+        )
+        if self.new_comparison:
+            self.start_comparison()
+        state["evaluation_capacity_kwh"] = capacity
+
+    def start_comparison(self) -> None:
+        """Keep old aggregate evidence separate from scores at the current capacity."""
+        fields = ("errors", "distance_error", "temperature_error", "weather_pairs")
+        previous = {key: self.stats.pop(key) for key in fields if key in self.stats}
+        if previous:
+            previous["capacity_kwh"] = self.state.get("evaluation_capacity_kwh")
+            self.state.setdefault("score_history", []).append(previous)
+        self.pending.clear()
+        if drive := self.state.get("drive"):
+            drive["match"] = None
+
     def recalibrate(self) -> None:
         """Rebuild energy from displayed percentage points without replaying or rescoring drives."""
         stats = self.stats

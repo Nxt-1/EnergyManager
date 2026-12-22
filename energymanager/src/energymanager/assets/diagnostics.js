@@ -172,7 +172,7 @@ export function consumptionSummary(data) {
     ? `${journeys} drives · ${km.toFixed(1)} km · ${(100 * kwh / km).toFixed(1)} kWh/100 km estimated from SoC${capacity}`
     : 'No eligible drives yet';
   const reasons = Object.entries(excluded).map(([reason, count]) => `${reason} (${count})`).join(' · ');
-  const quality = `${lower_confidence} lower confidence · ${with_air} with outside temperature` +
+  let quality = `${lower_confidence} lower confidence · ${with_air} with outside temperature` +
     (reasons ? ` · Excluded — ${reasons}` : '') +
     (data.legacy_fit ? ' · Older drives contribute an approximation to the models if capacity settings varied.' : '');
   const scores = [];
@@ -182,6 +182,9 @@ export function consumptionSummary(data) {
     if (!row?.count) continue;
     const values = ['fixed', 'personal', 'weather'].map(name => (row[name].absolute / row.count).toFixed(2));
     scores.push(`${label} (${row.count}) — ${values.join(' / ')} kWh`);
+  }
+  if (journeys && !scores.length) {
+    quality += ' · Learning retained. Waiting for the first eligible drive in this comparison.';
   }
   return {progress, quality, scores};
 }
@@ -229,7 +232,7 @@ export class DiagnosticsPage {
         <small data-learning-quality></small>
         <div data-learning-accuracy hidden>
           <p>Mean absolute error · fixed / personal / weather</p>
-          <small>Errors use the capacity in effect when each drive was scored.</small>
+          <small>Only drives scored in the current comparison count. Changing usable EV capacity starts a new comparison.</small>
           <div data-learning-scores></div>
           <small>Weather uses the fixed rate outside the observed range or without a forecast.</small>
         </div>

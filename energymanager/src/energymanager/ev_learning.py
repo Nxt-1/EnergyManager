@@ -165,9 +165,9 @@ class EVLearning:
             model.pending[:] = [p for p in model.pending if now - p["made"] < 2 * DAY]
             if (match := state.get("drive", {}).get("match")) and now - match["made"] >= 2 * DAY:
                 state["drive"]["match"] = None
-            if model.recalibrated:
+            if model.recalibrated or model.new_comparison:
                 # Save even when Recorder is unavailable or there is no new settled frame.
-                await self.save(model, "Updated consumption for the configured capacity")
+                await self.save(model, "Started a new comparison for the configured capacity")
             end = now - SETTLE
             cursor = state.get("cursor")
             if cursor is None:
