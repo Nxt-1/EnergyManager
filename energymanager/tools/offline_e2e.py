@@ -74,8 +74,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         "monthly_peak_kw": (2.5, "kW"),
         "phase": (1, None),
         "force": (1, None), "current": (6, "A"), "ess_setpoint": (0, "W"),
-        "ev_status": (2, None), "charger_status": (4, None), "charger_error": (0, None),
-        "heartbeat": (0, "s"), "charge_allowed": ("on", None),
+        "ev_status": (3, None), "charger_status": (4, None), "charger_error": (0, None),
+        "heartbeat": (0, "s"), "charge_allowed": ("off", None),
         "vehicle_charging": ("IN_PROGRESS", None),
     }
     bosch_entities = {key: domains[0] + ".synthetic_bosch_" + key for key, (_, domains) in FIELDS.items()}
@@ -240,6 +240,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         if body.get("entity_id") == "select.force":
             values["force"] = (int(body["option"]), None)
             values["charger_status"] = (4 if str(body["option"]) == "1" else 3, None)
+            values["ev_status"] = (3 if str(body["option"]) == "1" else 2, None)
+            values["charge_allowed"] = ("off" if str(body["option"]) == "1" else "on", None)
         if body.get("entity_id") == "number.current":
             values["current"] = (int(body["value"]), "A")
         calls.append(

@@ -15,6 +15,7 @@ from .v6.decisions import offer
 from .session_attribution import attribute_ev_sessions
 from .ess_delivery import windows
 from .execution import execution_identity
+from .ev_timing import execution_protocol
 from .domain import Interval
 from dataclasses import replace
 from .v6.chronology import Sources
@@ -269,6 +270,11 @@ def admit(
     if not checked:
         check_execution_context(original_snapshot or s, s, result)
     errors = []
+    if checked:
+        execution_protocol(original_snapshot or s)
+        execution_protocol(s)
+        if result.get("execution") != json_data(s.execution):
+            errors.append("Changed execution context")
     if not (
         s.intervals[0].start <= at < s.intervals[-1].end
         and 0 <= (at - o.at).total_seconds() <= s.policy.measurement_max_age_seconds
@@ -277,6 +283,13 @@ def admit(
         errors.append("Expired forecast, observation or coverage")
     old = s.observation
     frozen = (s.execution or {}).get("charger", {})
+    if charger is not None and "connection_epoch" in frozen and (
+        charger.get("connection_epoch") != frozen["connection_epoch"]
+        or (any(frozen.get(k) != charger.get(k) for k in ("allowed", "allowed_since", "stopped_since"))
+            or (frozen.get("pending") or {}) != (charger.get("pending") or {}))
+        and not (acknowledged(frozen, charger, at) and remaining_waveform(s, result, o, at, charger))
+    ):
+        errors.append("Changed charger confirmation")
     phase_ok = o.ev_phases == old.ev_phases or (
         charger is not None and "phase" in (frozen.get("pending") or {})
         and acknowledged(frozen, charger, at) and remaining_waveform(s, result, o, at, charger))

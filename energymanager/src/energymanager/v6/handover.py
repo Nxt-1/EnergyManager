@@ -8,7 +8,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..domain import Capabilities, Interval, Observation, Snapshot, instant, json_data
-from ..ev_timing import ExecutionTimeline
+from ..ev_timing import ExecutionTimeline, routine_off_remaining
 from ..execution import transition_trace, freeze_execution
 from .archive import unpack
 from .authority import ceilings
@@ -22,7 +22,8 @@ def acknowledged(before: dict[str, Any], now: dict[str, Any], at: datetime) -> b
     """Only retire matching submitted writes, never infer an acknowledgement from elapsed time."""
     pending = before.get("pending", {})
     left = now.get("pending", {})
-    if not now.get("read_at") or now.get("force") is None or now.get("selector_transitioning"):
+    if (not now.get("read_at") or now.get("force") is None or now.get("selector_transitioning")
+            or before.get("connection_epoch") != now.get("connection_epoch")):
         return False
     # The controller may issue its committed restart on the very tick
     # confirming the selector. The new force write remains pending in replay.
@@ -40,6 +41,11 @@ def acknowledged(before: dict[str, Any], now: dict[str, Any], at: datetime) -> b
     if any(pending.get(key) != row and not (key == "force" and follow) for key, row in left.items()):
         return False
     done = pending.keys() - left.keys()
+    if "force" in done and "connection_epoch" in before:
+        start = pending["force"]["value"] == 2
+        since = now.get("allowed_since" if start else "stopped_since")
+        if now.get("allowed") is not start or not since or not instant(pending["force"]["requested_at"]) < instant(since) <= at:
+            return False
     if not done or now.get("phase") != before.get("phase"):
         return False
     if "phase" not in done and any(
@@ -71,7 +77,13 @@ def remaining_waveform(
     opening = next((c for c in reversed(commands) if instant(c["at"]) <= at), None)
     if not opening or at >= end:
         return False
-    targets = [opening, *(c for c in commands if instant(c["at"]) > at)]
+    future = {instant(c["at"]): c for c in commands if instant(c["at"]) > at}
+    targets = [opening, *future.values()]
+    hold = routine_off_remaining(at, state)
+    if hold:
+        earliest = at + timedelta(seconds=hold)
+        if end < earliest or any(c["phases"] != o.ev_phases for c in targets if instant(c["at"]) < earliest):
+            return False
     edges = [at, *(instant(c["at"]) for c in targets[1:]), end]
     if not s.execution:
         s = freeze_execution(s, None, {"phase": s.observation.ev_phases})
@@ -163,6 +175,7 @@ def intervening(
                 or state.get("selector_transitioning")
                 or state.get("phase_committed")
                 or state.get("force") != 2
+                or "allowed" in state and not state["allowed"]
                 or state.get("current_a") != f["amps_one"][i] + f["amps_three"][i]
                 or o.ev_phases != f["one"][i] + 3 * f["three"][i]
                 or state.get("acknowledged_phase", state.get("phase")) != o.ev_phases

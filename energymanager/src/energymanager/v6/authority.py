@@ -19,8 +19,9 @@ from .joint import Joint
 from .linear import OBJECTIVE_TOLERANCE, Miss, dual_value
 from .proposals import placements
 from .recovery import earlier
-from .replay import Candidate, _waveform
-from .request import QUARTER, Request, envelope, quarter
+from .replay import Candidate, _waveform, replay
+from .startup import check_starts, contacts
+from .request import QUARTER, Event, Request, envelope, quarter
 from .service import Delivery, Scope, idle_commands
 
 Ledger = tuple[tuple[datetime, float], ...]
@@ -241,7 +242,7 @@ def service_end(
     return min(ends.values()), tuple(sorted(ends))
 
 
-def certify(
+def peak_seed(
     req: Request,
     scope: Scope,
     need: Need,
@@ -250,11 +251,11 @@ def certify(
     grants: tuple[Grant, ...] = (),
     *,
     evidence: list[dict[str, Any]] | None = None,
-) -> Certificate:
+) -> Verified:
     if need.request != req.digest or need.lower <= OBJECTIVE_TOLERANCE or scope != Scope.capture(req):
         raise Miss("Invalid proof scope")
     deadline = min(deadline, req.deadline)
-    seed = evaluate(
+    return evaluate(
         Joint(
             req,
             order=order,
@@ -266,6 +267,33 @@ def certify(
         deadline,
         evidence=evidence,
     )
+
+
+def certify(
+    req: Request,
+    scope: Scope,
+    need: Need,
+    order: Order,
+    deadline: float,
+    grants: tuple[Grant, ...] = (),
+    *,
+    evidence: list[dict[str, Any]] | None = None,
+) -> Certificate:
+    seed = peak_seed(req, scope, need, order, deadline, grants, evidence=evidence)
+    return fixed_excess(req, scope, need, seed, deadline, grants, evidence=evidence)
+
+
+def fixed_excess(
+    req: Request,
+    scope: Scope,
+    need: Need,
+    seed: Verified,
+    deadline: float,
+    grants: tuple[Grant, ...],
+    *,
+    evidence: list[dict[str, Any]] | None,
+) -> Certificate:
+    deadline = min(deadline, req.deadline)
     candidate = seed.candidate
     fixed = Order(candidate.commands, candidate.starts)
     if seed.audit.charged > required_limit(req, scope) + 1e-9:
@@ -634,6 +662,18 @@ def suffix(
             > headroom(req, expiry, prefix, measured, passive, tuple(surviving.items())) + 1e-9
         ):
             raise ExpiryMiss("Expired conditional capacity")
+        # A grant can lapse during startup even when no nominal energy is
+        # delivered until later. Recompute the sunk prefix on that branch.
+        events: list[Event] = []
+        _waveform(req, c.commands, events)
+        if any(s.at < q + QUARTER and s.end > q for s in contacts(req, c.commands, events)):
+            try:
+                check_starts(req, c, replay(req, req, c), Scope.capture(req),
+                             {t: max(v, limits.get(t, 0.)) for t, v in base.items()},
+                             expiry=expiry, passive=passive,
+                             surviving=max(req.policy.billing_floor_kw / 4, measured / 4, surviving.get(q, 0.)))
+            except Miss as error:
+                raise ExpiryMiss(str(error)) from error
 
 
 def existing_ledger(req: Request, grants: tuple[Grant, ...] = ()) -> Ledger:

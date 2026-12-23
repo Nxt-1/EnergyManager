@@ -227,8 +227,10 @@ class EVFaults:
         if control is None or charger is None or control.disabled_stop_at is None or self.actuator.enabled:
             return
         at, sent = self.app.now(), control.disabled_stop_at
+        # This watchdog verifies physical cessation. It never retires a
+        # submitted stop or supplies restart credit to the sequencer.
         if (charger.issue(at) is None and charger.device_at is not None and charger.device_at > sent
-                and charger.code("force") == 1 and self.app.observation.ev_power_kw < .1
+                and charger.stopped() and abs(self.app.observation.ev_power_kw) < .1
                 and self.app.observation.at > sent):
             control.disabled_stop_at = None
         elif (at - sent).total_seconds() >= 30:

@@ -96,7 +96,7 @@ def setting_fields() -> tuple[SettingField, ...]:
                        ("charger_status", "Status [CODE] · required for EV"),
                        ("charger_error", "Error [CODE] · required for EV"),
                        ("heartbeat", "Last Status change age · seconds · required for EV"),
-                       ("charge_allowed", "Charging allowed (optional)")):
+                       ("charge_allowed", "Charging allowed · required for EV")):
         result.append(SettingField(f"ev_diagnostics.{key}", label, "EV fault recovery", "entity",
                                    domains=("sensor", "binary_sensor", "select", "switch", "input_boolean"),
                                    units=("s",) if key == "heartbeat" else (),

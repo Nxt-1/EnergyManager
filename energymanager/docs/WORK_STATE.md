@@ -4,17 +4,17 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Published baseline
 
-| Evidence as of 22 December 2026 | Version | Source |
+| Evidence as of 23 December 2026 | Version | Source |
 |---|---|---|
-| On main and published | **6.1.14** · [276a18a](https://github.com/Nxt-1/EnergyManager/commit/276a18ab869fc690fafc4938d2abf4b0bcab02b3) | [CI and publication passed](https://github.com/Nxt-1/EnergyManager/actions/runs/51012307734). |
-| Last independently verified image | **6.1.14** · [276a18a](https://github.com/Nxt-1/EnergyManager/commit/276a18ab869fc690fafc4938d2abf4b0bcab02b3) | GHCR version and linux/amd64 provenance in `runs/ess-hysteresis/registry-6114/verified.json`. See `checkpoints/ess-recovery-hysteresis.md`. |
-| Last operator-reported installation | **6.1.14** | `checkpoints/ess-recovery-hysteresis.md`. Live sensor archiving remains unverified. |
+| On main and published | **6.1.16** · [3afd4d3](https://github.com/Nxt-1/EnergyManager/commit/3afd4d30ebfb391d5f0d099ebd486700e8c93122) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/51185893961), including publication. |
+| Last independently verified image | **6.1.15** · [70a4731](https://github.com/Nxt-1/EnergyManager/commit/70a47312cb28052f279328509b2ed691cccbc179) | GHCR version and linux/amd64 provenance in `runs/ev-evaluation-6114/registry-6115/verified.json`. See `checkpoints/ev-evaluation-6115.md`. |
+| Last operator-reported installation | **6.1.15** | Operator reported installation on 23 December. Post-upgrade drive scoring remains unverified. |
 
 ## Active implementations
 
-**[ESS recovery](specifications/ESS.md#reserve-recovery-and-refill) · 6.1.16.** Local chat `01a29cd0-daba-7782-85cf-9638112e0ba8` owns the 2 pp default on `codex/ess-recovery-default` in `runs/ess-default-6116/integration`. Preserve saved settings and release directly to main after 6.1.15. Track offline checks, CI, publication and registry verification in `checkpoints/ess-recovery-hysteresis.md`. No installation.
+**Implementation — EV start and stop timing** (`01a2a4f2-149c-7b30-a199-7bf732463e46`, local). EV charging errors architecture `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` and implementation may coordinate directly. Worktree `8520`, `codex/ev-start-stop-timing`, from `3afd4d3`. 6.1.17 covers [confirmed timing](specifications/EV.md#ordinary-same-phase-starts-and-stops), prospective coverage and [bounded solver comparisons](specifications/OPTIMIZATION_MODEL.md#provisional-search-sequence). Verify offline and release directly to main after integrated review. Track CI and image publication separately. See `checkpoints/ev-same-phase-timing.md`. Research `01a2a4a8-c5d8-74a1-a1c0-3b2d6a72d07b` stays open. No live access or installation.
 
-**[EV consumption learning](specifications/EV.md#passive-consumption-learning) · 6.1.15.** Local chat `01a29a01-81d2-74b0-b5de-9f6a04d26067` owns the requested automatic comparison correction for existing installations and future capacity changes in `checkouts/ev-evaluation-6114` on `codex/ev-evaluation-capacity`. Preserve learned data. Verify offline and release directly to main. Track CI, publication and registry verification in `checkpoints/ev-evaluation-6115.md`. No live access or installation.
+**[ESS recovery](specifications/ESS.md#reserve-recovery-and-refill) · 6.1.16.** Local chat `01a29cd0-daba-7782-85cf-9638112e0ba8` owns the 2 pp default on `codex/ess-recovery-default` in `runs/ess-default-6116/integration`. Published. Independent verification of GHCR version and linux/amd64 provenance remains with the release owner. See `checkpoints/ess-recovery-hysteresis.md`. No installation.
 
 **[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 

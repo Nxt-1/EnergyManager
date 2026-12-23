@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from math import isfinite
 
 from ..domain import instant
+from ..ev_timing import routine_off_remaining
 from .linear import Miss
 from .replay import Command, Replay
 from .request import Request
@@ -272,7 +273,10 @@ def entry(req: Request) -> tuple[datetime, tuple[int, int]]:
     execution = json.loads(req.execution_bytes)
     until = instant(execution["commitment_until"])
     release = max(req.hold, until)
-    if req.start < until or req.observation.ev_power_kw > 0:
+    hold = routine_off_remaining(req.start, execution["charger"])
+    if hold:
+        release = max(release, req.start + timedelta(seconds=hold))
+    if hold or req.start < until or req.observation.ev_power_kw > 0:
         return release, (
             execution["initial_phase"],
             execution["charger"].get("current_a") or req.caps.minimum_current_a,

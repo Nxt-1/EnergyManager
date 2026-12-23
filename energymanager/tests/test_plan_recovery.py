@@ -44,6 +44,8 @@ class RecoveryFixture:
         self.directory = directory
         self.charger = ChargerFixture()
         self.charger.set("force", 2)
+        self.charger.set("charge_allowed", "on")
+        self.charger.set("ev_status", 2)
         self.charger.set("charger_status", 3)
         self.charger.refresh()
         self.path = directory / "configuration.json"
@@ -74,7 +76,8 @@ class RecoveryFixture:
         source_app.policy = policy
         source_app.goals = self.snapshot.goals
         store.put("goals", source_app.goals)
-        self.snapshot=freeze_execution(self.snapshot,None,{"phase":1,"current_a":6,"force":2},carry_ev_acknowledgements=True)
+        self.snapshot=freeze_execution(self.snapshot,None,{"phase":1,"current_a":6,"force":2,
+            "allowed":True,"connection_epoch":0},carry_ev_acknowledgements=True)
         plan=fixture_plan(self.snapshot,"synthetic-request")
         live = replace(self.snapshot.observation, at=self.charger.at)
         self.plan, errors = admit(self.snapshot, plan, live, self.charger.at)
@@ -128,7 +131,7 @@ async def test_restart_restores_admitted_v6_protocol_and_source_certificate(tmp_
         await fixture.close()
 
 
-@pytest.mark.parametrize(("protocol", "seconds"), [(1, 130.), (2, 180.), (99, 95.)])
+@pytest.mark.parametrize(("protocol", "seconds"), [(1, 130.), (2, 180.), (3, 95.), (99, 95.)])
 async def test_retired_original_archive_is_ineligible_even_with_a_current_effective_snapshot(tmp_path, protocol, seconds):
     f = RecoveryFixture(tmp_path)
     obsolete = replace(f.snapshot, execution={**f.snapshot.execution, "protocol": protocol, "phase_switch_seconds": seconds})

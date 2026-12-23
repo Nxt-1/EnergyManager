@@ -12,6 +12,7 @@ from .recovery import Priority, verify_priority
 from .replay import Candidate, replay
 from .request import Request, quarter
 from .service import Delivery, Justification, Scope, manual_check, outcomes
+from .startup import check_starts
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,14 +146,17 @@ def assess(
     def base(month: str) -> float:
         return max(p.billing_floor_kw, o.monthly_peak_kw if month == opening else 0.0)
 
+    caps = {}
     for q, energy in result.imports_kwh:
         allowed = (
             max(background[q], base(q.astimezone(zone).strftime("%Y-%m")) / 4)
             if limits is None
             else limits[q]
         )
-        if energy > min(c.grid_connection_kw / 4, allowed) + 1e-9:
+        caps[q] = min(c.grid_connection_kw / 4, allowed)
+        if energy > caps[q] + 1e-9:
             raise Miss("Quarter authority exceeded")
+    check_starts(req, candidate, result, scope, caps)
     capacity = sum(max(0.0, kw - base(month)) * p.capacity_eur_kw_month for month, kw in result.monthly_kw)
     bill = Bill(
         purchase,

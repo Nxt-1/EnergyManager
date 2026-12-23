@@ -33,7 +33,9 @@ def running_app(tmp_path, *, pending=False):
     fixture.refresh(0)
     fixture.actuator.c=C
     if pending:
-        fixture.actuator.resume_after=AT-timedelta(seconds=1)
+        control = fixture.actuator.goe_control
+        control.stopped_since = control.stop_observed_at = AT-timedelta(seconds=3)
+        fixture.readings.stop_lost = control.stopped_since
     fixture.actuator.generation=lambda:app.revision
     app.actuator=fixture.actuator
     app.now=lambda:fixture.at

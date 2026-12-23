@@ -1,3 +1,9 @@
+## 6.1.17 - EV start and stop timing
+
+- EV control now requires the go-e **Charging allowed** readback. Check the mapping under **Settings**. After a confirmed start, ordinary stops wait 5 seconds. A same-phase restart needs 2 seconds of continuously confirmed stop. Safety and authority stops remain immediate.
+- The controller checks available capacity across quarter boundaries before starting. If power persists after a stop request, a scheduled appliance may need to wait.
+- Planning uses the new confirmation and delivery times, compares later solar charging and verifies required peak allowances afresh. Plans saved under the previous timing protocol require recalculation.
+
 ## 6.1.16 - Fewer short ESS recovery charges
 
 - The default ESS recovery hysteresis is now 2 percentage points. With a 20% automatic minimum, recovery starts at 18% or below and continues to 20%. Readings alternating between 19% and 20% no longer trigger repeated top-ups with this default.

@@ -10,6 +10,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from time import monotonic
 from typing import Any
+from zoneinfo import ZoneInfo
+
+from ..ev_timing import ROUTINE_OFF_SECONDS, SAME_PHASE_START_DELIVERY_SECONDS, STOP_CONFIRM_SECONDS
 
 from .chronology import Order, Sources, Starts, Window, timeline
 from .evaluation import Verified, evaluate
@@ -17,7 +20,7 @@ from .joint import Joint
 from .linear import Miss
 from .proposals import compress, placements
 from .replay import _waveform
-from .request import Request, envelope
+from .request import QUARTER, Event, Request, envelope, quarter
 from .service import Proof, Scope, entry, idle_commands
 
 
@@ -89,6 +92,48 @@ def conflict(req: Request, deadline: float) -> Proof | None:
                 "competing_load", goal.id, end, (supply - flexible) * c.ev_efficiency, required, req.digest
             )
     return None
+
+
+def crossing_orders(req: Request, order: Order, end: datetime) -> Iterator[Order]:
+    """Try a later opening around an imminent load change or meter reset."""
+    release, opening = entry(req)
+    if opening[0] or release >= end:
+        return
+    on = next((c for c in order.commands if c.amps), None)
+    if not on or on.at != release or on.phases != req.observation.ev_phases:
+        return
+    events: list[Event] = []
+    _waveform(req, order.commands, events)
+    first = next((e.at for e in events if e.kind == "start"), None)
+    if not first:
+        return
+    delivery = timedelta(seconds=SAME_PHASE_START_DELIVERY_SECONDS)
+    exposure = timedelta(seconds=ROUTINE_OFF_SECONDS + STOP_CONFIRM_SECONDS)
+    boundaries = {quarter(first, ZoneInfo(req.policy.timezone)) + QUARTER, end}
+    boundaries.update(e.at for e in req.events)
+    boundaries.update(p.start for source in req.series for p in source.periods)
+    positions = dict(order.starts)
+    boundaries.update(positions[j.identity] + timedelta(seconds=offset)
+                      for j in req.appliances for offset, _ in j.points)
+    edges = [t for t in boundaries if first < t <= first + exposure]
+    if not edges:
+        return
+    last = min(max(edges), end - delivery)
+    cuts = sorted({first, last, *(t - dt for t in boundaries for dt in (timedelta(), exposure, delivery)
+                                  if first < t - dt < last)})
+    for left, right in zip(cuts, cuts[1:]):
+        if right <= first:
+            continue
+        mid = left + (right - left) / 2
+        for at in (mid, right):
+            edits = {req.start: (0, 0), at: (on.phases, on.amps)}
+            if end < req.end:
+                edits[end] = (0, 0)
+            sibling = compress(edits, order.starts, {})
+            if left < at < right:
+                yield replace(sibling, windows=(Window(sibling.commands[1].identity, left, right),))
+            elif at == right:
+                yield sibling
 
 
 def steady(req: Request, starts: Starts, partial: bool) -> Iterator[Order]:
@@ -186,9 +231,14 @@ def steady(req: Request, starts: Starts, partial: bool) -> Iterator[Order]:
                         order = endpoint(req, edits, starts, end, need)
                         if order:
                             yield order
+                            if t == release:
+                                yield from crossing_orders(req, order, end)
                             break
                         continue
-                    yield compress(edits, starts, {})
+                    order = compress(edits, starts, {})
+                    yield order
+                    if t == release:
+                        yield from crossing_orders(req, order, end)
 
 
 def endpoint(

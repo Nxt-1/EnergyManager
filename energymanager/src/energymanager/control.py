@@ -50,6 +50,7 @@ class Command:
     prepare_phase: bool = False
     valid_until: datetime | None = None
     target_kwh: float | None = None
+    required_stop: bool = False
 
 
 class FastControl:
@@ -70,6 +71,34 @@ class FastControl:
         self.ev_task = task if task and isinstance(task.get("execution_key"),str) else None
         self.peak_evidence: dict[str, Any] = {}
 
+    def covered(
+        self, o: Observation, at: datetime, plan: dict[str, Any], position: int, power: float,
+        grants: list[dict[str, Any]], direct: DirectPeak | None, charger: dict[str, Any] | None = None,
+    ) -> bool:
+        task = self.ev_task
+        if not task or task["execution_key"] != plan.get("execution_id"):
+            return False
+        deadline = min(instant(task["scheduled_end"]), instant(task["deadline"]))
+        if plan.get("forecast_at"):
+            expires = instant(plan["forecast_at"]) + timedelta(seconds=self.p.forecast_max_age_seconds)
+            if not required_ev_open(plan, o, at):
+                deadline = min(deadline, expires)
+            grants = [dict(g, expiry=min(instant(g["expiry"]), expires)) for g in grants]
+        remaining = self.c.ev_capacity_kwh - o.ev_kwh
+        if o.ev_power_kw < .1 and not (charger and (charger.get("force") == 2
+                or (charger.get("pending") or {}).get("force", {}).get("value") == 2)):
+            remaining = min(remaining, task["target"] - o.ev_kwh)
+        progress = o.ev_progress or {}
+        if progress.get("valid_until"):
+            deadline = min(deadline, instant(progress["valid_until"]))
+        manual = progress.get("manual") or {}
+        if manual.get("enabled"):
+            deadline = min(deadline, instant(manual["goal"]["deadline"]))
+            remaining = min(remaining, manual["quantity_kwh"] - manual["delivered_kwh"],
+                            manual["limit_kwh"] - o.ev_kwh)
+        remaining -= possible_ev(self.c, o, at)
+        return self.peak.exposure_fits(o, at, plan, position, power, remaining, deadline, grants, direct, charger)
+
     def tick(
         self,
         observation: Observation,
@@ -82,6 +111,7 @@ class FastControl:
         *,
         direct: DirectPeak | None = None,
         require_direct: bool = False,
+        charger: dict[str, Any] | None = None,
     ) -> Command:
         c, p, o = self.c, self.p, observation
         ev_valid = ev_valid and self.ev_enabled
@@ -92,6 +122,7 @@ class FastControl:
         baseline = max(direct.monthly_peak_kw if direct else o.monthly_peak_kw, p.billing_floor_kw)
         limit = baseline
         grant_end: datetime | None = None
+        grants = []
         fresh = -5 <= (at - o.at).total_seconds() <= p.measurement_max_age_seconds and o.quality not in (
             "unknown",
             "stale",
@@ -118,7 +149,8 @@ class FastControl:
             if direct is None:
                 self.peak = LivePeak(c, p)
                 self.peak_evidence = {"at": at.isoformat(), "unavailable": "Direct peak inputs unavailable"}
-                return Command(generation, None, at, 0, 0, o.ev_phases, 0, baseline, "Peak inputs unavailable")
+                return Command(generation, None, at, 0, 0, o.ev_phases, 0, baseline, "Peak inputs unavailable",
+                               required_stop=True)
             baseline = max(direct.monthly_peak_kw, p.billing_floor_kw)
             quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
             prefix = self.peak.update_prefix(at, quarter, direct.import_kw, direct.prefix_kwh)
@@ -131,7 +163,7 @@ class FastControl:
                                   "import_kw": direct.import_kw, "protection_target_kw": target,
                                   "ess_peak_override": discharge is not None}
             return Command(generation, None, at, 0, discharge or 0., o.ev_phases, 0, target,
-                           "Direct P1 peak protection while household inputs are uncertain")
+                           "Direct P1 peak protection while household inputs are uncertain", required_stop=True)
         if not fresh:
             self.peak_evidence = {"at": at.isoformat(), "unavailable": "Measurements unavailable or stale"}
             return Command(
@@ -145,6 +177,7 @@ class FastControl:
                 baseline,
                 "Measurements stale; new commands restricted",
                 True,
+                required_stop=True,
             )
         position = (
             next(
@@ -223,6 +256,7 @@ class FastControl:
                 for grant in plan["grants"]:
                     if at>=instant(grant["expiry"]) or ("ev" in grant["members"] and (not eligible or not progress_usable or not ev_valid)):
                         continue
+                    grants.append(grant)
                     for opening,energy in grant["caps"]:
                         if instant(opening)<=at<instant(opening)+timedelta(minutes=15):
                             if energy * 4 > limit:
@@ -344,6 +378,16 @@ class FastControl:
             # A live ramp cannot purchase extra peak or quantity permission.
             # Protection requests OFF; ordinary lower setpoints still ramp without stopping.
             amps = 0
+        uncovered = False
+        if amps and plan and position is not None:
+            while amps >= c.minimum_current_a:
+                if self.covered(o, at, plan, position, amps * phases * c.voltage / 1000, grants, direct, charger):
+                    break
+                amps -= 1
+            else:
+                amps = 0
+                uncovered = True
+                self.peak_evidence["ev_exposure_uncovered"] = True
         prepare_phase = bool(plan and plan.get("execution") and position is not None
             and f["one"][position] + f["three"][position] > .5 and task_target is not None
             and not task_complete and o.ev_kwh < task_target - 1e-6 and not amps and ev_valid and o.ev_state_known
@@ -394,6 +438,13 @@ class FastControl:
                 instant(plan["intervals"][position]["end"])) if plan and position is not None else
                 o.at + timedelta(seconds=p.measurement_max_age_seconds),
             target_kwh=task_target,
+            required_stop=not amps and (
+                uncovered or emergency or protective_reduction or quantity_limited or task_complete or not ev_valid
+                or not progress_usable or not o.connected or not o.ev_state_known or not o.ev_phase_known
+                or not manual_allowed or manual.get("enabled", False) or position is None
+                or not self.ev_task or at >= instant(self.ev_task["scheduled_end"])
+                or at >= instant(self.ev_task["deadline"]) or not conditional_valid or not forecast_fresh
+            ),
         )
 
 
@@ -428,10 +479,12 @@ class GuardedActuator:
         charger: GoEReadings | None = None,
         clock: Callable[[], datetime] | None = None,
         ev_guard: Callable[[Command], bool] | None = None,
+        start_guard: Callable[[Command], bool] | None = None,
         connection_epoch: Callable[[], int | None] | None = None,
     ) -> None:
         self.client, self.entities, self.c, self.enabled = client, entities, capabilities, enabled
         self.clock, self.ev_guard = clock, ev_guard
+        self.start_guard = start_guard
         self.connection_epoch = connection_epoch
         self.active_command: Command | None = None
         self.active_observation: Observation | None = None
@@ -496,6 +549,9 @@ class GuardedActuator:
             raise StaleDispatch("EV target expired")
         if ordinary_ev and self.ev_guard and self.active_command and not self.ev_guard(self.active_command):
             raise StaleDispatch("EV target no longer has usable live authority")
+        if key == "force" and str(value) == "2" and self.start_guard:
+            if not self.active_command or not self.start_guard(self.active_command):
+                raise StaleDispatch("EV start no longer covered")
         if not self.enabled or self.generation and self.generation() != self.command_generation:
             raise StaleDispatch()
         if key != "ess_setpoint" and (not self.ev_enabled or self.dispatch_ev_epoch != self.ev_epoch
@@ -504,8 +560,8 @@ class GuardedActuator:
         if (self.active_observation and self.active_observation.ev_power_kw >= .1
                 and (key == "current" or key == "force" and str(value) == "1")):
             self.ev_sent_at = self.clock() if self.clock else datetime.now(UTC)
-        await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
         self.write_dispatched = True
+        await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
         if self.on_write:
             self.on_write(
                 {
@@ -536,6 +592,11 @@ class GuardedActuator:
             async with lock:
                 if key != "ess_setpoint" and (not self.ev_enabled or epoch != self.ev_epoch):
                     return
+                if key == "force" and self.goe_control:
+                    sent = self.clock() if self.clock else at or datetime.now(UTC)
+                    self.goe_control.pending["force"] = 1, sent
+                    self.goe_control.start_requested_at = None
+                    self.goe_control.lose_evidence()
                 await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
                 if self.on_write:
                     self.on_write({"generation": generation, "reason": "Hardware control disabled",

@@ -91,6 +91,32 @@ In the retained 8 November backup comparison, 6 A starts with no preceding selec
 
 The separate incident `c29652d93af042009046da0f4315aff3` showed one-phase charging, a planned stop and failed three-phase 6 A delivery. Recovery did not reboot. Hours later manual acknowledgement preceded successful one-phase charging. It does not establish immediate or same-phase recovery. EV-A015 offline evidence in `checkpoints/ev-a015/implementation.md` uses fake device frames, delayed readback, both phase transitions and independent timing/source audit. No live validation of the delivered protocol follows.
 
+### Same-phase interruptions in December 2026
+
+On 21 December the operator ran supervised Home Assistant tests on a Ford Puma Gen-E and a go-e Gemini flex with EnergyManager EV control disabled. Each run below scheduled eight interrupted starts on one phase at 6 A followed by a ninth start with 120 s of permission. The automation sampled about once per second. It waited from confirmed permission to the stop request and from confirmed stop to the next start request. Permission required force 2 and allowed on. For a confirmed stop the tests required force 1, a new allowed-off reading after the stop request, charger status 4, car state 3 or 4 and absolute power below 100 W. The permission entity's on/off intervals include response and sampling delays.
+
+| Test and local trace start | Waits after permission / stop | HA permission on / off | First reading at or below −10 W relative to stop request | Outcome |
+|---|---|---|---|---|
+| 6D · 21:59:14 | 10 s / 30 s | 12–13 s / 32–34 s | 6.9–9.0 s before | Passed |
+| 6E · 22:21:20 | 2 s / 30 s | 4–5 s / 32–34 s | Within 0.1 s after | Ford fault during eighth pause, no ninth start |
+| 6F · 22:33:31 | 5 s / 30 s | 7–8 s / 32–34 s | 2.8–3.9 s before | Passed |
+| 6G · 22:54:22 | 5 s / 2 s | 7–8 s / 4–6 s | 1.9–4.0 s before | Passed |
+| 6G · 23:24:41 | 5 s / 2 s | 7–8 s / 4–6 s | 3.9–4.9 s before | Passed |
+
+Both 6G traces used identical automation settings. All 16 interruptions completed without a reported fault or measurable counter increase. In each run the ninth start reached 1 kW about 26 s after confirmed permission, stayed above 1 kW for the remaining 94 s and added 30 Wh. The runs were separate, with charging between them. The 6E go-e error code stayed zero. Ford reporting lag prevents identifying the triggering interruption. HA timestamps cannot establish the exact electrical sequence or a causal −10 W threshold.
+
+These trials support the [working limits](specifications/EV.md#ordinary-same-phase-starts-and-stops) for ordinary cycling. They establish neither universal minima nor performance after a fault recovery. The tests exercised the charger through HA independently of the EnergyManager actuator and solver. The EV charging errors architecture chat retains the trace analyses. See `research/ev-error-investigation/ev-test-6g.yaml` in the development workspace.
+
+### Protocol 4 offline checks
+
+The matched comparison against 6.1.16 used 27 local cases and four worker runs per revision. See `runs/ev-start-stop-timing/` in the development workspace for `arms.csv`, `goals.csv`, `caps.csv`, input identities and replay evidence. Original historical inputs retain their recorded identities. Derived timing inputs and synthetic cases have no operating authority.
+
+- 004 retained 13/13 goals and both peak maxima. At 120 s the first daily lead fell from 29.46 to 16.71 minutes, cash improved by €0.0741 and 18 blocks remained. At 5 and 15 s that lead fell from 24.21 to 15.00 minutes, cash improved by €0.0534 and 85 blocks remained.
+- 005 retained 11/11 automatic service and eight blocks at 3.5 and 4 kW. Two quarter allowances changed by about +21.47 and −18.71 Wh. The net 2.76 Wh increase depends on a fresh proof. At 4 kW the ESS finished 56.58 Wh lower and cash cost fell €0.01652. At 3.5 kW under a 5 s budget the first retained result took 3.174 s against a 3.333 s search cutoff. The separate worker returned in 4.089 s. The lower 2.5 and 3 kW ceilings retained independent partial service and a proposal requiring review.
+- In the synthetic independent-grant loop the following quarter has no spare capacity. Protection requests OFF 30 s before reset. Immediate response delivers 600.3 Wh of a forecast 621 Wh. A 30 s response delivers 621 Wh. Outstanding measured power blocks appliance start. The 31 s screening allowance includes one control tick. Neither timing is a measured device guarantee.
+
+Synthetic 207 Wh deadlines, both tariff choices, interrupted first results, the 10 s load edge, stale permission and reconnect checks are offline evidence. Installed operation remains unverified.
+
 ### EV forecast timing consolidation (ARCH-037)
 
 EnergyManager [5.0.4 was published](https://github.com/Nxt-1/EnergyManager/actions/runs/46508741819) at `c62a26b`. All 307 scoped tests passed. The configured and routed synthetic fixtures accepted their first plans in 117.004 s and 115.723 s respectively. See `checkpoints/arch-037-ev-timing.md` for the checks, image provenance and [forecast timing evidence](https://github.com/Nxt-1/EnergyManager/blob/c62a26b46547e5a47edaabd5e4e59f3a5bce7159/energymanager/docs/specifications/EV.md#planning-forecast). These checks did not verify installation or live behavior.

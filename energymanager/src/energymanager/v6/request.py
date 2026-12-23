@@ -425,9 +425,29 @@ class Request(_FrozenBytes):
             raise ValueError("Invalid acknowledged current")
         if not self.start <= instant(execution["commitment_until"]) <= self.end:
             raise ValueError("Invalid execution release")
-        for key in ("stopped_since", "last_downward_at", "selector_requested_at", "start_requested_at"):
+        for key in ("stopped_since", "allowed_since", "last_downward_at", "selector_requested_at", "start_requested_at",
+                    "read_at", "device_at"):
             if charger.get(key) and instant(charger[key]) > self.start:
                 raise ValueError("Future charger evidence")
+        if "connection_epoch" in charger:
+            if type(charger["connection_epoch"]) is not int or charger["connection_epoch"] < 0:
+                raise ValueError("Invalid charger epoch")
+            if charger.get("stopped_since") or charger.get("allowed_since"):
+                if any(not charger.get(k) or (self.start - instant(charger[k])).total_seconds()
+                       > self.policy.measurement_max_age_seconds for k in ("read_at", "device_at")):
+                    raise ValueError("Stale charger evidence")
+            if charger.get("stopped_since") and (
+                charger.get("allowed") is not False or charger.get("force") != 1
+                or not charger.get("stopped") or (charger.get("pending") or {}).get("force")
+                or abs(self.observation.ev_power_kw) >= .1
+            ):
+                raise ValueError("Inconsistent stopped evidence")
+        if charger.get("allowed_since") and (
+            charger.get("allowed") is not True or charger.get("force") != 2
+            or charger.get("stopped_since") or (charger.get("pending") or {}).get("force")
+            or charger.get("start_requested_at") and instant(charger["allowed_since"]) < instant(charger["start_requested_at"])
+        ):
+            raise ValueError("Inconsistent charger permission evidence")
         for key, pending in (charger.get("pending") or {}).items():
             if not pending:
                 continue

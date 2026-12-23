@@ -1450,7 +1450,8 @@ async def test_08_16_18_worker_churn_before_durable_admission(app, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_16_generated_independent_coverage(app, monkeypatch):
+@pytest.mark.parametrize("stop_delay", [0, 30])
+async def test_16_generated_independent_coverage(app, monkeypatch, stop_delay):
     from test_first_slice import tiny
     from energymanager.domain import Interval, Goal
     from energymanager.v6.archive import unpack
@@ -1529,6 +1530,7 @@ async def test_16_generated_independent_coverage(app, monkeypatch):
     power = s.observation.ev_power_kw
     measured = credit
     imported = app.observation.quarter_import_kwh
+    stopped = None
     for second in range(11, 901):
         clock = t + timedelta(seconds=second)
         measured += power * s.capabilities.ev_efficiency / 3600
@@ -1551,13 +1553,27 @@ async def test_16_generated_independent_coverage(app, monkeypatch):
             *app.control_permissions(clock),
             direct=direct,
         )
-        power = cmd.ev_kw
-        if second < 900:
+        if not cmd.current_a and stopped is None:
+            stopped = second
+        if stopped is None or second >= stopped + stop_delay:
+            power = cmd.ev_kw
+        if second < 870:
             assert cmd.current_a == 12, (second, cmd, app.controller.peak_evidence)
-    assert measured == pytest.approx(0.621) and imported == pytest.approx(0.765)
+        else:
+            assert cmd.required_stop and not cmd.current_a
+    # A 31 s response would spill into the independently full 2.9 kW quarter.
+    # A quicker stop leaves a measurable shortfall. No credit for the difference.
+    assert stopped == 870
+    assert measured == pytest.approx(0.621 - (30-stop_delay)*.00069)
+    assert imported == pytest.approx(0.765 - (30-stop_delay)*2.76/3600)
     assert cmd.ev_kw == 0 and cmd.peak_limit_kw == pytest.approx(2.9)
     live = app.applicable_grants(clock)
     assert len(live) == 1 and live[0]["members"] == ["appliance/flex"]
+    # If withdrawal is still outstanding at the reset, the appliance
+    # cannot rely on its entire independent grant until power clears.
+    app.observation = replace(app.observation, ev_power_kw=2.76)
+    assert not app.start_permitted(dict(s.appliance, planned_start=clock), clock)
+    app.observation = replace(app.observation, ev_power_kw=0.)
     assert app.start_permitted(dict(s.appliance, planned_start=clock), clock)
     app.appliance_runs.saved["run"]["phase"] = "finished"
     assert not app.applicable_grants(clock)

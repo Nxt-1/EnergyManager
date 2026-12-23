@@ -18,9 +18,9 @@ class ChargerFixture:
         self.actuators = {key: f"select.synthetic_{key}" for key in ("force", "phase")}
         self.actuators.update(current="number.synthetic_current", ess_setpoint="number.synthetic_ess")
         self.diagnostics = {key: f"sensor.synthetic_{key}" for key in
-                            ("ev_status", "charger_status", "charger_error", "heartbeat")}
+                            ("ev_status", "charger_status", "charger_error", "heartbeat", "charge_allowed")}
         self.rows = {}
-        for key, value in dict(force=1, phase=1, current=6, ev_status=2, charger_status=4,
+        for key, value in dict(force=1, phase=1, current=6, ev_status=3, charger_status=4, charge_allowed="off",
                                charger_error=0, heartbeat=0).items():
             entity = (self.actuators | self.diagnostics)[key]
             self.rows[entity] = {"state": str(value), "attributes": {}}
@@ -52,13 +52,15 @@ class ChargerFixture:
             self.rows[entity]["state"] = str(data.get("value", data.get("option")))
             if entity == self.actuators["force"] and self.auto_model:
                 self.set("charger_status", 4 if str(data["option"]) == "1" else 3)
+                self.set("ev_status", 3 if str(data["option"]) == "1" else 2)
+                self.set("charge_allowed", "off" if str(data["option"]) == "1" else "on")
 
-    async def tick(self, *, amps=6, phases=1, power=0, connected=True, generation=1, prepare=False):
+    async def tick(self, *, amps=6, phases=1, power=0, connected=True, generation=1, prepare=False, required=False):
         observation = Observation(self.at, 30, 7, connected, .4, 1, 0, ev_power_kw=power,
                                   ev_phases=1 if self.readings.code("phase") == 1 else 3,
                                   ev_phase_source="goe_selector")
         command = Command(generation, "SYNTHETIC", self.at, amps * phases * .23, 0, phases, amps, 4, "SYNTHETIC",
-                          prepare_phase=prepare)
+                          prepare_phase=prepare, required_stop=required)
         await self.actuator.apply(command, generation, observation)
         return command, observation
 
@@ -96,7 +98,7 @@ async def test_controller_activity_distinguishes_restart_hold_start_ack_and_deli
     deadline = f.actuator.resume_after
     calls = len(f.calls)
     view = control.view(f.at, observation, command)
-    assert view["stage"] == "settling" and view["duration_seconds"] == 30
+    assert view["stage"] == "settling" and view["duration_seconds"] == 2
     assert view["until"] == deadline.isoformat() and view["timer"] == "Restart hold"
     # Reading the status must not change timing, write commands or confirm a pending operation.
     assert f.actuator.resume_after == deadline and len(f.calls) == calls
@@ -110,7 +112,7 @@ async def test_controller_activity_distinguishes_restart_hold_start_ack_and_deli
     assert view["duration_seconds"] == 90
     command, observation = await f.tick(power=1.38)
     assert control.view(f.at, observation, command)["stage"] == "charging"
-    command, observation = await f.tick(amps=0)
+    command, observation = await f.tick(amps=0, required=True)
     assert control.view(f.at, observation, command)["stage"] == "stopping"
     f.refresh()
     command, observation = await f.tick(amps=0)
@@ -220,7 +222,8 @@ async def test_revision_continuation_does_not_bypass_real_stops_or_guards(change
             f.refresh(1)
         elif changed == "stale":
             f.refresh(31, heartbeat=False)
-        await f.tick(generation=2, amps=0 if changed == "stop" else 6, phases=3 if changed == "phase" else 1)
+        await f.tick(generation=2, amps=0 if changed == "stop" else 6, phases=3 if changed == "phase" else 1,
+                     required=True)
     writes = [c[2] for c in f.calls if c[2]["entity_id"] == f.actuators["force"]]
     assert writes and writes[0]["option"] == "1"
     assert not any(c.get("option") == "2" for c in writes)
@@ -390,12 +393,13 @@ async def test_start_confirmation_precedes_delivery_watchdog_and_current_changes
 
 async def test_normal_two_minute_pause_and_wait_car_do_not_trigger_90_second_fault():
     f = ChargerFixture()
+    await f.start()
     f.auto_model = False
     f.set("charger_status", 24)
     f.set("ev_status", 3)
     f.refresh()
     await f.tick()
-    for _ in range(25):
+    for _ in range(22):
         f.refresh()
         await f.tick()
     assert not f.actuator.delivery_fault and f.actuator.charging_since is None
@@ -410,12 +414,13 @@ async def test_normal_two_minute_pause_and_wait_car_do_not_trigger_90_second_fau
 @pytest.mark.parametrize("car,status,reason", [(2, 28, "OCPP"), (4, 3, "complete")])
 async def test_waiting_has_bounded_escalation_without_reboot(car, status, reason):
     f = ChargerFixture()
+    await f.start()
     f.auto_model = False
     f.set("charger_status", status)
     f.set("ev_status", car)
     f.refresh()
-    await f.start()
-    f.refresh(119)
+    await f.tick()
+    f.refresh(114)  # Five seconds since the first confirmed non-delivering frame.
     await f.tick()
     assert not f.actuator.delivery_fault
     f.refresh(1)
@@ -662,7 +667,7 @@ async def test_stop_supersedes_an_unconfirmed_start_even_if_old_frame_shows_stop
     await f.tick()
     assert f.actuator.goe_control.pending["force"][0] == 2
     f.calls.clear()
-    await f.tick(amps=0)
+    await f.tick(amps=0, required=True)
     assert any(c[2] == {"entity_id": f.actuators["force"], "option": "1"} for c in f.calls)
 
 
@@ -765,21 +770,21 @@ async def test_error_during_pending_start_sends_a_new_stop_immediately():
     assert f.calls[-1][2] == {"entity_id": f.actuators["force"], "option": "1"}
 
 
-async def test_restart_waits_thirty_seconds_without_resetting_for_ticks_current_or_plan_updates():
+async def test_restart_waits_two_seconds_without_resetting_for_ticks_current_or_plan_updates():
     f = ChargerFixture()
     await f.tick()
     ready = f.actuator.resume_after
-    f.refresh(10)
+    f.refresh(.5)
     await f.tick(amps=8, generation=2)
-    f.refresh(5)
+    f.refresh(.5)
     await f.tick(amps=8, generation=2)
-    f.refresh(14)
+    f.refresh(.9)
     await f.tick(amps=8, generation=2)
     assert f.actuator.resume_after == ready
     assert f.rows[f.actuators["force"]]["state"] == "1"
     assert f.actuator.charging_since is None and not f.incidents
     assert len([c for c in f.calls if c[2]["entity_id"] == f.actuators["ess_setpoint"]]) == 4
-    f.refresh(1)
+    f.refresh(.1)
     await f.tick(amps=8, generation=2)
     assert f.rows[f.actuators["force"]]["state"] == "2"
 
@@ -787,10 +792,11 @@ async def test_restart_waits_thirty_seconds_without_resetting_for_ticks_current_
 async def test_short_stop_waits_remaining_time_but_a_long_stop_does_not_add_another_pause():
     f = ChargerFixture()
     await f.start()
+    f.refresh(5)
     await f.tick(amps=0, power=1.38)
     f.refresh()
     await f.tick(amps=0)
-    f.refresh(29)
+    f.refresh(1)
     await f.tick()
     assert f.rows[f.actuators["force"]]["state"] == "1"
     f.refresh(1)
@@ -798,10 +804,11 @@ async def test_short_stop_waits_remaining_time_but_a_long_stop_does_not_add_anot
     assert f.rows[f.actuators["force"]]["state"] == "2"
     f.refresh()
     await f.tick(power=1.38)
+    f.refresh(5)
     await f.tick(amps=0, power=1.38)
     f.refresh()
     await f.tick(amps=0)
-    f.refresh(60)
+    await f.advance(60, amps=0)
     await f.tick()
     assert f.rows[f.actuators["force"]]["state"] == "2"
     assert not f.incidents
@@ -855,10 +862,10 @@ async def test_current_only_adjustments_never_stop_or_start_a_settling_period(am
 async def test_new_stop_cancels_settling_start_and_later_restart_still_waits():
     f = ChargerFixture()
     await f.tick()
-    f.refresh(10)
+    f.refresh(.5)
     await f.tick(amps=0)
     assert not any(c[2].get("option") == "2" for c in f.calls)
-    f.refresh(19)
+    f.refresh(.5)
     await f.tick(generation=2)
     assert f.rows[f.actuators["force"]]["state"] == "1"
     f.refresh(1)

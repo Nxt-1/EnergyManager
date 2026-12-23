@@ -25,6 +25,7 @@ from .ess_history import StrategyHistory
 from .ev_progress import EVProgress, progress_warning
 from .required_work import capture_required_work, close_required_work, credit_required_work
 from .execution import freeze_execution
+from .ev_timing import RESTART_SETTLE_SECONDS
 from .demo_plant import DemoPlant
 from .forecasts import demo_snapshot
 from .store import StorageUnavailable, Store, encode
@@ -291,14 +292,16 @@ class Application:
 
     async def protect(self, reason: str) -> None:
         at = self.now()
+        direct, require_direct = self.live_peak_inputs(at)
         command = self.controller.tick(
             self.observation,
             at,
             self.control_plan(at),
             self.revision,
             *self.control_permissions(at),
+            direct=direct, require_direct=require_direct, charger=self.charger_at(at),
         )
-        command = replace(command, reason=f"Affected instruction revoked: {reason}")
+        command = replace(command, reason=f"Affected instruction revoked: {reason}", required_stop=True)
         if not self.demo:
             self.ess_history.record(command, self.controller.peak_evidence, getattr(self.actuator, "enabled", False),
                                     self.policy.measurement_max_age_seconds)
@@ -481,7 +484,7 @@ class Application:
                 self.actuator.ess_ack = None
                 self.actuator.ess_sent_at = self.actuator.ev_sent_at = None
                 if self.actuator.goe_control:
-                    self.actuator.zero_since = self.actuator.goe_control.stop_observed_at = None
+                    self.actuator.goe_control.lose_evidence()
                 if self.actuator.charger:
                     self.actuator.charger.update({}, received_at, {})
         if entities.intersection(self.ha.entities.get(key, "") for key in
@@ -957,7 +960,9 @@ class Application:
         if isinstance(self.actuator,GuardedActuator) and self.actuator.goe_control:
             state=self.actuator.goe_control.planning_state(at,self.observation)
             before=snapshot.execution["charger"]
-            if any(before.get(k)!=state.get(k) for k in ("phase","acknowledged_phase","phase_committed","phase_restart","pending","selector_transitioning","start_requested_at","selector_requested_at") if k in before):
+            if before.get("connection_epoch") != state.get("connection_epoch"):
+                errors.append("Charger connection changed")
+            elif any(before.get(k)!=state.get(k) for k in ("phase","acknowledged_phase","phase_committed","phase_restart","pending","selector_transitioning","start_requested_at","selector_requested_at","allowed_since","stopped_since","allowed","force") if k in before):
                 if not (acknowledged(before, state, at)
                         and remaining_waveform(snapshot, result, self.observation, at, state)):
                     errors.append("Charger change unconfirmed")
@@ -1270,6 +1275,34 @@ class Application:
         active = {f"{g['id']}:{g['revision']}" for g in plan["goals"]}
         self.store.put("issues", {key: value for key, value in issues.items() if key in active})
 
+    def ev_start_covered(self, command: Command) -> bool:
+        """Repeat the exposure calculation at the actual force write, after stopped preparation."""
+        at = self.now()
+        plan = self.control_plan(at)
+        direct, required = self.live_peak_inputs(at)
+        if (not plan or plan["id"] != command.plan_id or (required and not direct)
+                or not isinstance(self.actuator, GuardedActuator) or not self.actuator.goe_control):
+            return False
+        control = self.actuator.goe_control
+        if (control.connection != self.actuator.ev_epoch or control.readings.issue(at)
+                or control.readings.allowed() or abs(self.observation.ev_power_kw) >= .1
+                or control.readings.code("force") != 1
+                or control.readings.code("phase") != (2 if command.phases == 3 else 1)
+                or control.readings.number("current") > command.current_a):
+            return False
+        if control.restart_phase is None and (
+            not control.readings.stopped() or not control.stopped_since
+            or at < control.stopped_since + timedelta(seconds=RESTART_SETTLE_SECONDS)
+            or control.readings.stop_lost and control.readings.stop_lost > control.stopped_since
+        ):
+            return False
+        index = next((i for i, row in enumerate(plan["intervals"])
+                      if instant(row["start"]) <= at < instant(row["end"])), None)
+        grants = plan["grants"] if self.control_permissions(at)[2] else []
+        return index is not None and self.controller.covered(
+            self.observation, at, plan, index, command.ev_kw, grants, direct
+        )
+
     def ev_command_usable(self, command: Command) -> bool:
         """Recheck freshly observed cancellation/quantity boundaries around each awaited EV write."""
         observation, at = self.observation, self.now()
@@ -1330,7 +1363,7 @@ class Application:
         self.ev_phase_request = (phase, self.revision, self.actuator.ev_epoch)
         command = self.controller.tick(self.observation, at, self.control_plan(at), self.revision,
                                        *self.control_permissions(at),
-                                       direct=direct, require_direct=require_direct)
+                                       direct=direct, require_direct=require_direct, charger=self.charger_at(at))
         command = self.phase_target(command, phase)
         await self.actuator.apply_ev(command, self.revision, self.observation)
         self.current_command = command
@@ -1342,7 +1375,7 @@ class Application:
             active = self.dispatch_active.get(scope)
             if scope == "ev" and active:
                 running = active[0]
-                fields = ("generation", "plan_id", "current_a", "phases", "prepare_phase", "target_kwh")
+                fields = ("generation", "plan_id", "current_a", "phases", "prepare_phase", "target_kwh", "required_stop")
                 if any(getattr(command, field) != getattr(running, field) for field in fields):
                     if self.actuator.dispatch_target_epoch == self.actuator.target_epoch:
                         self.actuator.target_epoch += 1
@@ -1359,7 +1392,11 @@ class Application:
                     if scope == "ess":
                         await actuator.apply_ess(command, self.revision)
                     else:
+                        control = actuator.goe_control
+                        wake = control.next_wake(command.at) if control else None
                         await actuator.apply_ev(command, self.revision, observation)
+                        if control and control.next_wake(command.at) != wake:
+                            self.control_changed.set()
                 except (OSError, RuntimeError, ValueError) as exc:
                     self.error = f"{scope.upper()} actuator unavailable: {type(exc).__name__}: {exc}"
                     self.store.event("actuator_error", {"scope": scope, "reason": str(exc),
@@ -1415,6 +1452,7 @@ class Application:
                 *self.control_permissions(at),
                 direct=direct,
                 require_direct=require_direct,
+                charger=self.charger_at(at),
             )
             if not self.demo:
                 self.ess_history.record(command, self.controller.peak_evidence, getattr(self.actuator, "enabled", False),
@@ -1491,7 +1529,11 @@ class Application:
             elapsed = (self.now() - at).total_seconds()
             quarter_left = 900 - at.minute % 15 * 60 - at.second - at.microsecond / 1e6
             wait_seconds = min(self.policy.control_period_seconds, quarter_left)
-            if command.valid_until and command.ess_kw:
+            if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control:
+                wake = self.actuator.goe_control.next_wake(at)
+                if wake:
+                    wait_seconds = min(wait_seconds, (wake - at).total_seconds())
+            if command.valid_until:
                 until = (command.valid_until - at).total_seconds()
                 if until > 0:
                     wait_seconds = min(wait_seconds, until)
@@ -1735,13 +1777,20 @@ class Application:
             for option in self.pending_decision["options"]:
                 if option["change"]==run["id"] or dict(option["starts"]).get(run["id"])!=run["planned_start"]:
                     return False
-        if not plan.get("grants"):
+        outstanding = max(0., self.observation.ev_power_kw)
+        if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control:
+            state = self.actuator.goe_control.planning_state(at, self.observation)
+            pending = state["pending"]
+            if pending.get("force") or state["force"] == 2:
+                amps = max(state["current_a"] or 0, pending.get("current", {}).get("value", 0))
+                outstanding = max(outstanding, amps * state["phase"] * self.controller.c.voltage / 1000)
+        if not plan.get("grants") and not outstanding:
             return True
         grants = self.applicable_grants(at)
         task = plan.get("appliance") or {}
         if (run.get("id"), run.get("revision")) != (task.get("id"), task.get("revision")):
             return False
-        if len(grants) == len(plan["grants"]):
+        if not outstanding and len(grants) == len(plan.get("grants", ())):
             return True
         # A noninterruptible start must still fit after losing part of the envelope.
         observation = self.observation
@@ -1749,7 +1798,8 @@ class Application:
         if samples:
             observation = replace(observation, at=min(samples[0], observation.at))
         return bool(task.get("accounting_end") and task.get("planned_start")
-                    and start_fits(plan, grants, at, observation, self.policy, self.controller.c.grid_connection_kw))
+                    and start_fits(plan, grants, at, observation, self.policy, self.controller.c.grid_connection_kw,
+                                   outstanding_ev_kw=outstanding))
 
     def current_choices(self,at:datetime)->list[dict[str,Any]]:
         pending=self.pending_decision

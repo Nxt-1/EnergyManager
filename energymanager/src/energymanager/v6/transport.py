@@ -8,6 +8,7 @@ import sys
 from typing import Any
 
 from ..domain import Capabilities, Goal, Policy, encode, instant
+from ..ev_timing import require_current_execution
 from .delivery import PowerSpan
 from .replay import Candidate, Command, Dispatch, replay
 from .request import Appliance, Event, Period, Reading, Request, Series
@@ -74,6 +75,7 @@ def _request(payload: bytes) -> Request:
     )
     if request.canonical != payload:
         raise ValueError("Noncanonical request")
+    require_current_execution(json.loads(request.execution_bytes))
     return request
 
 

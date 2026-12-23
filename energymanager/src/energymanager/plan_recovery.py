@@ -181,10 +181,15 @@ class PlanRecovery:
                     raise ValueError("Dishwasher execution or profile changed; a new shared plan is required")
             if self.plan.get("grants"):
                 raise ValueError("The remaining work needs a new check before the plan can resume")
+            frozen = (source.execution or {}).get("charger", {})
+            if frozen.get("pending") or frozen.get("phase_committed"):
+                raise ValueError("An unresolved EV operation requires a fresh calculation")
+            if o.ev_power_kw >= .1 and (charger.code("force") != 2 or not charger.allowed()):
+                raise ValueError("EV delivery lacks current charger permission")
             if ((o.ev_progress or {}).get("manual") or {}).get("id") != ((source.observation.ev_progress or {}).get("manual") or {}).get("id"):
                 raise ValueError("Manual SoC changed")
             # Restore runtime context, never the archived calculation or its original flows.
-            runtime = replace(source, observation=o, revision=app.revision, policy=app.policy)
+            runtime = replace(source, observation=o, revision=app.revision, policy=app.policy, execution=None)
         except StorageUnavailable as exc:
             self.reason = str(exc)
             return False
@@ -194,7 +199,9 @@ class PlanRecovery:
         app.snapshot = runtime
         app.ev_valid = o.connected and o.ev_state_known
         app.ess_valid = app.conditional_valid = True
-        command = app.controller.tick(o, at, self.plan, app.revision, *app.control_permissions(at))
+        direct, required = app.live_peak_inputs(at)
+        command = app.controller.tick(o, at, self.plan, app.revision, *app.control_permissions(at),
+                                      direct=direct, require_direct=required, charger=app.charger_at(at))
         app.current_command = command
         # Forecast command continuity from the recovered request, never the startup dry-run zero.
         held = command if command.phases == o.ev_phases else replace(command, ev_kw=0, current_a=0, phases=o.ev_phases)

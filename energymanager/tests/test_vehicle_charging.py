@@ -165,13 +165,19 @@ async def test_vehicle_fault_prevents_a_pending_reboot_or_false_recovery(tmp_pat
     app.store.close()
 
 
-async def test_status_changes_and_current_updates_do_not_restart_two_minute_non_delivery_limit():
+async def waiting_after_permission():
     f = ChargerFixture()
+    await f.start()
+    assert f.actuator.goe_control.allowed_since == f.at
     f.auto_model = False
     f.set("ev_status", 4)
-    f.set("charger_status", 3)
-    f.refresh()
-    await f.start()
+    f.refresh(0)
+    await f.tick()
+    return f
+
+
+async def test_status_changes_and_current_updates_do_not_restart_two_minute_non_delivery_limit():
+    f = await waiting_after_permission()
     for car, seconds in ((2, 50), (4, 50), (2, 19)):
         f.set("ev_status", car)
         f.refresh(seconds)
@@ -184,12 +190,7 @@ async def test_status_changes_and_current_updates_do_not_restart_two_minute_non_
 
 
 async def test_pending_current_confirmation_cannot_extend_acknowledged_no_power_deadline():
-    f = ChargerFixture()
-    f.auto_model = False
-    f.set("ev_status", 4)
-    f.set("charger_status", 3)
-    f.refresh()
-    await f.start()
+    f = await waiting_after_permission()
     f.ignore.add(f.actuators["current"])
     f.refresh(119)
     await f.tick(amps=8)

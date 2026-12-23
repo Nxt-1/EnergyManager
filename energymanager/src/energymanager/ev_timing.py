@@ -20,18 +20,21 @@ class ExecutionTimeline:
 
 # Mandatory limits applied by the live sequencer.
 PHASE_STOP_SECONDS = 60
-RESTART_SETTLE_SECONDS = 30
+RESTART_SETTLE_SECONDS = 2
+PERMISSION_HOLD_SECONDS = 5
 CURRENT_STEP_SECONDS = 5
 
 # Forecast allowances. A forecast does not confirm a write or change a watchdog.
 STOP_CONFIRM_SECONDS = 3
+START_CONFIRM_SECONDS = 3
+ROUTINE_OFF_SECONDS = START_CONFIRM_SECONDS + PERMISSION_HOLD_SECONDS
 SELECTOR_READY_SECONDS = 2
 CURRENT_READBACK_SECONDS = 5
 PHASE_START_DELIVERY_SECONDS = 30
 SAME_PHASE_START_DELIVERY_SECONDS = 35
 PHASE_SWITCH_SECONDS = STOP_CONFIRM_SECONDS + PHASE_STOP_SECONDS + SELECTOR_READY_SECONDS + PHASE_START_DELIVERY_SECONDS
 
-CURRENT_EXECUTION_PROTOCOL = 3
+CURRENT_EXECUTION_PROTOCOL = 4
 
 
 def execution_protocol(snapshot: Snapshot | ExecutionTimeline) -> int:
@@ -49,12 +52,31 @@ def require_current_execution(execution: dict[str, Any]) -> None:
         raise ValueError(f"Retired or unsupported EV execution protocol {protocol!r}. A fresh plan is required.")
     if execution.get("phase_switch_seconds") != PHASE_SWITCH_SECONDS:
         raise ValueError("Invalid EV forecast timing. A fresh plan is required.")
+    if (execution.get("charger") or {}).get("resume_after"):
+        raise ValueError("Obsolete EV restart deadline. A fresh plan is required.")
 
 
 def response_remaining(at: datetime, requested_at: str | None, seconds: float) -> float:
     elapsed = max(0., (at - instant(requested_at)).total_seconds()) if requested_at else 0.
     # A late unconfirmed operation still has a response to forecast from this observation.
     return seconds - elapsed if elapsed < seconds else seconds
+
+
+def routine_off_remaining(at: datetime, charger: dict[str, Any]) -> float:
+    """Remaining permission hold for an issued start, independent of delivered power."""
+    force = (charger.get("pending") or {}).get("force")
+    if force:
+        if force["value"] != 2:
+            return 0.
+        return response_remaining(at, force["requested_at"], START_CONFIRM_SECONDS) + PERMISSION_HOLD_SECONDS
+    if charger.get("force") != 2:
+        return 0.
+    if charger.get("allowed") and charger.get("allowed_since"):
+        age = max(0., (at - instant(charger["allowed_since"])).total_seconds())
+        return max(0., PERMISSION_HOLD_SECONDS - age)
+    if charger.get("start_requested_at") or "allowed" in charger:
+        return response_remaining(at, charger.get("start_requested_at"), START_CONFIRM_SECONDS) + PERMISSION_HOLD_SECONDS
+    return 0.
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +94,7 @@ class EVPhaseClock:
     select_after: float = 0.
     stop_after: float = 0.
     stopped_for: float = 0.
-    settle_after: float = 0.
+    off_after: float = 0.
     current_after: float = 0.
     six_amp_ready: bool = False
     six_amp_after: float = 0.
@@ -97,12 +119,15 @@ class EVPhaseClock:
         phase, selector, selector_after = self.phase, self.selector, self.selector_after
         queued, select_after = self.queued_selector, self.select_after
         delivery, start, started = self.delivery_after, self.start_after, self.start_issued
-        stop, dwell, settle = self.stop_after, self.stopped_for, self.settle_after
+        stop, dwell, off_after = self.stop_after, self.stopped_for, self.off_after
         six_ready, six_write = self.six_amp_ready, self.six_amp_after
         if mode != self.target:
             # Supersede queued work. An already sent selector still has to reconcile.
             if started:
-                stop, dwell, settle, started = STOP_CONFIRM_SECONDS, 0., 0., False
+                if contacts is not None:
+                    contacts.append(("off", 0.))
+                off_after = 0.
+                stop, dwell, started = STOP_CONFIRM_SECONDS, 0., False
             queued, select_after, delivery, start = 0, 0., 0., 0.
             if mode and mode != (selector or phase):
                 queued = mode
@@ -114,20 +139,23 @@ class EVPhaseClock:
                     if max(stop, self.current_after) < seconds:
                         six_write = prep
                 select_after = max(selector_after, stop + PHASE_STOP_SECONDS - dwell, prep)
-                start = max(settle, select_after + SELECTOR_READY_SECONDS)
+                start = select_after + SELECTOR_READY_SECONDS
                 delivery = start + PHASE_START_DELIVERY_SECONDS
             elif mode:
-                start = max(selector_after, self.current_after, settle, stop + max(0., RESTART_SETTLE_SECONDS - dwell))
+                start = max(selector_after, self.current_after, stop + max(0., RESTART_SETTLE_SECONDS - dwell))
                 delivery = start + (PHASE_START_DELIVERY_SECONDS if selector else SAME_PHASE_START_DELIVERY_SECONDS)
         elif queued and not six_ready and not six_write and max(stop, self.current_after) < seconds:
             six_write = max(stop, self.current_after) + CURRENT_READBACK_SECONDS
 
+        if mode and not started and start < seconds:
+            off_after = start + ROUTINE_OFF_SECONDS
         if contacts is not None:
             # Forecast contacts use this same transition's state. An unsent write at
             # the right endpoint belongs to the next target, a due response does not.
             for name, delay in (("stop_confirmed", stop), ("current_readback", self.current_after),
                                 ("selector_ready", selector_after), ("six_amp_ready", six_write),
-                                ("restart_settled", settle)):
+                                ("permission_confirmed", off_after - PERMISSION_HOLD_SECONDS),
+                                ("routine_off_ready", off_after)):
                 if 0 < delay <= seconds:
                     contacts.append((name, delay))
             if queued and select_after < seconds:
@@ -164,7 +192,7 @@ class EVPhaseClock:
             phase=phase, target=mode, delivery_after=max(0., delivery - seconds), start_after=max(0., start - seconds),
             start_issued=started, selector=selector, selector_after=max(0., selector_after - seconds),
             queued_selector=queued, select_after=max(0., select_after - seconds), stop_after=next_stop,
-            stopped_for=stopped_for, settle_after=max(0., settle - seconds), current_after=max(0., self.current_after - seconds),
+            stopped_for=stopped_for, off_after=max(0., off_after - seconds), current_after=max(0., self.current_after - seconds),
             six_amp_ready=six_ready, six_amp_after=max(0., six_write - seconds),
         ), delivery
 
@@ -177,14 +205,15 @@ def observed_ev_phase_clock(snapshot: Snapshot | ExecutionTimeline, charger: dic
     force, current, selector = (pending.get(key) for key in ("force", "current", "phase"))
     stopping = bool(force and force["value"] == 1)
     delivering = observation.ev_power_kw >= .1 and not force and not selector and charger.get("force") not in (0, 1)
-    confirmed_stop = bool(charger.get("stopped") or charger.get("stopped_since")) and not delivering
+    confirmed_stop = bool(charger.get("stopped") or charger.get("stopped_since")) and not (
+        delivering or force or charger.get("allowed") or abs(observation.ev_power_kw) >= .1
+    )
     dwell = (min(PHASE_STOP_SECONDS, max(0., (at - instant(charger["stopped_since"])).total_seconds()))
              if confirmed_stop and charger.get("stopped_since") else 0.)
-    settling = max(0., (instant(charger["resume_after"]) - at).total_seconds()) if confirmed_stop and charger.get("resume_after") else 0.
     stop_after = 0. if delivering or confirmed_stop else response_remaining(
         at, force["requested_at"] if force and stopping else None, STOP_CONFIRM_SECONDS)
     current_after = response_remaining(at, current["requested_at"], CURRENT_READBACK_SECONDS) if current else 0.
-    clock = EVPhaseClock(phase, stop_after=stop_after, stopped_for=dwell, settle_after=settling,
+    clock = EVPhaseClock(phase, stop_after=stop_after, stopped_for=dwell, off_after=routine_off_remaining(at, charger),
                          current_after=current_after, six_amp_ready=not current and charger.get("current_a") == 6,
                          six_amp_after=current_after if current and current["value"] == 6 else 0.)
     if delivering:
@@ -203,7 +232,7 @@ def observed_ev_phase_clock(snapshot: Snapshot | ExecutionTimeline, charger: dic
                                             SELECTOR_READY_SECONDS) if waiting_for_selector else 0.
         preparation = current_after if clock.six_amp_ready or clock.six_amp_after else (
             max(current_after, stop_after) + CURRENT_READBACK_SECONDS)
-        start = max(selector_after, preparation, settling, stop_after)
+        start = max(selector_after, preparation, stop_after)
         return replace(clock, target=target, delivery_after=start + PHASE_START_DELIVERY_SECONDS, start_after=start,
                        selector=target if waiting_for_selector else 0, selector_after=selector_after)
     return clock

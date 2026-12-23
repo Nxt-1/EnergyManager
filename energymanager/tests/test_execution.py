@@ -125,7 +125,7 @@ def test_fresh_wait_and_delivery_boundary_across_planning_representations(from_p
     if with_sequencer:
         # A fresh frame with unknown force state gives the same evidence as the fallback.
         charger.update(acknowledged_phase=from_phase, force=0, current_a=6, stopped=False)
-    expected = 68 if from_phase == to_phase else 95
+    expected = 40 if from_phase == to_phase else 95
     for ordinary in (True, False):
         frozen = freeze_execution(s, None, charger, carry_ev_acknowledgements=ordinary)
         amps = [6] * len(frozen.intervals)

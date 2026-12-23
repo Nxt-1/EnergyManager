@@ -71,16 +71,32 @@ def freeze_execution(snapshot: Snapshot, plan: dict[str, Any] | None,
                    hold_phases=initial_phase, hold_plan_id=None, execution=execution)
 
 def wait_events(snapshot: Snapshot | ExecutionTimeline, modes: list[int], *,
+                currents: list[int] | None = None,
                 contacts: list[tuple[str, datetime]] | None = None) -> list[tuple[int, float]]:
     """Use the frozen clock for each requested mode, including partial slots."""
     if snapshot.execution is None:
         return []
     timing = initial_ev_phase_clock(snapshot)
+    charger = snapshot.execution.get("charger") or {}
+    pending = (charger.get("pending") or {}).get("current") or {}
+    setting = pending.get("value", charger.get("current_a"))
     events = []
     for t, (interval, mode) in enumerate(zip(snapshot.intervals, modes)):
         seconds = (interval.end - interval.start).total_seconds()
         relative: list[tuple[str, float]] | None = [] if contacts is not None else None
+        if currents and mode and setting and mode == timing.phase and not timing.start_issued and not (
+            timing.selector or timing.queued_selector or timing.held_after or charger.get("phase_restart")
+        ) and currents[t] != setting:
+            # A stopped change and restart settling overlap. A previously
+            # submitted setting must reconcile before sending a replacement.
+            ready = max(timing.stop_after, timing.current_after) + CURRENT_READBACK_SECONDS
+            timing = replace(timing, current_after=ready, target=0, six_amp_ready=False)
+            setting = currents[t]
         timing, wait = timing.advance(mode, seconds, contacts=relative)
+        if timing.start_issued:
+            # Only the entry setting is measured. Forecast current changes
+            # during delivery are already represented in transition_trace.
+            setting = None
         if contacts is not None and relative:
             contacts.extend((name, interval.start + timedelta(seconds=delay)) for name, delay in relative)
         if mode and wait:
@@ -116,7 +132,8 @@ def transition_trace(snapshot: Snapshot | ExecutionTimeline, one: list[float], t
     """
     c, o = snapshot.capabilities, snapshot.observation
     modes = [3 if b > .5 else 1 if a > .5 else 0 for a, b in zip(one, three)]
-    waits = dict(wait_events(snapshot, modes, contacts=contacts))
+    currents = [round(a + b) for a, b in zip(one, three)]
+    waits = dict(wait_events(snapshot, modes, currents=currents, contacts=contacts))
     phase = initial_ev_phase_clock(snapshot).phase
     initial = ((snapshot.execution or {}).get("charger") or {}).get("current_a")
     current = int(initial if initial is not None else round(max(0., o.ev_power_kw) * 1000 / (c.voltage * phase)))

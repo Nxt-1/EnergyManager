@@ -367,7 +367,7 @@ def charge(req, phase, amps, delay, begin=START):
 
 
 @pytest.mark.parametrize(
-    "phase,charger,delay", [(3, {}, 95), (1, {}, 68), (1, {"stopped_since": START - 60 * SEC}, 35)]
+    "phase,charger,delay", [(3, {}, 95), (1, {}, 40), (1, {"stopped_since": START - 60 * SEC}, 35)]
 )
 def test_07_exact_waveform(phase, charger, delay):
     req = Request.capture(**inputs(charger=charger))
@@ -729,7 +729,7 @@ def test_01_08_explicit_connection_loss_and_measured_ac_roundtrip():
     assert any(segment.start == boundary for segment in result.segments)
     assert directional_kwh(req.measured_ac, START - MIN, START, -1) == pytest.approx(0.05)
     with pytest.raises(ValueError, match="eligible"):
-        check(req, charge(req, 1, 6, 68))
+        check(req, charge(req, 1, 6, 40))
     with pytest.raises(ValueError, match="tail"):
         Request.capture(**inputs(), connection=connection[:1])
     with pytest.raises(ValueError, match="future"):

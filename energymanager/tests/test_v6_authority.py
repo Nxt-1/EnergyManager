@@ -98,6 +98,7 @@ def test_16_18_scope_and_expiry():
     cmd, *rest = c.witness.candidate.commands
     changed = replace(c.witness.candidate, commands=(replace(cmd, at=cmd.at + SEC), *rest))
     for corrupt in (
+        replace(c, dual=bytes(len(c.dual))),
         replace(c, caps=c.caps[1:]),
         replace(c, lower_kwh=0),
         replace(c, expires=req.end),

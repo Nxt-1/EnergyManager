@@ -33,8 +33,11 @@ from .authority import (
     dispatch_audit,
     enforce,
     existing_ledger,
+    fixed_excess,
     grant,
     ledger,
+    peak_seed,
+    required_limit,
     trial_limits,
     validate_need,
 )
@@ -60,6 +63,7 @@ from .scheduling import (
     opening_block,
 )
 from .service import Proof, Scope, supply_proof
+from .transfers import adjacent_tail, defer_opening, peak_order
 from .transport import _candidate, _request, peak_resident_bytes
 
 
@@ -75,6 +79,8 @@ class Search:
     misses: list[str] = field(default_factory=list)
     rejected: list[dict[str, Any]] = field(default_factory=list)
     longest: float = 0.0
+    export_trial: tuple[Verified, Order] | None = None
+    peak_guide_attempted: bool = False
     scope: Scope = field(init=False)
     proof: Proof | None = None
     frontier: list[Verified] = field(default_factory=list)
@@ -189,7 +195,17 @@ class Search:
                         limit = min(
                             limit, r.started + (start - r.start).total_seconds() - (r.deadline - self.cutoff)
                         )
-        return monotonic() + (self.longest if self.best else 0.0) < limit
+        trials = 2 if self.export_trial else 1
+        return monotonic() + (trials * self.longest if self.best else 0.0) < limit
+
+    def export_order(self, incumbent: Verified) -> Order | None:
+        if self.mode or self.grants or self.certificate or self.scope != Scope():
+            return None
+        try:
+            return defer_opening(self.request, incumbent.candidate)
+        except (Miss, ValueError) as err:
+            self.misses.append(str(err))
+            return None
 
     def trial(self, order: Order, stage: str, *, continuity: bool = False) -> None:
         fingerprint = sha256(encode((self.scope, order)).encode()).digest()
@@ -225,7 +241,13 @@ class Search:
         if continuity and self.best and not self.dominates(result, self.best):
             self.continuity_notes.append("Would lose required service")
             return
+        first = not self.frontier
         self.record(result)
+        # Retain the incumbent before budgeting any optional comparison.
+        if first and self.best and self.open():
+            option = self.export_order(self.best)
+            if option:
+                self.export_trial = self.best, option
 
     def smooth(self, certified: Certificate | None = None) -> None:
         kept = certified.witness if certified else self.best
@@ -509,11 +531,35 @@ class Search:
     def elevate(self, order: Order) -> None:
         assert self.need
         req = self.request
+        seed = None
+        if (
+            not self.peak_guide_attempted and not self.grants and not self.decision
+            and self.scope == Scope() and order.windows and adjacent_tail(order.commands) is not None
+            and self.open()
+        ):
+            self.peak_guide_attempted = True
+            self.progress("timing proposal")
+            try:
+                seed = peak_seed(req, self.scope, self.need, order, self.cutoff, evidence=self.rejected)
+                alternative = peak_order(req, order, seed.candidate, required_limit(req, self.scope))
+                if alternative and self.open():
+                    # The new fixed tape gets both solves. The guide belongs
+                    # exclusively to the unchanged mobile fallback below.
+                    self.elevate(alternative)
+            except (Miss, ValueError) as err:
+                self.misses.append(str(err))
+            if self.certificate or not self.open():
+                return
         self.progress("collective")
         try:
-            cert = certify(
-                req, self.scope, self.need, order, self.cutoff, self.grants, evidence=self.rejected
-            )
+            if seed:
+                cert = fixed_excess(
+                    req, self.scope, self.need, seed, self.cutoff, self.grants, evidence=self.rejected
+                )
+            else:
+                cert = certify(
+                    req, self.scope, self.need, order, self.cutoff, self.grants, evidence=self.rejected
+                )
             if monotonic() >= self.cutoff:
                 return
             if cert.need.review:
@@ -698,6 +744,13 @@ class Search:
                 self.smooth(self.certificate)
         if self.mode not in ("automatic", "consented"):
             self.smooth()
+        if self.export_trial:
+            parent, option = self.export_trial
+            self.export_trial = None
+            if self.best and self.open():
+                pending = option if self.best is parent else self.export_order(self.best)
+                if pending:
+                    self.trial(pending, "shift opening into export")
 
     def ordinary(self) -> None:
         self.request.validate()

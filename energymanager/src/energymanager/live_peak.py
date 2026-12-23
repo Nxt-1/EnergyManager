@@ -4,16 +4,18 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from math import isfinite
+from math import ceil, isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
 from .appliance_plan import CycleCurve
 from .domain import Capabilities, Observation, Policy, instant
+from .ev_timing import CURRENT_STEP_SECONDS, ROUTINE_OFF_SECONDS, routine_off_remaining
 
 
 def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
-               observation: Observation, policy: Policy, connection_kw: float) -> bool:
+               observation: Observation, policy: Policy, connection_kw: float, *,
+               outstanding_ev_kw: float = 0.) -> bool:
     """Check remaining joint imports through the complete noninterruptible tail."""
     task = plan["appliance"]
     start = instant(task["planned_start"])
@@ -36,7 +38,9 @@ def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
     if (observation.at < first or observation.at > at or tail <= at
             or not all(isfinite(x) and x >= 0 for x in (prefix, observation.monthly_peak_kw))):
         return False
-    rows = iter(zip(plan["intervals"], plan["flows"]["import_kw"], strict=True))
+    flows = plan["flows"]
+    response = at + timedelta(seconds=policy.measurement_max_age_seconds + policy.control_period_seconds)
+    rows = iter(zip(plan["intervals"], flows["import_kw"], flows.get("ev_kw", [0.] * len(plan["intervals"])), strict=True))
     row = next(rows, None)
     # Never replace an unmetered gap with expected plan imports.
     prefix += connection_kw * (at - observation.at).total_seconds() / 3600
@@ -62,6 +66,9 @@ def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
                 until = min([until] + [edge for seconds in curve.times
                                        if cursor < (edge := at + timedelta(seconds=seconds)) < until])
                 extra = max(0., curve.mean_kw(at, cursor, until, task["idle_w"]) - row[0]["dishwasher_kw"])
+            if cursor < response and outstanding_ev_kw > row[2]:
+                until = min(until, response)
+                extra += outstanding_ev_kw - row[2]
             if row[1] + extra > connection_kw + 1e-9:
                 return False
             energy = (row[1] + extra) * (until - cursor).total_seconds() / 3600
@@ -192,6 +199,87 @@ class LivePeak:
             additional_kw = max(additional_kw, import_without_override - budget * 3600 / max(cycle, response))
         return min(physical_kw, max(0., ordinary_kw) + additional_kw), self.target_kw
 
+    def exposure_fits(
+        self, o: Observation, at: datetime, plan: dict[str, Any], position: int, power: float,
+        remaining_kwh: float, deadline: datetime, grants: list[dict[str, Any]],
+        direct: DirectPeak | None, charger: dict[str, Any] | None = None,
+    ) -> bool:
+        """Check the separate immediate-draw, earliest-stop branch. Never book it as service."""
+        state = charger or {}
+        pending = state.get("pending") or {}
+        force = pending.get("force")
+        if force and force["value"] == 1:
+            return False
+        issued = bool(force or state.get("force") == 2 or (not charger and o.ev_power_kw >= .1))
+        hold = routine_off_remaining(at, state) if issued else ROUTINE_OFF_SECONDS
+        off = at + timedelta(seconds=hold)
+        if off > deadline or (direct and not direct.response_confirmed and power > o.ev_power_kw):
+            return False
+        response = self.p.measurement_max_age_seconds + self.p.control_period_seconds
+        step = o.ev_phases * self.c.voltage / 1000
+        outstanding = max(o.ev_power_kw, power)
+        if issued:
+            outstanding = max(outstanding, step * (state.get("current_a") or 0),
+                              step * (pending.get("current") or {}).get("value", 0))
+        ramp = max(0., (outstanding - power) / step - 1) * CURRENT_STEP_SECONDS
+        end = off + timedelta(seconds=max(response, ramp))
+        if outstanding * (end - at).total_seconds() * self.c.ev_efficiency / 3600 > remaining_kwh:
+            return False
+        zone = ZoneInfo(self.p.timezone)
+        quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+        cursor = at
+        rows, flows = plan["intervals"], plan["flows"]
+        phase = 3 if flows["three"][position] else 1
+        prefix = self.protected_prefix(plan, at, direct.prefix_at if direct else o.at)
+        if direct:
+            prefix = max(prefix, direct.prefix_kwh)
+        if self.at and self.at < at:
+            prefix += (at - self.at).total_seconds() * self.c.grid_connection_kw / 3600
+        support = 0.
+        if direct and direct.response_confirmed:
+            support = min(max(0., direct.ess_kw), max(0., o.ess_power_kw), self.c.ac_discharge_kw,
+                          self.c.battery_discharge_kw * self.c.ac_discharge_efficiency)
+        stock = max(0., min(o.ess_kwh, direct.ess_kwh if direct else o.ess_kwh)
+                    - self.c.ess_lower_kwh) * self.c.ac_discharge_efficiency
+        covered_seconds = 900 * ceil((end - quarter).total_seconds() / 900) - (at - quarter).total_seconds()
+        support = min(support, stock * 3600 / covered_seconds)
+        while quarter < end:
+            boundary = quarter + timedelta(minutes=15)
+            baseline = self.p.billing_floor_kw
+            if quarter.astimezone(zone).strftime("%Y-%m") == at.astimezone(zone).strftime("%Y-%m"):
+                baseline = max(baseline, direct.monthly_peak_kw if direct else o.monthly_peak_kw)
+            while cursor < boundary:
+                while position < len(rows) and instant(rows[position]["end"]) <= cursor:
+                    position += 1
+                if position == len(rows) or instant(rows[position]["start"]) > cursor:
+                    return False
+                row = rows[position]
+                if cursor < off:
+                    authority = (flows["amps_one"][position] + 3 * flows["amps_three"][position]) * self.c.voltage / 1000
+                    if (not row.get("available", True) or not row.get("ev_state_known", True)
+                            or not flows["three" if phase == 3 else "one"][position]
+                            or authority + 1e-9 < power):
+                        return False
+                until = min(boundary, instant(row["end"]))
+                until = min([until, *(t for t in (off, end) if t > cursor),
+                             *(instant(g["expiry"]) for g in grants if instant(g["expiry"]) > cursor)])
+                hours = (until - cursor).total_seconds() / 3600
+                cap = max([baseline / 4, *(value for g in grants if cursor < instant(g["expiry"])
+                                           for q, value in g["caps"] if instant(q) == quarter)])
+                net = max(o.house_kw - o.pv_ac_kw,
+                          row["house_kw"] - min(o.pv_ac_kw, row["pv_ac_kw"]))
+                net += max(0., flows["grid_store"][position])
+                if cursor < end:
+                    net += outstanding
+                # Only sustained, measured assistance can reduce the instantaneous peak.
+                demand = max(0., net - support)
+                if demand > self.c.grid_connection_kw + 1e-9 or (demand and prefix + demand * hours > cap + 1e-9):
+                    return False
+                prefix += demand * hours
+                cursor = until
+            quarter, prefix = boundary, 0.
+        return True
+
     def project(self, o: Observation, at: datetime, plan: dict[str, Any] | None,
                 position: int | None, limit: float, requested_ev: float,
                 ev_controllable: bool = True, direct: DirectPeak | None = None) -> PeakProjection:
@@ -237,7 +325,7 @@ class LivePeak:
                 household_energy += (right - left).total_seconds() / 3600 * max(0.0, net)
                 f = plan["flows"]
                 net += max(0.0, f["grid_store"][t])
-                ev = 0 if not ev_controllable else requested_ev if t==position else f["ev_kw"][t]
+                ev = f["ev_kw"][t] if ev_controllable else 0.
                 shape.append(((right - left).total_seconds() / 3600, net, max(0.0, ev)))
         covered = sum(row[0] for row in shape)
         if covered < hours - 1e-9:
@@ -245,14 +333,19 @@ class LivePeak:
             shape.append((hours - covered, o.house_kw - o.pv_ac_kw, 0.0))
 
         def imports(scale: float) -> float:
-            projected = sum(duration * max(0.0, net + ev * scale - confirmed_discharge)
-                            for duration, net, ev in shape)
             # An issued reduction does not reduce observed import until its response arrives.
             # A live reduction remains above its final target through acknowledged 1 A steps.
             target = requested_ev * scale
             step_kw = o.ev_phases * self.c.voltage / 1000
             ramp_seconds = max(0., (o.ev_power_kw - target) / step_kw - 1) * 5 if target > .1 else 0.
-            projected += max(0.0, o.ev_power_kw - target) * max(delay_h, ramp_seconds / 3600)
+            outstanding = max(delay_h, ramp_seconds / 3600)
+            projected = 0.
+            for duration, net, ev in shape:
+                exposed = min(duration, outstanding)
+                base = net - confirmed_discharge
+                projected += exposed * max(0., base + max(o.ev_power_kw, ev * scale))
+                projected += (duration - exposed) * max(0., base + ev * scale)
+                outstanding -= exposed
             return projected
 
         low, high = 0.0, 1.0
@@ -266,19 +359,6 @@ class LivePeak:
         else:
             low = 1.0
         ev_limit = max(0.0, requested_ev * low)
-        tail_h = max(0.0, (self.p.measurement_max_age_seconds + self.p.control_period_seconds) / 3600 - hours)
-        if tail_h > 0:
-            # A late pulse must also leave room for its delayed stop after the reset.
-            next_net = o.house_kw - o.pv_ac_kw
-            if plan is not None and position is not None:
-                following = next((i for i in plan["intervals"][position:]
-                                  if instant(i["start"]) <= end < instant(i["end"])), None)
-                if following is not None:
-                    next_net = max(next_net, following["house_kw"] - min(following["pv_ac_kw"], o.pv_ac_kw))
-            next_house = max(0.0, next_net - confirmed_discharge)
-            next_room = max(0.0, limit - next_house) * .25
-            ev_limit = min(ev_limit, next_room / tail_h)
-            low = min(low, ev_limit / requested_ev) if requested_ev > 0 else low
         grid_charge = (max(0.0, plan["flows"]["grid_store"][position])
                        if plan is not None and position is not None else 0.0)
         house_limit = min(max(0.0, o.house_kw - o.pv_ac_kw + grid_charge - confirmed_discharge),

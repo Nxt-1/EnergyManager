@@ -13,8 +13,9 @@ from .chronology import Order, Span, Starts, timeline
 from .linear import Matrix, Miss, Session, Solution
 from .preferences import ALLOCATION, KNEES, PRESSURE
 from .recovery import Restoration
-from .request import Request, envelope, quarter
+from .request import Event, Request, envelope, quarter
 from .service import Scope, idle_commands
+from .startup import constrain
 
 FLOWS = (
     "ev_kw",
@@ -106,7 +107,8 @@ class Joint:
         self.req, self.order = req, order
         if order and (guide is not None or not order.commands):
             raise Miss("Invalid physical proposal")
-        spans, self.windows, self.owners = timeline(req, order.starts if order else starts, order)
+        physical: list[Event] = []
+        spans, self.windows, self.owners = timeline(req, order.starts if order else starts, order, physical=physical)
         if cover:
             # Even allow immediate continuous delivery during a hold.
             # Average any eligible physical trajectory over these cells.
@@ -322,6 +324,8 @@ class Joint:
                         prefix_cost = spent - knee * self.caps[q]
                         m.row({**dict.fromkeys(cols, -1.0), over: 1.0}, prefix_cost)
                         m.offset -= price * max(0.0, prefix_cost)
+        if order:
+            constrain(self, physical)
         if self.restoration:
             self.restoration.finish(m)
         if self.existing_caps and limits is None and not cover:

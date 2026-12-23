@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from bisect import bisect_right
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from ..domain import Interval, instant
+from ..ev_timing import ROUTINE_OFF_SECONDS, STOP_CONFIRM_SECONDS
 from ..forecasts import apply_requirements
 from .linear import Miss
 from .replay import Candidate, Command, _placements, _waveform
@@ -52,7 +53,7 @@ class Sources:
 
 
 def timeline(
-    req: Request, starts: Starts, order: Order | None
+    req: Request, starts: Starts, order: Order | None, *, physical: list[Event] | None = None,
 ) -> tuple[list[Span], dict[datetime, Window], dict[datetime, datetime]]:
     events = list(req.events)
     profiles = _placements(req, Candidate("", "", (), starts, ()), events)
@@ -68,13 +69,15 @@ def timeline(
     movable: dict[datetime, Window] = {}
     owners: dict[datetime, datetime] = {}
     if order:
-        physical: list[Event] = []
+        if physical is None:
+            physical = []
         wave = _waveform(req, order.commands, physical)
         points.update(t for t, _, _ in wave)
         points.update(c.at for c in order.commands)
         # Passive readbacks split replay, but need no independent LP decision
         # when both sides carry identical power and no other constraint changes.
         times = sorted(points)
+        material = sorted(fixed)
         by_id = {c.identity: i for i, c in enumerate(order.commands)}
         occupied: set[int] = set()
         free_times = {
@@ -96,7 +99,8 @@ def timeline(
                 or k in occupied
                 or sum(other.at == at for other in order.commands) != 1
                 or not w.earliest <= at <= w.latest
-                or (c.amps and c.phases != prev.phases)
+                or (c.amps and c.phases != prev.phases and
+                    (prev.amps or not any(e.at == at and e.kind == "start" for e in physical)))
             ):
                 raise Miss("Not an isolated request edge")
             # Clip the legal domain to this order only. A collision is a
@@ -104,6 +108,15 @@ def timeline(
             end = order.commands[i + 1].at if i + 1 < len(order.commands) else req.end
             group = [at, *(t for t, _, _ in wave if at < t < end)]
             lower, upper = w.earliest - at, w.latest - at
+            if any(e.at == at and e.kind == "start" for e in physical):
+                # Shifting S also moves the end of the prospective branch.
+                # Its affine coefficients change at every material edge.
+                stop = at + timedelta(seconds=ROUTINE_OFF_SECONDS + STOP_CONFIRM_SECONDS)
+                edge = bisect_right(material, stop)
+                if edge == len(material):
+                    raise Miss("Missing prospective stop horizon")
+                lower = max(lower, material[edge - 1] - stop)
+                upper = min(upper, material[edge] - stop)
             for t in group:
                 j = bisect_right(times, t) - 1
                 if t in fixed or j in occupied:

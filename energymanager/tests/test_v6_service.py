@@ -142,8 +142,9 @@ def test_10_11_18_six_partial_witnesses(grid, amps):
     for amp, v in selected.items():
         assert assess(s.request, v.candidate, s.scope) == v.audit
         early, late = v.audit.goals
-        assert early.stock == pytest.approx(10 + amp * 0.23 * 0.9 * 565 / 3600)
-        assert late.stock == pytest.approx(10 + amp * 0.23 * 0.9 * 865 / 3600)
+        preparation = 5 if amp > 6 else 0
+        assert early.stock == pytest.approx(10 + amp * 0.23 * 0.9 * (565 - preparation) / 3600)
+        assert late.stock == pytest.approx(10 + amp * 0.23 * 0.9 * (865 - preparation) / 3600)
         assert late.credited == pytest.approx(max(0.0, late.stock - 10.2))
         if amp == 6:
             assert early.credited == pytest.approx(0.194925)
@@ -209,8 +210,10 @@ def test_05_15_solar_before_residual(dc):
     assert bound.remaining == pytest.approx(0.0)
 
 
-def test_05_10_partial_before_recovery():
+@pytest.mark.parametrize("configured", [6, 8])
+def test_05_10_partial_before_recovery(configured):
     args = short()
+    args["execution"]["charger"]["current_a"] = configured
     args["caps"] = replace(args["caps"], ac_charge_kw=2.0, battery_charge_kw=2.0, ess_min_kwh=1.4)
     args["reserve"].used_at = args["start"] - 230 * MIN
     s = search(args)
@@ -218,7 +221,9 @@ def test_05_10_partial_before_recovery():
     six = next(v for v in s.alternatives if v.candidate.commands[0].amps == 6)
     from energymanager.v6.recovery import earlier
 
-    assert earlier(six.audit.priority, s.best.audit.priority, s.request.start) > 0
+    # Stopped current preparation gives the other setting five additional
+    # seconds for recovery. Service must win with both recovery orderings.
+    assert earlier(six.audit.priority, s.best.audit.priority, s.request.start) == (1 if configured == 8 else -1)
 
 
 @pytest.mark.parametrize("target", [35.0, 39.0])
@@ -544,7 +549,7 @@ def test_05_09_17_manual_commitment_is_counted(guarded):
         a["appliances"][0],
         *(replace(j, ready=at + 5 * MIN, deadline=j.deadline + 5 * MIN) for j in a["appliances"][1:]),
     )
-    # A protocol 3 phase guard entails zero delivery. A running hold
+    # A phase guard entails zero delivery. A running hold
     # without that guard retains actual charging.
     a["hold"] = at + 60 * SEC
     power = 0.0 if guarded else 1.38
@@ -567,7 +572,7 @@ def test_06_10_partial_reopens_after_known_return():
     )
     s = search(a)
     assert s.disposition() == "partial" and all(g.shortfall > 0 for g in s.best.audit.goals)
-    assert s.best.audit.goals[0].stock == pytest.approx(10.3979)
+    assert s.best.audit.goals[0].stock == pytest.approx(10 + 8 * .23 * .9 * (900 - 5 - 35) / 3600)
     assert s.best.audit.goals[1].stock > 5.7
     assert len([c for c in s.best.candidate.commands if c.amps]) == 2
 

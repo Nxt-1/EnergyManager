@@ -234,14 +234,15 @@ def _event_order(event: Event) -> tuple[datetime, int]:
         "current_readback",
         "six_amp_ready",
         "delivery_ready",
-        "restart_settled",
+        "permission_confirmed",
+        "routine_off_ready",
     }:
         return event.at, 0
     if event.kind == "target":
         return event.at, 1
     if event.kind == "command":
         return event.at, 3
-    if event.kind in {"select", "start", "waveform"}:
+    if event.kind in {"select", "start", "off", "waveform"}:
         return event.at, 4
     return event.at, 2
 

@@ -141,6 +141,7 @@ async def test_default_v6_bosch_start_reaches_the_fake_home_connect_service(mana
         from energymanager.service import Application
         from energymanager.control import FastControl
         app.controller=FastControl(snapshot.capabilities,snapshot.policy)
+        app.actuator=None  # No pending device operations in this synthetic meter scenario.
         app.policy=replace(snapshot.policy,control_enabled=True)
         app.ev_valid=app.ess_valid=app.conditional_valid=True
         app.revoked_members=set()

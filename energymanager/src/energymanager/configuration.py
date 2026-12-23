@@ -130,6 +130,7 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         generation=lambda: application.revision,
         clock=application.now,
         ev_guard=application.ev_command_usable,
+        start_guard=application.ev_start_covered,
         connection_epoch=lambda: (ha.subscription.epoch if ha.subscription.ready else None) if ha.subscribed else 0,
         on_write=lambda body: store.event("actuator_service", body),
         charger=GoEReadings(data.get("actuators", {}), data.get("ev_diagnostics", {}), p.measurement_max_age_seconds),
