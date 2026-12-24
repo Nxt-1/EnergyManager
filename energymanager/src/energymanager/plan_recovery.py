@@ -155,6 +155,8 @@ class PlanRecovery:
             return False
         try:
             source = self.source or self.load()
+            if "excluded_ev" in (source.execution or {}).get("capture", {}):
+                raise ValueError("EV fault exclusion requires a fresh calculation after recovery")
             self.source = source
             assert self.plan is not None
             context = self.plan["execution_context"]
@@ -176,7 +178,7 @@ class PlanRecovery:
             current_appliance = app.appliance_runs.context()
             previous_appliance = source.appliance
             # An elapsed/manual cycle cannot inherit the timing of a queued or unrelated run.
-            for key in ("id", "revision", "program", "started_at", "recording_ids"):
+            for key in ("id", "revision", "program", "started_at", "recording_ids", "excluded_run"):
                 if (current_appliance or {}).get(key) != (previous_appliance or {}).get(key):
                     raise ValueError("Dishwasher execution or profile changed; a new shared plan is required")
             if self.plan.get("grants"):

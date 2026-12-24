@@ -50,6 +50,34 @@ Capture the effective budget for each request from the active [configuration](IN
 
 Carry the request identity, effective budget, original absolute cutoff, generation and input epoch through worker messages, archive and activation. Measure elapsed budget on a monotonic clock, separately from physical instants. Reject mismatched or stale replies. Keep the [verified incumbent](OPTIMIZATION_MODEL.md#joint-search-contract) available for return, including a qualifying seed. When optional work would exhaust finalization time, stop it and return that candidate while still eligible. Reserve time for transfer, publication checks, archive acknowledgement, final admission and activation authorization. An internal cutoff cannot demote an otherwise eligible candidate to diagnostics. An actual request overrun cannot be extended by a new stage.
 
+### Appliance fault isolation
+
+An [EV delivery fault](EV.md#charging-supervision-and-incident-recovery) or a
+[managed dishwasher request requiring attention](APPLIANCES.md#guarded-bosch-execution)
+supersedes the current calculation. Withdraw the affected work and any grant
+that depends on it. Recalculate for the other devices with ordinary limits,
+admission and measured grid protection. Preserve the incident, original
+requirements and device readings. Invalid shared inputs, uncertain measured
+demand and inadequate headroom still block unsafe work. ESS command retries
+remain independent of these two fault states.
+
+While EV delivery is blocked, retain the actual observation and charger evidence
+in the snapshot. Use the independent planning path for unavailable EV stock.
+Omit prior charging instructions and EV stock evidence from scheduling. Place
+charging goals on hold and prohibit charging commands, delivery credit and
+EV grants. Pending charger acknowledgements and phase changes cannot invalidate
+this independent plan. A change in the fault state invalidates its scope.
+A guarded verification trial or acknowledgement requires fresh planning before
+EV control resumes. A failed trial restores the exclusion.
+
+Keep the dishwasher request and its reason for attention. Clear its placement
+and exclude it from start selection. With fresh feedback and measured standby,
+use the [ordinary household correction](FORECASTING.md#near-term-planning-correction)
+for separately metered demand above standby while operation is uncertain.
+Require a meter reading or confirmed idle. Drop the extra correction at idle.
+Reconcile an observed running cycle under the existing profile and timing rules.
+Never automatically retry an ambiguous start.
+
 ## Route selection
 
 Apply one request, deadline and joint household model across ordinary planning, [manual completion and advisory](EV.md#unreliable-feedback-and-bounded-manual-recovery), [appliance alternatives](APPLIANCES.md#guarded-bosch-execution) and [peak review](ECONOMICS.md#collective-certification). Every route uses the normal forecast, shared physical replay, one ESS inventory, the same service and preference rules, and the original permission checks. Record any hypothetical change separately. No historical or synthetic input format selects different policy.

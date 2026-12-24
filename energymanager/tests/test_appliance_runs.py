@@ -247,9 +247,19 @@ async def test_ambiguous_service_failure_cannot_replay_and_fresh_revision_is_che
     app.ha.service=fail
     await managed.execute()
     assert managed.run["phase"]=="attention" and len(app.ha.calls)==1
+    assert managed.run["plan_id"] is None and managed.run["deadline"]
+    assert app.requests[-1] == "dishwasher_fault"
+    app.ha.set("operation", "error")
+    app.ha.rows["sensor.synthetic_refoss"]["state"] = "735"
     for _ in range(3):
         await app.appliance_profiles.bosch.poll()
-    assert len(app.ha.calls)==1
+    assert len(app.ha.calls)==1 and app.requests.count("dishwasher_fault") == 1
+    context = managed.context()
+    assert context["id"] is None and context["excluded_run"] == managed.run["id"]
+    assert context["measured_w"] == 735 and context["idle_w"] == 5
+    app.appliance_profiles.bosch.readings["meter"]["power_w"] = None
+    with pytest.raises(ValueError, match="measured dishwasher demand"):
+        managed.context()
 
 
 async def test_peak_choice_is_explicit_and_scoped_to_the_displayed_run_proposal(managed):
@@ -279,16 +289,24 @@ async def test_standby_is_counted_once_and_missing_measurements_do_not_establish
     assert background.matched(replace(app.observation,at=app.now())) is None
 
 
-async def test_unprofiled_panel_run_plans_ev_and_storage_and_keeps_recording(managed):
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_panel_or_interrupted_run_keeps_ev_and_storage_schedulable(managed, interrupted):
     import asyncio
     from energymanager.domain import Goal
     from test_first_slice import week
 
     app = managed.app
     bosch = app.appliance_profiles.bosch
+    if interrupted:
+        await ready(managed)
     await tick(bosch, 35, program=INTENSIVE, power=1517)
     identity = bosch.capture
-    assert managed.view()["unprofiled_running"] and managed.manual["program"] == INTENSIVE
+    assert managed.view()["unprofiled_running"]
+    if interrupted:
+        await tick(bosch, 40, "error", INTENSIVE, power=1517)
+        assert managed.run["phase"] == "attention" and app.requests[-1] == "dishwasher_fault"
+    else:
+        assert managed.manual["program"] == INTENSIVE
     at = app.now()
     base = tiny(planning_budget_seconds=4)
     shift = at - base.observation.at
@@ -305,13 +323,18 @@ async def test_unprofiled_panel_run_plans_ev_and_storage_and_keeps_recording(man
     assert accepted["flows"]["ess_energy"]
     assert accepted["intervals"][0]["house_kw"] == pytest.approx(.405)
     assert accepted["intervals"][0]["dishwasher_kw"] == 0
+    if interrupted:
+        await tick(bosch, 45, program=INTENSIVE)
+        assert managed.run["phase"] == "running" and not app.ha.calls
+        return
     await tick(bosch, 40, program=INTENSIVE)
     await tick(bosch, 45, "finished", INTENSIVE, power=5)
     assert bosch.profiles.members("dishwasher/" + INTENSIVE) == [identity]
     assert not managed.view()["unprofiled_running"] and app.ha.calls == []
 
 
-async def test_unprofiled_measured_load_corrects_only_the_running_cycle(managed):
+@pytest.mark.parametrize("attention", [False, True])
+async def test_measured_load_correction_is_scoped_to_the_appliance_run(managed, attention):
     from energymanager.domain import json_data
     from energymanager.forecast_service import InstallationForecast
     from energymanager.service import Application
@@ -324,6 +347,9 @@ async def test_unprofiled_measured_load_corrects_only_the_running_cycle(managed)
     await tick(bosch, 35, program=INTENSIVE, power=1517)
     assert managed.run["phase"] == "running" and managed.run["estimated_finish"] is None
     assert managed.context()["unprofiled_program"] == INTENSIVE
+    if attention:
+        await tick(bosch, 40, "error", INTENSIVE, power=1517)
+        assert managed.context()["excluded_run"] == managed.run["id"]
     start = fake.now()
     base = tiny(hours=1)
     shift = start - base.observation.at
@@ -354,7 +380,7 @@ async def test_unprofiled_measured_load_corrects_only_the_running_cycle(managed)
     assert house.periods[0].value == pytest.approx(2.917)
     assert house.periods[-1].value == pytest.approx(.405)
     # Finish before another forecast read. The separate 1 kW household correction survives.
-    await tick(bosch, 936, "finished", INTENSIVE, power=5)
+    await tick(bosch, 941 if attention else 936, "finished", INTENSIVE, power=5)
     assert app.build_snapshot().intervals[0].house_kw == pytest.approx(1.4)
     assert not managed.view()["unprofiled_running"] and not fake.ha.calls
 

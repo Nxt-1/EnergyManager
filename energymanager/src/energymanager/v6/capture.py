@@ -1,6 +1,7 @@
 """Translate one frozen installation snapshot to the worker contract."""
 
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timedelta
 from math import isfinite
 from typing import Any, TYPE_CHECKING
@@ -14,7 +15,8 @@ from .delivery import PowerSpan
 from .request import Request, Reading, Series, Period, Appliance, UNITS
 
 
-def measurements(s: Snapshot, epoch: str, live: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+def measurements(s: Snapshot, epoch: str, live: dict[str, Any] | None = None,
+                 *, include_ev_stock: bool = True) -> list[dict[str, Any]]:
     o = s.observation
     fields = {
         "ess_kwh": "ess_soc",
@@ -22,7 +24,7 @@ def measurements(s: Snapshot, epoch: str, live: dict[str, Any] | None = None) ->
         "quarter_import_kwh": "quarter_import_kwh",
         "ev_power_kw": "ev_kw",
     }
-    if o.ev_state_known:
+    if include_ev_stock and o.ev_state_known:
         fields["ev_kwh"] = "ev_soc"
     rows = []
     for field, key in fields.items():
@@ -106,7 +108,11 @@ def capture(s: Snapshot, identity: str, started: float) -> Request:
     execution = s.execution or {}
     meta = execution.get("capture", {})
     epoch = meta.get("epoch", "offline")
-    rows = meta.get("readings") or measurements(s, epoch)
+    rows = meta.get("readings") or measurements(s, epoch, include_ev_stock="excluded_ev" not in meta)
+    if "excluded_ev" in meta:
+        # Use the existing independent planning path. The installation snapshot retains
+        # the real stock, manual reference and meter history for recovery and audit.
+        o = replace(o, ev_state_known=False, ev_progress=None)
     readings = tuple(
         Reading(**{**row, **{k: instant(row[k]) for k in ("sampled", "received", "valid_until")}})
         for row in rows
@@ -213,8 +219,6 @@ def capture(s: Snapshot, identity: str, started: float) -> Request:
         # The opening is already elapsed before a queued command can be sent.
         # Keep the original readiness in the snapshot and bind the ASAP request
         # to its first future original opportunity, including goal/charger cuts.
-        from dataclasses import replace
-
         first = req.opportunities[1]
         req = replace(
             req,

@@ -104,6 +104,8 @@ Use the profile mean finish for the deadline and fit the entire recorded tail in
 
 ## Guarded Bosch execution
 
+An unconfirmed start that reaches attention, an ambiguous service failure or an interrupted managed cycle triggers [independent household planning](PLANNING.md#appliance-fault-isolation). Retain the request for inspection and reconciliation.
+
 An eligible Ready handoff persists selected program, latest finish and approved scope. It allows the scheduler to choose a start from handoff onward. Deadline entry has no committed default. The start may move while waiting. Opening the door preserves readiness and blocks starting. Resume eligibility after closing and restored permissions. Panel/app changes use the newly selected program against the existing deadline, without rewriting the appliance choice. Explicit cancel remains available. A running cycle is fixed and uninterrupted.
 
 With no usable profile, offer Start now and record under the same authority instead of fabricating a duration or using another program's data. Do not treat this as an automatically schedulable curve.

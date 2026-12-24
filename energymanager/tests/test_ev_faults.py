@@ -105,6 +105,7 @@ async def test_fault_timestamp_one_persisted_reboot_and_verified_charging(tmp_pa
     advance(app, clock, 1)
     await manager.step()
     assert manager.current["status"] == "verifying" and not app.actuator.delivery_fault
+    assert app.planning_activity["reason"] == "ev_recovery_trial"
     await app.actuator.apply(advance(app, clock, 1), app.revision, app.observation)
     advance(app, clock, 1, power=1.2)
     await manager.step()
@@ -134,6 +135,7 @@ async def test_failed_retry_stops_and_notifies_once_with_retryable_delivery(tmp_
     await app.actuator.apply(advance(app, clock, 1), app.revision, app.observation)
     await app.actuator.apply(advance(app, clock, 90), app.revision, app.observation)
     assert manager.current["status"] == "unresolved" and app.actuator.delivery_fault
+    assert app.planning_activity["reason"] == "ev_fault"
     ha.fail_notify = True
     await manager.step()
     assert manager.current["notification"] == "retrying"

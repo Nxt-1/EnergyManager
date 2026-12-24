@@ -1,3 +1,9 @@
+## 6.1.22 - Keep scheduling during an appliance fault
+
+- An EV charging fault triggers a fresh household schedule without EV charging. Charging goals stay visible and on hold. Changing charger stop confirmations can no longer invalidate that independent schedule.
+- If the dishwasher needs attention after an uncertain start or interrupted cycle, EnergyManager replans for the other devices without sending another start. Measured demand and grid limits still apply.
+- No settings changes are required.
+
 ## 6.1.21 - Automatic solar surplus charging
 
 - With control enabled and a valid plan, the ESS can absorb unexpected AC solar surplus while scheduled to supply, idle or charge. This works automatically without a new setting.

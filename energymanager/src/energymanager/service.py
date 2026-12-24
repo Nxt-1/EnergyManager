@@ -269,7 +269,8 @@ class Application:
             if kind in ("goal_cancelled", "manual_goal_scope_changed", "goals_archived"):
                 self.revoked_members.add("ev")
                 self.grant_revision = self.revision + 1
-            elif kind in ("dishwasher_cancelled", "dishwasher_execution_ended", "dishwasher_completion_observed"):
+            elif kind in ("dishwasher_cancelled", "dishwasher_execution_ended", "dishwasher_completion_observed",
+                          "dishwasher_fault"):
                 self.revoked_members.add("appliance/" + (plan.get("appliance") or {}).get("id", ""))
                 self.grant_revision = self.revision + 1
         self.revision += 1
@@ -322,6 +323,10 @@ class Application:
             return False
         self.saved_reserve_used_at = stamp
         return True
+
+    @property
+    def ev_faulted(self) -> bool:
+        return isinstance(self.actuator, GuardedActuator) and self.actuator.delivery_fault
 
     def build_snapshot(self) -> Snapshot:
         if self.configuration_error:
@@ -381,7 +386,11 @@ class Application:
             reserve_state.observe(at, self.observation.ess_kwh, prepared.capabilities)
             self.save_ess_reserve()
         reserve = reserve_state.snapshot(at, self.observation.ess_kwh, prepared.capabilities.ess_automatic_kwh)
-        frozen=freeze_execution(prepared,None,charger,carry_ev_acknowledgements=True)
+        # Archive actual charger evidence separately while its changing acknowledgement
+        # clocks cannot authorize any part of this household schedule.
+        isolated = self.ev_faulted
+        planning_charger = {"phase": self.observation.ev_phases} if isolated else charger
+        frozen = freeze_execution(prepared, None, planning_charger, carry_ev_acknowledgements=True)
         reference=capture_required_work(frozen,self.required_work_reference)
         self.save_required_work(reference)
         epoch=str(ha.subscription.epoch) if ha else "offline"
@@ -394,13 +403,17 @@ class Application:
                 if right>left:
                     expected.append(dict(start=left,end=right,ev=prior["flows"]["ev_kw"][i] if self.ev_valid else 0.,
                         ess=prior["flows"]["ess_kw"][i] if self.ess_valid else 0.))
-        meta=dict(epoch=epoch,version=6,application=True,native_digest=native_digest,readings=measurements(frozen,epoch,ha.inputs.readings if ha else None),
+        readings = measurements(frozen, epoch, ha.inputs.readings if ha else None, include_ev_stock=not isolated)
+        meta=dict(epoch=epoch,version=6,application=True,native_digest=native_digest,readings=readings,
             measured_ac=json_data([x for x in self.controller.ess_delivery.samples if x.end<=at]),
             previous_execution=prior.get("execution_id"),
             prior_end=prior["intervals"][-1]["end"] if prior.get("intervals") else None,
             prior_commands=prior.get("commands",[]) if self.ev_valid and prior.get("revision")==self.revision else [],
             prior_run=prior.get("appliance") if prior.get("revision")==self.revision else None,
             previous=prior.get("id"),expected=json_data(expected),answer=self.store.get("v6.answer"))
+        if isolated:
+            meta["excluded_ev"] = {"charger": charger, "reason": "EV charging fault"}
+            meta["prior_commands"] = []
         wash = self.appliance_profiles.wash
         if wash:
             demand = wash.forecast(at, ZoneInfo(prepared.policy.timezone))
@@ -561,7 +574,7 @@ class Application:
 
     def planning_evidence(self) -> ReplanningEvidence:
         """Select evidence at capture time too, since a cycle can finish between forecast reads."""
-        run = self.appliance_runs.unprofiled_run()
+        run = self.appliance_runs.correction_run()
         if not run or not isinstance(self.forecast, InstallationForecast) or not self.forecast.background.meter:
             self.run_correction = None
             return self.replanning
@@ -927,7 +940,7 @@ class Application:
             self.appliance_runs.accepted(result)
             if self.demo:
                 self.demo_plant.snapshot = effective
-            self.ev_valid = self.observation.connected and self.observation.ev_state_known
+            self.ev_valid = not self.ev_faulted and self.observation.connected and self.observation.ev_state_known
             self.ess_valid = True
             self.conditional_valid = True
             self.grant_revision = None
@@ -966,7 +979,10 @@ class Application:
             if any(run.get(k)!=actual.get(k) for k in ("id","revision","started_at")) or actual.get("phase") not in ("queued","running"):
                 errors.append("Appliance commitment changed")
         state=snapshot.execution["charger"]
-        if isinstance(self.actuator,GuardedActuator) and self.actuator.goe_control:
+        isolated = "excluded_ev" in captured
+        if isolated != self.ev_faulted:
+            errors.append("EV fault state changed")
+        if not isolated and isinstance(self.actuator,GuardedActuator) and self.actuator.goe_control:
             state=self.actuator.goe_control.planning_state(at,self.observation)
             before=snapshot.execution["charger"]
             if before.get("connection_epoch") != state.get("connection_epoch"):
@@ -985,7 +1001,9 @@ class Application:
 
     def admission_current(self, snapshot: Snapshot, input_epoch: int | None) -> bool:
         ha = self.live_ha
+        captured = (snapshot.execution or {}).get("capture", {})
         return (not self.shutdown and self.revision == snapshot.revision
+                and ("excluded_ev" in captured) == self.ev_faulted
                 and (ha is None or (ha.subscription.ready and ha.subscription.epoch == input_epoch
                                    and self.observation.quality == "measured")))
 
@@ -1256,6 +1274,13 @@ class Application:
         issues = self.store.get("issues", {})
         for goal in plan["goals"]:
             key = f"{goal['id']}:{goal['revision']}"
+            if "excluded_ev" in (plan.get("execution") or {}).get("capture", {}):
+                issues[key] = {
+                    "goal_id": goal["id"], "revision": goal["revision"], "state": "reconciliation_required",
+                    "progress_cause": "ev_fault", "shortfall_kwh": None, "proposed_peak_kw": None,
+                    "text": "EV fault. This goal is on hold until charging can resume.",
+                }
+                continue
             if goal.get("status") == "reference_required":
                 continue  # Scope-limited future results are not separate source incidents.
             if goal["shortfall_kwh"] is None:
@@ -1774,7 +1799,7 @@ class Application:
             conditional = conditional and bool(plan.get("grants"))
             if pending.get("withdrawn") or self.decision_basis()!=pending["basis"]:
                 return False, self.ess_valid, conditional
-        return self.ev_valid,self.ess_valid,conditional
+        return self.ev_valid and not self.ev_faulted, self.ess_valid, conditional
 
     def start_permitted(self,run:dict[str,Any],at:datetime)->bool:
         plan=self.accepted or {}

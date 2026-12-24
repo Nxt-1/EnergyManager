@@ -80,6 +80,17 @@ class EVFaults:
                         "observation": json_data(observation)}
         self.next_notification = None
         self.save()
+        self.exclude_from_plan()
+
+    def exclude_from_plan(self) -> None:
+        # Keep the generation of the protective OFF currently being dispatched.
+        # Replace the calculation by request ID and revoke only EV work.
+        self.app.ev_valid = False
+        self.app.revoked_members.add("ev")
+        self.app.ev_phase_request = None
+        self.app.plan_recovery.cancel("EV fault requires a fresh household schedule")
+        self.app.request_plan("ev_fault", restart=True)
+        self.app.control_changed.set()
 
     def fresh(self) -> bool:
         o = self.app.observation
@@ -95,9 +106,12 @@ class EVFaults:
 
     def unresolved(self, reason: str) -> None:
         assert self.current is not None
+        trial_failed = self.current["status"] == "verifying"
         self.actuator.delivery_fault = True
         self.current.update(status="unresolved", reason=reason)
         self.save()
+        if trial_failed:
+            self.exclude_from_plan()
 
     async def loop(self) -> None:
         while not self.app.shutdown:
@@ -188,6 +202,8 @@ class EVFaults:
                     self.actuator.goe_control.reset()
                 self.power_since = None
                 self.save()
+                self.app.request_plan("ev_recovery_trial", restart=True)
+                self.app.control_changed.set()
             elif at >= attempted + timedelta(seconds=180):
                 self.unresolved("Fresh connected charger inputs did not return after reboot")
         elif incident["status"] == "verifying":

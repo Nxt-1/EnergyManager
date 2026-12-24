@@ -283,6 +283,13 @@ def admit(
         errors.append("Expired forecast, observation or coverage")
     old = s.observation
     frozen = (s.execution or {}).get("charger", {})
+    isolated = "excluded_ev" in (s.execution or {}).get("capture", {})
+    if isolated:
+        if (any(c["amps"] for c in result["commands"])
+                or any(any(result["flows"][key]) for key in ("ev_kw", "amps_one", "amps_three"))
+                or any("ev" in grant["members"] for grant in result["grants"])):
+            errors.append("EV work during charging fault")
+        charger = None
     if charger is not None and "connection_epoch" in frozen and (
         charger.get("connection_epoch") != frozen["connection_epoch"]
         or (any(frozen.get(k) != charger.get(k) for k in ("allowed", "allowed_since", "stopped_since"))
@@ -290,7 +297,7 @@ def admit(
         and not (acknowledged(frozen, charger, at) and remaining_waveform(s, result, o, at, charger))
     ):
         errors.append("Changed charger confirmation")
-    phase_ok = o.ev_phases == old.ev_phases or (
+    phase_ok = isolated or o.ev_phases == old.ev_phases or (
         charger is not None and "phase" in (frozen.get("pending") or {})
         and acknowledged(frozen, charger, at) and remaining_waveform(s, result, o, at, charger))
     if o.connected != old.connected or o.ev_state_known != old.ev_state_known or not phase_ok:
