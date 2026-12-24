@@ -12,6 +12,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
+**[EV protective stop confirmation](specifications/EV.md#charging-supervision-and-incident-recovery) · 6.1.19.** Local EV architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements B directly at the user's request. Isolated `codex/ev-stop-confirmation` from 107154d. Verify fault stop and acknowledgement handling, then release straight to main. No metering or scheduling changes. See `checkpoints/ev-stop-confirmation.md`.
+
 **Washer forecast and appliance uncertainty** (local `01a29a18-924f-7f73-8de5-2a6469d16d86`, combined architecture and implementation by user request). Isolated `codex/washer-reserve` from `b1afc043`. 6.1.18 adds [passive wash forecasts](specifications/APPLIANCES.md#washer-demand-and-reserve) and generic capacity headroom. Recalculation timing and dishwasher control are unchanged. Direct main release after [solver review](VERIFICATION.md#washer-forecast-and-quarter-reserve). Track CI, publication and image verification separately. See `checkpoints/washer-reserve.md`.
 
 **[ESS recovery](specifications/ESS.md#reserve-recovery-and-refill) · 6.1.16.** Local chat `01a29cd0-daba-7782-85cf-9638112e0ba8` owns the 2 pp default on `codex/ess-recovery-default` in `runs/ess-default-6116/integration`. Published. Independent verification of GHCR version and linux/amd64 provenance remains with the release owner. See `checkpoints/ess-recovery-hysteresis.md`. No installation.

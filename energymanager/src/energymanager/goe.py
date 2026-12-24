@@ -56,9 +56,10 @@ class GoEReadings:
             raise ValueError("Check the go-e charging allowed readback")
         return state in ("on", "true")
 
-    def stopped(self) -> bool:
+    def stopped(self, *, allow_no_car: bool = False) -> bool:
+        car = self.code("ev_status")
         return (self.code("force") == 1 and not self.allowed() and self.code("charger_status") == 4
-                and self.code("ev_status") in (3, 4))
+                and (car in (3, 4) or allow_no_car and car == 1))
 
     def number(self, key: str) -> float:
         row = self.rows.get(key, {})
@@ -413,33 +414,54 @@ class GoEControl:
                      or self.waiting_since or self.stopping_since or command.at)
             a.on_delivery_fault(command, observation, since)
 
-    async def stop(self, command: Command) -> None:
+    def reconcile_force(self) -> None:
+        r = self.readings
+        pending = self.pending.get("force")
+        if (pending and r.code("force") == pending[0] and r.allowed() == (pending[0] == 2)
+                and all(r.confirmed_after(key, pending[1]) for key in ("force", "charge_allowed"))):
+            self.pending.pop("force")
+            self.uncertain.discard("force")
+
+    async def stop(self, command: Command, observation: Observation) -> None:
         self.no_power_since = None
+        r = self.readings
+        pending = self.pending.get("force")
+        if (r.issue(command.at) is None and not r.error()
+                and -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age
+                and observation.quality == "measured" and abs(observation.ev_power_kw) < .1
+                and r.stopped(allow_no_car=not observation.connected)):
+            # A stopped frame cannot cancel a submitted start. A real OFF still needs both receipts.
+            self.reconcile_force()
+            if "force" not in self.pending:
+                self.stop_sent = None
+                return
         # A stop must still be attempted when the readbacks themselves are unavailable.
         if self.stop_sent is None or (command.at - self.stop_sent).total_seconds() >= 10:
             self.lose_evidence()
             sent = self.actuator.clock() if self.actuator.clock else command.at
+            # A protective retry must not move the acknowledgement boundary past a delayed response.
+            request = pending if pending and pending[0] == 1 else (1, sent)
             from .control import StaleDispatch
 
             try:
                 await self.actuator.write("select", "select_option", "force", "option", "1")
             except StaleDispatch:
                 if self.actuator.write_dispatched:
-                    self.pending["force"] = 1, sent
+                    self.pending["force"] = request
                 raise
             except (OSError, RuntimeError):
-                self.pending["force"] = 1, sent
+                self.pending["force"] = request
                 self.uncertain.add("force")
                 raise
             self.stop_sent = sent
-            self.pending["force"] = 1, sent
+            self.pending["force"] = request
             self.start_requested_at = None
 
     async def fail(self, command: Command, observation: Observation, reason: str, *, reboot: bool = False) -> None:
         try:
             self.fault(command, observation, reason, reboot=reboot)
         finally:
-            await self.stop(command)  # Failed evidence storage must not prevent the stop attempt.
+            await self.stop(command, observation)  # Failed evidence storage must not prevent the stop attempt.
 
     async def confirm(self, key: str, value: int, command: Command, observation: Observation) -> bool:
         r, a = self.readings, self.actuator
@@ -513,7 +535,7 @@ class GoEControl:
             command = replace(command, at=max(command.at, a.clock()))
         if a.delivery_fault:
             self.status = "EV fault; stopped"
-            await self.stop(command)
+            await self.stop(command, observation)
             return
         if observation.connected and (error := r.vehicle.fault(command.at)):
             await self.fail(command, observation, error)
@@ -525,7 +547,7 @@ class GoEControl:
             self.lose_evidence()
             a.charging_since = None
             self.status = issue
-            await self.stop(command)
+            await self.stop(command, observation)
             if (command.current_a or command.prepare_phase) and observation.connected:
                 self.unhealthy_since = self.unhealthy_since or command.at
                 if (command.at - self.unhealthy_since).total_seconds() >= 30:
@@ -536,14 +558,8 @@ class GoEControl:
             await self.fail(command, observation, error + "; inspect before restart")
             return
         # Stop evidence belongs to continuous observations, not a plan/target identity.
+        self.reconcile_force()
         pending_force = self.pending.get("force")
-        matched = bool(pending_force and r.code("force") == pending_force[0]
-                       and r.allowed() == (pending_force[0] == 2)
-                       and all(r.confirmed_after(key, pending_force[1]) for key in ("force", "charge_allowed")))
-        if matched:
-            self.pending.pop("force")
-            self.uncertain.discard("force")
-            pending_force = None
         stopped = not pending_force and r.code("force") == 1 and abs(observation.ev_power_kw) < .1
         fresh_power = -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age
         contiguous = (self.stop_observed_at is not None

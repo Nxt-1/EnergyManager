@@ -743,6 +743,121 @@ async def test_stopped_plan_cancels_a_pending_current_write_without_a_future_sta
     assert not f.actuator.delivery_fault
 
 
+async def test_acknowledgement_after_stationary_fault_does_not_create_another_incident(tmp_path):
+    from test_ev_faults import installation
+
+    app, ha, manager, clock = installation(tmp_path)
+    f = ChargerFixture()
+    app.actuator.charger = f.readings
+    control = app.actuator.goe_control = GoEControl(app.actuator, f.readings)
+    for entity in (f.actuators["force"], f.diagnostics["charge_allowed"]):
+        f.rows[entity].update(last_updated=f.at, state_received_at=f.at)
+
+    async def sample(seconds):
+        f.refresh(seconds)
+        clock[0] = f.at
+        app.observation = replace(app.observation, at=f.at)
+        command = Command(app.revision, None, f.at, 0, 0, 1, 0, 0, "SYNTHETIC", required_stop=True)
+        await app.actuator.apply_ev(command, app.revision, app.observation)
+        return command
+
+    command = await sample(1)
+    control.fault(command, app.observation, "SYNTHETIC earlier vehicle fault")
+    await manager.step()
+    assert manager.current["status"] == "unresolved"
+    for seconds in (1, 11, 11, 9):
+        await sample(seconds)
+    manager.acknowledge(manager.current["id"])
+    await asyncio.gather(*app.protective_tasks)
+    for seconds in (1, 21, 12):
+        await sample(seconds)
+    assert manager.current["status"] == "acknowledged"
+    assert not app.actuator.delivery_fault and "force" not in control.pending
+    assert not [call for call in ha.calls if call[0] == "select"]
+    app.store.close()
+
+
+async def test_fault_stop_after_unplug_reacts_to_neutral_then_leaves_confirmed_stop_alone():
+    f = ChargerFixture()
+    f.actuator.delivery_fault = True
+    f.auto_model = False
+    f.set("ev_status", 1)
+    f.refresh()
+    await f.tick(amps=0, connected=False)
+    assert not f.actuator.goe_control.pending
+    f.set("force", 0)
+    f.set("charge_allowed", "on")
+    f.set("charger_status", 15)
+    f.refresh(1)
+    await f.tick(amps=0, connected=False)
+    assert f.actuator.goe_control.pending["force"] == (1, f.at)
+    f.set("charge_allowed", "off")
+    f.set("charger_status", 4)
+    await f.advance(35, amps=0, connected=False)
+    assert not f.actuator.goe_control.pending and f.actuator.zero_since is None
+    assert [c[2]["option"] for c in f.calls if c[2]["entity_id"] == f.actuators["force"]] == ["1"]
+
+
+@pytest.mark.parametrize("cause", ["stale", "permission", "power", "pending_start"])
+async def test_fault_stop_requires_consistent_evidence(cause):
+    f = ChargerFixture()
+    f.actuator.delivery_fault = True
+    if cause == "permission":
+        f.set("charge_allowed", "on")
+    if cause == "pending_start":
+        f.actuator.goe_control.pending["force"] = 2, f.at
+    f.refresh(31, heartbeat=cause != "stale")
+    await f.tick(amps=0, power=.1 if cause == "power" else 0)
+    assert f.actuator.goe_control.pending["force"] == (1, f.at)
+    assert f.calls[-1][2] == {"entity_id": f.actuators["force"], "option": "1"}
+
+
+async def test_fault_stop_accepts_delayed_confirmation_without_moving_first_request():
+    f = ChargerFixture()
+    await f.start()
+    f.calls.clear()
+    f.actuator.delivery_fault = True
+    f.ignore.add(f.actuators["force"])
+    await f.tick(amps=0, power=1.38)
+    control = f.actuator.goe_control
+    first = control.pending["force"]
+    f.refresh(11)
+    await f.tick(amps=0, power=1.38)
+    assert len([c for c in f.calls if c[2]["entity_id"] == f.actuators["force"]]) == 2
+    assert control.pending["force"] == first
+    f.set("force", 1)
+    f.set("charge_allowed", "off")
+    f.set("charger_status", 4)
+    f.set("ev_status", 3)
+    for entity in (f.actuators["force"], f.diagnostics["charge_allowed"]):
+        f.rows[entity]["last_updated"] = first[1] + timedelta(seconds=3)
+    f.refresh(1)
+    await f.tick(amps=0)
+    assert "force" not in control.pending
+    f.calls.clear()
+    await f.advance(35, amps=0)
+    assert not [c for c in f.calls if c[2]["entity_id"] == f.actuators["force"]]
+
+
+@pytest.mark.parametrize("old", ["force", "charge_allowed"])
+async def test_fault_reset_preserves_genuine_stop_with_missing_confirmation(old):
+    f = ChargerFixture()
+    await f.start()
+    f.actuator.delivery_fault = True
+    f.rows[(f.actuators | f.diagnostics)[old]]["last_updated"] = f.at
+    await f.tick(amps=0, power=1.38)
+    control = f.actuator.goe_control
+    pending = control.pending["force"]
+    f.refresh(11)
+    await f.tick(amps=0)
+    f.actuator.delivery_fault = False
+    control.reset()
+    assert control.pending["force"] == pending
+    f.refresh(19)
+    await f.tick(amps=0)
+    assert f.incidents == ["go-e force command was not confirmed within 30 seconds"]
+
+
 async def test_incident_storage_failure_cannot_prevent_fault_stop():
     f = ChargerFixture()
     f.set("charger_error", 13)

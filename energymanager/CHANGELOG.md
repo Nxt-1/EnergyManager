@@ -1,3 +1,8 @@
+## 6.1.19 - EV fault acknowledgement
+
+- When the go-e has confirmed a stop, EnergyManager stops sending the same command during an EV fault. Acknowledging the incident no longer starts another fault cycle from those duplicate requests.
+- Protective retries keep the original request time so delayed stop confirmations still count.
+
 ## 6.1.18 - Washing machine capacity reserve
 
 - After a recorded wash starts, the planner uses the selected program’s history to forecast consumption and keep extra capacity available for peaks. As the wash progresses, normal planning cycles can release spare capacity.
