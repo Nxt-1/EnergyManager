@@ -17,6 +17,7 @@ from .goe import GoEReadings, GoEControl
 from .execution import requested_mode
 from .ess_delivery import EssDelivery
 from .ess_reserve import EssReserve
+from .ess_surplus import surplus_charge_kw
 
 
 def required_ev_open(plan:dict[str,Any],o:Observation,at:datetime)->bool:
@@ -307,6 +308,8 @@ class FastControl:
                     ess = min(allowance_kw, max(0., desired_ess) + export_request, available_discharge)
             else:
                 surplus = max(0., -net_house - max(ev, o.ev_power_kw if self.ev_enabled else 0.))
+                if direct and direct.solar_surplus_kw is not None:
+                    surplus = min(surplus, max(0., direct.solar_surplus_kw))
                 grid_kw = f["grid_store"][position]
                 recovery = (plan.get("execution") or {}).get("ess_reserve_recovery")
                 if recovery and f["ess_energy"][position] < c.ess_automatic_kwh:
@@ -324,8 +327,10 @@ class FastControl:
                     p1_limit = min(c.grid_connection_kw, max(0., (limit * .25 - projection.prefix_kwh) / remaining_h))
                     extra = min(headroom, p1_limit) - direct.import_kw
                     room = max(0., already_importing + (extra if direct.response_confirmed else min(0., extra)))
+                # Keep the planned input available independently. Only the solar
+                # exception below may increase its rate, without adding grid power.
                 ess = -min(
-                    allowance_kw, c.ac_charge_kw, surplus + min(grid_kw, room),
+                    allowance_kw, c.ac_charge_kw, -planned_ess, surplus + min(grid_kw, room),
                     max(0., c.ess_capacity_kwh - o.ess_kwh) / c.ac_charge_efficiency / period_h,
                     max(0., c.battery_charge_kw - min(o.pv_dc_kw, c.dc_charge_kw) * c.dc_efficiency)
                     / c.ac_charge_efficiency,
@@ -397,6 +402,11 @@ class FastControl:
         if ess > 0:
             residual_demand = max(0., net_house + (o.ev_power_kw if self.ev_enabled else 0.))
             ess = min(ess, residual_demand + export_request)
+        ordinary_ess = ess
+        if (plan and position is not None and ess_valid and forecast_fresh and not emergency
+                and ess <= 0 and not planned_export):
+            solar = surplus_charge_kw(c, p, o, at, plan, position, planned_ev, charger, direct)
+            ess = min(ess, -solar)
         if direct:
             peak_ess, target = self.peak.reserve(at, plan, position, limit, baseline, direct, ess,
                                                 o.ev_power_kw if ev_valid else 0., ev, physical_discharge)
@@ -404,6 +414,8 @@ class FastControl:
                 ess = peak_ess
                 emergency = True
             self.peak_evidence.update(protection_target_kw=target, ess_peak_override=peak_ess is not None)
+        if ess < ordinary_ess and not emergency:
+            self.peak_evidence["ess_surplus_kw"] = ordinary_ess - ess
         self.last_ev_kw = ev
         self.last_tick = at
         self.last_import_kw = max(0, net_house + ev - ess)

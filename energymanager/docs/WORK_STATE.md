@@ -12,6 +12,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
+**[Automatic ESS surplus charging](specifications/ESS.md#automatic-solar-surplus-charging) · 6.1.21.** Local architecture and implementation chat `01a2a831-2557-76c0-b46a-4d817997d775` by user request. Isolated `codex/ess-surplus` from 9dc4d10. Verify automatic measured PV capture and existing dispatch safeguards offline, then release directly to main. See `checkpoints/ess-surplus.md`. No installation.
+
 **[EV P1 headroom](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.1.20.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements both A fixes at the user's request. Isolated `codex/ev-p1-headroom` from ee2c5a2. Verify EV capacity independently of battery update order and requested current, then release straight to main. See `checkpoints/ev-p1-headroom.md`.
 
 **[EV protective stop confirmation](specifications/EV.md#charging-supervision-and-incident-recovery) · 6.1.19.** Local EV architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements B directly at the user's request. Isolated `codex/ev-stop-confirmation` from 107154d. On main [ee2c5a2](https://github.com/Nxt-1/EnergyManager/commit/ee2c5a2bbe81208aa50011ad9ad568880e95e7a2). [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/51590076847), publication and image verification pending at last check. No metering or scheduling changes. See `checkpoints/ev-stop-confirmation.md`.

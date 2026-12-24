@@ -103,6 +103,7 @@ class DirectPeak:
     prefix_at: datetime | None = None
     ev_meter_ready: bool = False
     ev_at_meter_kw: float | None = None
+    solar_surplus_kw: float | None = None
 
     @property
     def can_increase_ev(self) -> bool:

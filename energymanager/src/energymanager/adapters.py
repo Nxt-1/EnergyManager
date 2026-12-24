@@ -58,6 +58,7 @@ class HomeAssistantAdapter:
         self.ess_at_meter_kw: float | None = None
         self.ess_at_meter_time: datetime | None = None
         self.ev_at_meter_kw = 0.
+        self.export_sample: tuple[float, float, float] | None = None
 
     async def __aenter__(self) -> HomeAssistantAdapter:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
@@ -155,6 +156,7 @@ class HomeAssistantAdapter:
             self.ess_response = self.p1_sample = None
             self.ess_at_meter_kw = self.ess_at_meter_time = None
             self.ev_at_meter_kw = 0.
+            self.export_sample = None
             return
 
         previous_ess = self.inputs.readings.get("ess_kw")
@@ -165,18 +167,51 @@ class HomeAssistantAdapter:
             if entity in entities or key not in self.inputs.readings
         }
         self.inputs.update(values, at, pushed=True)
+        if "grid_export_kw" in values:
+            # Pair export with the converter and loads seen at that meter update.
+            # A later charging readback alone must never increase the available surplus.
+            if values["grid_export_kw"].get("state_received_at") == at:
+                try:
+                    readings = self.inputs.readings
+                    meter_at = readings["grid_export_kw"].reported_at or at
+                    ess_kw = self.inputs.number("ess_kw", at)
+                    if (readings["ess_kw"].reported_at or at) > meter_at:
+                        # A newer charge cannot already have reduced this export.
+                        ess_kw = max(0., ess_kw)
+                    self.export_sample = (
+                        self.inputs.number("grid_export_kw", at) - ess_kw,
+                        self.inputs.number("ev_kw", at), self.inputs.number("pv_ac_kw", at),
+                    )
+                except (KeyError, ValueError):
+                    self.export_sample = None
+            elif self.inputs.readings["grid_export_kw"].error:
+                self.export_sample = None
         if "ess_kw" in values:
             ess = self.inputs.readings["ess_kw"]
             if ess.error is not None:
                 self.ess_response = None
             elif previous_ess is None or previous_ess.error is not None or ess.value != previous_ess.value:
                 self.ess_response = ess if values["ess_kw"].get("state_received_at") == at else None
-        if "grid_import_kw" in values:
+        # On an exporting connection the import channel can stay at zero
+        # through a charge reduction. A fresh positive P1 export confirms that
+        # zero, never extra import capacity. Keep the same response ordering.
+        export = self.inputs.readings.get("grid_export_kw")
+        confirms_zero = (
+            previous_meter is not None and previous_meter.error is None and previous_meter.value == 0.
+            and export is not None and isinstance(export.value, float) and export.value > 0.
+            and self.export_sample is not None and self.export_sample[0] > 0.
+            and values.get("grid_export_kw", {}).get("state_received_at") == at
+            and (previous_meter.reported_at or previous_meter.received_at) <= (export.reported_at or at) <= at
+        )
+        if "grid_import_kw" in values or confirms_zero:
             meter = self.inputs.readings["grid_import_kw"]
+            new_import = values.get("grid_import_kw", {}).get("state_received_at") == at
             if meter.error is not None:
                 self.p1_sample = None
-            # An attribute-only HA update may validate a cached value but is not a new power sample.
-            elif values["grid_import_kw"].get("state_received_at") == at:
+            # An attribute-only HA update alone is not a new power sample.
+            elif new_import or (confirms_zero and meter.value == 0.):
+                if not new_import and export is not None:
+                    meter = export
                 self.p1_sample = meter
                 # A later EV ramp is not yet included in this import sample.
                 ev = self.inputs.readings.get("ev_kw")
@@ -269,7 +304,20 @@ class HomeAssistantAdapter:
                 confirmed = (confirmed and response is not None and response.received_at > ess_sent_at
                              and (response.reported_at or response.received_at) > ess_sent_at)
         reference = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
+        surplus = None
+        if self.export_sample is not None and not imported:
+            base, ev, pv = self.export_sample
+            try:
+                # The two P1 magnitudes and the device readings arrive independently.
+                surplus = min(
+                    self.inputs.number("grid_export_kw", at) - ess,
+                    base - max(0., self.inputs.number("ev_kw", at) - ev)
+                    - max(0., pv - self.inputs.number("pv_ac_kw", at)),
+                )
+            except (KeyError, ValueError):
+                pass  # Export evidence is optional for independent peak protection.
         return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
+                          solar_surplus_kw=surplus,
                           measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None,
                           ev_meter_ready=ev_meter_ready, ev_at_meter_kw=self.ev_at_meter_kw)
 

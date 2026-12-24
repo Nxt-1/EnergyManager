@@ -18,6 +18,18 @@ Ordinary dispatch follows accepted charge, discharge or idle intent and its sour
 
 For each authorized dispatch window integrate the planned AC power in its direction over actual elapsed hours. Retain its identity, limits, purpose and expiry independently of LP and publication subdivisions. Instantaneous power can vary to meet the intent under device bounds, approved source/destination, remaining window energy and the current quarter budget. Household support is an upper allowance. It may deliver less if demand is absent. Explicit reserve charge and scheduled export for PV headroom have an energy target and time window. Do not make up a deficit by creating unplanned export or grid charge. Material shortfalls can inform later planning.
 
+### Automatic solar surplus charging
+
+With ESS control enabled, a current accepted plan and usable fresh measurements, automatically absorb unexpected AC solar surplus during supply, idle or charge. This exception is independent of ordinary directional allowances. It grants no grid input, discharge, export or peak permission. Keep the scheduled AC charge rate available within its ordinary authority. For any increase use the larger of that authorized charge and the safe solar target, never their sum. Preserve intervals of planned export. Withdraw the exception on lost authority, expired forecast or plan, unreliable inputs, insufficient surplus or peak intervention.
+
+Use measured AC PV less House and nonnegative EV demand. For separate P1 readings require no import and bound surplus by export less signed converter output, both at that export observation and now. A charging readback alone cannot increase this bound. Deduct later EV increases and solar decreases. Keep 30 W of export margin before actuator rounding. Meter and inverter delays can still cause transient exchange.
+
+Give measured, requested, pending and imminent EV demand priority. Reserve appliance increases and suspend around the planned start. Look ahead by the measurement watchdog plus one control period (at least one second). Preserve room for the largest remaining planned stock rise from the current instant, including DC capture, without relying on discharge displaced during that response interval. Bound total input by free capacity through the response interval, converter limits and combined battery charging after DC conversion.
+
+Record the extra requested AC power separately in command evidence. Count all measured power under the existing directional rules, including any overlapping charge window. Surplus capture cannot refund supply, extend a window or change the accepted plan. The next normal calculation uses measured stock.
+
+### Measured delivery
+
 For charge and discharge separately integrate measured AC power magnitude in that direction over elapsed time. Opposite delivery never refunds spent energy. Preserve boundary readings, uncertainty, source and attribution. An acknowledgement, requested setpoint or forecast supplies no measured credit.
 
 At actual adoption `a` within `[s,e)`, let `B` be the authorized full-window energy and `F` the authorized directional schedule over `[a,e)`, limited by any tighter still-binding remainder at adoption. For each interval `[x,y)`, `M` counts only measured directional kWh and `U` bounds unmeasured use.

@@ -1,3 +1,8 @@
+## 6.1.21 - Automatic solar surplus charging
+
+- With control enabled and a valid plan, the ESS can absorb unexpected AC solar surplus while scheduled to supply, idle or charge. This works automatically without a new setting.
+- EnergyManager leaves a small export margin and protects upcoming EV and appliance demand, scheduled export, peak limits and battery space for later charging.
+
 ## 6.1.20 - EV charging between P1 readings
 
 - A home battery update can no longer withdraw existing EV charging capacity just because it arrived after the last P1 reading. Extra battery support still needs meter confirmation.
