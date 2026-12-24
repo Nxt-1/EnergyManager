@@ -53,6 +53,10 @@ class MeasuredBackground:
             return
         background = self.matched(observation)
         meter = (observation.house_kw - background) * 1000 if background is not None and self.meter else None
+        wash = self.bosch.profiles.wash if self.bosch else None
+        load = wash.matched_power(observation.at) if wash else None
+        if background is not None and load is not None:
+            background = max(0., background - load / 1000)
         sample = (observation.at.timestamp(), observation.house_kw * 1000, meter,
                   background * 1000 if background is not None else None, self.meter or "unseparated",
                   "matched successful reads" if background is not None else "meter missing/mismatched")

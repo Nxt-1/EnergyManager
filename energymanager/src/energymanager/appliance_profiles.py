@@ -12,10 +12,13 @@ from hashlib import sha256
 from statistics import median
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import aiohttp
 
 from . import washer
+from .washer_forecast import WasherRun, load_profile
+from .v6.request import quarter
 from .domain import instant, encode
 from .appliance_average import average_recordings
 from .appliance_migration import consolidate_captures
@@ -64,6 +67,7 @@ class ApplianceProfiles:
         self.app: Application = application
         self.store: Store = application.store
         self.mode = "demo" if application.demo else "configured"
+        self.wash: WasherRun | None = None
         self.key = f"appliance_profiles_{self.mode}"
         self.task: asyncio.Task[None] | None = None
         self.input_changed = asyncio.Event()
@@ -281,6 +285,14 @@ class ApplianceProfiles:
         if edit:
             settings = {**self.settings, "revision": self.settings["revision"] + 1}
         self.store.save_recording(self.mode, recording, (self.key, settings) if settings is not None else None, sample)
+        if recording["machine"] == "washing_machine":
+            if recording["status"] == "recording" and sample:
+                if self.wash is None:
+                    members = self.members(f"washing_machine/{recording['program']}")
+                    self.wash = WasherRun(recording, members)
+                self.wash.observe(sample[0], sample[1], recording.get("washer_state", {}).get("drop"))
+            elif self.wash and self.wash.identity == recording["id"] and recording["status"] != "recording":
+                self.wash = None
         if settings is not None:
             self.settings = settings
 
@@ -473,6 +485,8 @@ class ApplianceProfiles:
                     "recording_aliases": {old: target for old, target in self.settings.get("recording_aliases", {}).items()
                                           if target != identity}}
         self.store.delete_recording(identity, self.mode, (self.key, settings))
+        if self.wash and self.wash.identity == identity:
+            self.wash = None
         self.settings = settings
 
     def get(self, identity: str) -> dict[str, Any]:
@@ -714,6 +728,18 @@ class ApplianceProfiles:
         self.input_frames.append((at, rows))
         self.input_changed.set()
 
+    async def prepare_wash(self) -> None:
+        run = self.wash
+        if not run or not run.valid or not run.members or run.profile:
+            return
+        try:
+            zone = ZoneInfo(getattr(getattr(self.app, "policy", None), "timezone", "Europe/Brussels"))
+            first = (quarter(run.start, zone) - run.start).total_seconds()
+            run.profile = await asyncio.to_thread(load_profile, self.store, self.mode, run.program, run.members, first)
+        except (ValueError, TimeoutError, StorageUnavailable) as exc:
+            run.valid = False
+            self.store.event("washer_forecast_unavailable", {"id": run.identity, "reason": str(exc)})
+
     async def _sample(self, recording: dict[str, Any], at: datetime | None = None,
                       rows: dict[str, dict[str, Any]] | None = None) -> None:
         if self.app.demo or self.app.ha is None:
@@ -725,6 +751,8 @@ class ApplianceProfiles:
         except (aiohttp.ClientError, TimeoutError, ValueError, RuntimeError) as exc:
             power, error = None, f"Power read failed: {type(exc).__name__}: {str(exc)[:160]}"
         self.ingest(recording["id"], at or self.app.now(), power, error)
+        if recording.get("machine") == "washing_machine":
+            await self.prepare_wash()
 
     async def capture_frame(self, at: datetime, rows: dict[str, dict[str, Any]] | None = None) -> None:
         await asyncio.gather(self.bosch.poll(at, rows), *(self._sample(recording, at, rows) for recording in

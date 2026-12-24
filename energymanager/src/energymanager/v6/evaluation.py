@@ -297,17 +297,17 @@ def evaluate(
         model.session = Session(m)
     if model.restoration:
         model.priority = model.restoration.establish(model.session, model.pieces, deadline)
-    outer = model.session.solve(deadline, model.priority)
+    outer = model.allocate(deadline, model.priority)
     locks = model.directions(outer, reverse)
     try:
-        exact = model.session.solve(deadline, model.priority | locks)
+        exact = model.allocate(deadline, model.priority | locks)
     except Miss as error:
         # Only a genuinely different direction assignment can justify a sibling.
         # This is before projection and cannot renew a correction.
         alternative = model.directions(outer, not reverse)
         if alternative == locks or "Infeasible" not in str(error):
             raise
-        exact = model.session.solve(deadline, model.priority | alternative)
+        exact = model.allocate(deadline, model.priority | alternative)
     return verify_solution(model, deadline, outer.objective, exact, [] if evidence is None else evidence)
 
 
@@ -327,7 +327,7 @@ def verify_solution(
         revised = attained(model, cmds, evidence[start:])
         locks = inherited(model, revised, exact, cmds)
         model = revised
-        exact = model.session.solve(deadline, model.priority | locks)
+        exact = model.allocate(deadline, model.priority | locks)
         correction = exact.objective
         n = len(evidence)
         cmds = decode(model, exact)
@@ -346,6 +346,12 @@ def verify_solution(
         limits=model.limits,
     )
     elapsed = monotonic() - started
+    if model.retained is not None:
+        from .assessment import retained_headroom
+
+        actual = retained_headroom(model.req, audit, model.caps)
+        if abs(actual - exact.values[model.retained]) > OBJECTIVE_TOLERANCE:
+            raise Miss("Unverified forecast headroom")
     diffs = compare(model, exact, rows, audit)
     return Verified(
         candidate,

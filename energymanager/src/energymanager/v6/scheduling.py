@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from math import ceil, floor
-from itertools import groupby
+from itertools import groupby, product
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -144,11 +144,19 @@ def steady(req: Request, starts: Starts, partial: bool) -> Iterator[Order]:
     goals = sorted({g.deadline for g in req.goals if req.start < g.deadline <= req.end})
     if not goals:
         return
+    # Test the end of forecast uncertainty before exhaustively trying dense
+    # sample edges. Keep the actual release and all earlier obligations intact.
+    openings = [release]
+    margins = req.headroom()
+    if margins and not partial:
+        delayed = max(margins) + QUARTER
+        if release < delayed < goals[0]:
+            openings.append(delayed)
     # A single steady block may cross a departure. Propose the successive
     # cumulative deficits on connected spans, still subject to full joint LP2.
     if not partial and len(goals) > 1:
         needs = envelope(req.goals, req.start, req.end, req.observation.ev_kwh, c, req.policy)
-        for phase in c.phases:
+        for opening, phase in product(openings, c.phases):
             edits = {x.at: (x.phases, x.amps) for x in idle_commands(req)}
             proposal = None
             previous = req.start
@@ -166,7 +174,7 @@ def steady(req: Request, starts: Starts, partial: bool) -> Iterator[Order]:
                     for g in req.goals
                     if g.return_at and previous <= g.deadline < due and g.return_at < due
                 ]
-                begin = max(release, previous, *returns)
+                begin = max(opening, previous, *returns)
                 if begin >= due:
                     proposal = None
                     break
@@ -187,7 +195,7 @@ def steady(req: Request, starts: Starts, partial: bool) -> Iterator[Order]:
         + max(p.value for s in req.series if s.kind == "pv_ac" for p in s.periods)
     )
     for end in goals if partial else reversed(goals):
-        candidates = [release]
+        candidates = openings.copy()
         positions = dict(starts)
         edges = {
             positions[job.identity] + timedelta(seconds=offset)

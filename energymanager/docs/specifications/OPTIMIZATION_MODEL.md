@@ -43,7 +43,8 @@ Apply the contrast individually to EV, positive AC converter input and controlle
 1. Enforce the physical model, irreversible commitments, device limits, stock protections and actual permissions. A hypothetical change has its own labelled domain and no operating authority.
 2. Seek all [required service](PLANNING.md#concurrent-obligations). Keep a result for each original requirement, including each deadline. Preserve achieved service when comparing partial alternatives. A service gain without loss elsewhere may prevail. Incomparable material losses require joint reconsideration and the [conflict policy](PLANNING.md#conflicts-and-pending-decisions). Never settle them by weighted shortfall, chronological accounting, priority-ordered locks, identifiers or search order.
 3. For equivalent service apply [measured recovery priority](#recovery-priority-proof) within and across schedules. Keep each attained priority result while optimizing the remaining choices. Partial required EV delivery takes precedence over recovery alone.
-4. Only then minimize the [ordinary score](ECONOMICS.md#ordinary-selection) on comparable eligible alternatives. Include preferences in decisions where the relevant freedom exists. Evidence of their effect may come from joint LP allocation, timing or comparison of independently checked alternatives. Merely evaluating the winner is insufficient. Neither guidance nor a large coefficient replaces a constraint or proof.
+4. For equivalent service and recovery, maximize the total retained forecast allowance in kWh. Sum passive load requests per quarter. Retain between zero and that sum in each quarter, subject to measured prefix plus planned imports plus retained energy fitting the existing applicable cap. No allowance grants extra capacity or changes a peak proof, billing, physical flows or actual stock. Check the full amount first. If infeasible, maximize feasible retention within the same higher-priority constraints and preserve it in financial allocation. Reconstruct retention from each audited quarter’s available headroom capped at the requested amount. Compare the total to nine decimal places in kWh. With no request the ordinary comparison is unchanged.
+5. Only then minimize the [ordinary score](ECONOMICS.md#ordinary-selection) on comparable eligible alternatives. Include preferences in decisions where the relevant freedom exists. Evidence of their effect may come from joint LP allocation, timing or comparison of independently checked alternatives. Merely evaluating the winner is insufficient. Neither guidance nor a large coefficient replaces a constraint or proof.
 
 Keep service locks specific to the outcome being evaluated. Prove any guarded substitution separately. A complete candidate, a useful partial result, a pending resolution and a diagnostic probe are distinct even if their numeric scores coincide.
 
@@ -108,6 +109,10 @@ Use the same frozen request and full seven-day joint LP contract for ordinary an
 - Share the [request deadline](PLANNING.md#requests-and-prior-authority). Leave time to return the incumbent, finish validation and obtain admission. A failed trial, rejected hint, optional cutoff or unresolved gap cannot erase a checked result. A local solver limit can return a useful checked candidate. A cancelled, late or superseded request cannot activate it. Respect tighter route limits. No global optimum is required.
 
 ### Provisional search sequence
+
+When uncertainty ends before the first EV deadline, also try a steady start at
+the end of the last reserved quarter before exploring dense forecast edges.
+Keep original release opportunities, obligations, timing checks and budgets.
 
 The following stages describe a starting algorithm. Equivalent searches must meet the same verification, preference and proof obligations. Stage names, candidate windows, heuristic weights, direction search and budget splits carry no functional authority.
 

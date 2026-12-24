@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..domain import encode
-from .assessment import Assessment, assess, rating
+from .assessment import Assessment, allocation_rank, assess
 from .chronology import Order, Starts
 from .evaluation import Verified, evaluate
 from .joint import Joint
@@ -598,7 +598,7 @@ def dispatch_audit(
     if bool(audit.priority) != bool(witness.priority):
         raise Miss("Changed recovery scope")
     rank = earlier(audit.priority, witness.priority, req.start) if audit.priority and witness.priority else 0
-    if rank < 0 or (rank == 0 and rating(req, audit, limits).total > rating(req, witness, limits).total):
+    if rank < 0 or (rank == 0 and allocation_rank(req, audit, limits) > allocation_rank(req, witness, limits)):
         raise Miss("Inferior dispatch under certificate")
     if expected != audit or any(not supported(scope, x) for x in audit.goals):
         raise Miss("Invalid supported work")

@@ -401,6 +401,11 @@ class Application:
             prior_commands=prior.get("commands",[]) if self.ev_valid and prior.get("revision")==self.revision else [],
             prior_run=prior.get("appliance") if prior.get("revision")==self.revision else None,
             previous=prior.get("id"),expected=json_data(expected),answer=self.store.get("v6.answer"))
+        wash = self.appliance_profiles.wash
+        if wash:
+            demand = wash.forecast(at, ZoneInfo(prepared.policy.timezone))
+            if demand:
+                meta["fixed_loads"] = [demand]
         execution=dict(frozen.execution or {},capture=meta)
         if reference and "closed_at" not in reference:
             execution["required_work_reference"]=reference
@@ -566,6 +571,10 @@ class Application:
         return self.run_correction[1]
 
     def observe_forecast(self, observation: Observation, prepared: Snapshot) -> dict[str, Any] | None:
+        wash = self.appliance_profiles.wash
+        load = wash.matched_power(observation.at) if wash else None
+        if load is not None:
+            observation = replace(observation, house_kw=max(0., observation.house_kw - load / 1000))
         if not isinstance(self.forecast, InstallationForecast) or not self.forecast.background.meter:
             return self.replanning.forecast(observation, prepared)
         evidence = self.planning_evidence()

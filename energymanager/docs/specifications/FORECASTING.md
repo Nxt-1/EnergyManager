@@ -15,6 +15,12 @@ evidence; missing or mismatched readings are not zero. Reuse old raw load sample
 where retained dedicated measurements establish the same entity's contribution. Never
 infer idle solely from a missing meter or stretch samples across unsupported gaps.
 
+For an active [profiled wash](APPLIANCES.md#washer-demand-and-reserve), subtract
+its matched reading from newly learned background and near-term household correction,
+bounded at zero. Preserve raw house, dedicated dishwasher and cumulative grid readings.
+Capture adds the remaining mean once to the worker's house series. The separate
+allowance carries no forecast consumption. Old background samples are unchanged.
+
 Initial eligibility requires 13 distinct five-minute bins and 3,600 supported seconds. Adjacent
 retained points may be joined for at most 315 seconds. Report samples, covered duration,
 gaps, seven-day window fraction and source identity. This is an engineering bootstrap,

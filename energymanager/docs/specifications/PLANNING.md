@@ -31,6 +31,13 @@ Goal generation is independent of schedule selection. Each accepted task exposes
 
 ## Requests and prior authority
 
+A [washer forecast](APPLIANCES.md#washer-demand-and-reserve) is passive input to
+the next ordinary snapshot. Start, phase evidence, released capacity and completion
+do not initiate, cancel or replace calculations. Freeze identity, contributors,
+remaining sample holds, spin evidence and allowance with that snapshot. Capture
+combines passive loads by addition, retaining their demand edges and summing
+[uncertainty per quarter](OPTIMIZATION_MODEL.md#selection-order).
+
 Requirement: ARCH-036
 
 Use a single pending request signal and coalesce related changes to the latest request. Apply structural invalidation for changes such as goals/permissions, relevant connection state, critical inputs or configuration. Invalidate only the affected authority and dependent instructions. Still-valid prior instructions continue under live guards until replaced. In the absence of a new request, start a periodic recalculation after five minutes of planner idle time. Forecast-only changes and ordinary stock, load or PV variation update the next scheduled snapshot. They do not on their own replace authority, cancel a calculation or trigger an extra one. See [forecast correction](FORECASTING.md#near-term-planning-correction).

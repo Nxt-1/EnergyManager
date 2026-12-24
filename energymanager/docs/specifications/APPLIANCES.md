@@ -26,6 +26,56 @@ On upgrade to 6.1.12 or later, automatically reprocess pre-6.1.11 manually saved
 
 Evaluate outstanding unreviewed washer captures on startup with the same evidence checks. Recompute included automatic estimates, including converted estimates, as high-confidence evidence accumulates and reconcile after restart. Preserve the start and update the original recording, summary and revision. Leave explicit trims and removed contributions alone. Deletion removes the evidence. Keep optional inspection, trim revision and membership controls for saved runs. These changes grant no appliance scheduling or control authority.
 
+## Washer demand and reserve
+
+Selecting a program or arming alone adds no demand. On measured start, take the
+current contributors of that program and freeze their real-time mean and variability
+for this wash. No start opportunity, completion obligation or command is created.
+Without usable history or a reading within 15 seconds, leave demand in the household
+forecast. A missing sample, a gap over 15 seconds, a reading above 2,600 W on the
+shared circuit or a withdrawn spin drop disables separation for that run. Discard,
+deletion, completion and restart end the live forecast. A dryer can still confound
+the shared meter. No separate dryer identification is assumed.
+
+Use seconds from measured start. For each grid quarter through the longest profile
+rounded up to a minute plus 15 minutes, integrate each contributor's **positive**
+departure from the frozen mean and take the largest energy. Zero completed traces.
+Use the same calculation for each eligible suffix. Keep the largest applicable floor
+below, capped by the overlap seconds times the rate divided by 900. Express all
+margins and mean demand here as W averaged over a full quarter, including partials.
+
+| Window | Floor W | Rate W |
+|---|---:|---:|
+| Start through longest profile plus 15 min | 45 | 150 |
+| First 12 min | 450 | 2,500 |
+| Minutes 10 to 55 | 150, or 500 with repeated late heat | 2,500 |
+| Earliest spin end minus 60 min through longest profile plus 10 min | 70, or 80 with fast spin | 350 |
+| Earliest spin end minus 15 min through longest profile plus 10 min | 70, or 210 with fast spin | 550 |
+
+On one-second training holds, repeated late heat requires power above 1 kW in
+minutes 13–20 and after minute 24 across the library. Use the last 100–800 W
+plateau lasting at least three minutes starting at or after minute 30. Fast spin
+requires a median above 300 W from 150 to 10 seconds before its end in any trace.
+A missing plateau uses the higher floor and a reference one minute before that
+trace ends, bounded at zero.
+
+Raise historical variability toward the floor by at most 400 W. Add 5% of mean
+plus adjusted margin together and another 50 W for quarters starting before minute
+30. Cap the total increase over history at 500 W. Divide by 4,000 for kWh.
+
+At ordinary snapshot time, reconstruct eligible cutoffs at minutes 5, 10 and 13
+of the current quarter using only evidence through each cutoff. Require heating
+for at least 15 seconds, currently off and two minutes since confirmed shutoff.
+Use 55% of the median of training heater medians above 1 kW, default 1 kW.
+Limit the allowance to the smallest of its initial value and each recomputed
+suffix plus positive departures already spent at that cutoff. Deduct measured
+positive departures to date once, bounded at zero. Preserve future heating cover.
+At the recorder's observed spin drop, end the mean and retain at most 1 Wh per
+quarter touching the next two minutes. Spin onset alone releases nothing.
+
+Only the remaining mean and per-quarter allowance enter [planning](PLANNING.md#requests-and-prior-authority).
+The washer has no knowledge of the loads that may use the released capacity.
+
 ## Recording review and averaging
 
 Store raw samples, selected trim bounds, notes, quality, source/identity and contribution membership. Support one expanded graph/editor, linked graph handles and numeric start/end, cursor, zoom and pan. Include a manual dishwasher cycle after review. For automatic inclusion see [washer recording](#automatic-washer-recording) and [Bosch feedback and capture](#bosch-feedback-and-capture). Re-trim updates the same capture and keeps its inclusion state. Removing average membership retains raw evidence. Confirmed recording deletion removes that capture, samples, membership and aliases transactionally. Preserve manual drafts, revision conflicts and current state on failure.

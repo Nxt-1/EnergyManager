@@ -14,7 +14,7 @@ from .store import Store, read_history
 
 
 def average_recordings(path: Path | Store, mode: str, machine: str, program: str,
-                       identities: list[str]) -> dict[str, Any]:
+                       identities: list[str], *, traces: list[list[tuple[float, float]]] | None = None) -> dict[str, Any]:
     """Average real-time sample holds; completed cycles contribute zero in the tail."""
     changes: dict[float, float] = defaultdict(float)
     changes[0] = 0
@@ -42,6 +42,7 @@ def average_recordings(path: Path | Store, mode: str, machine: str, program: str
                 "AND at BETWEEN ? AND ? ORDER BY at",
                 (identity, origin + start - 15, origin + end + 15))
             previous: tuple[float, float | None] | None = None
+            trace: list[tuple[float, float]] = []
             covered = 0.0
             energy = 0.0
             for at, power in points:
@@ -56,6 +57,8 @@ def average_recordings(path: Path | Store, mode: str, machine: str, program: str
                             raise ValueError("A contributor has an invalid power sample")
                         relative_left = 0.0 if left == origin + start else left - origin - start
                         relative_right = duration if right == origin + end else right - origin - start
+                        if traces is not None and (not trace or trace[-1][1] != value):
+                            trace.append((relative_left, value))
                         changes[relative_left] += value
                         changes[relative_right] -= value
                         covered += right - left
@@ -63,6 +66,8 @@ def average_recordings(path: Path | Store, mode: str, machine: str, program: str
                 previous = (at, power)
             if abs(covered - duration) > .001:
                 raise ValueError("A profile contributor contains missing measurements")
+            if traces is not None:
+                traces.append([*trace, (duration, 0.0)])
             durations.append(duration)
             energies.append(energy / 3600000)
     count = len(identities)

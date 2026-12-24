@@ -1,6 +1,8 @@
 """Translate one frozen installation snapshot to the worker contract."""
 
-from datetime import timedelta
+from collections import defaultdict
+from datetime import datetime, timedelta
+from math import isfinite
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -56,6 +58,45 @@ def measurements(s: Snapshot, epoch: str, live: dict[str, Any] | None = None) ->
             )
         )
     return rows
+
+
+def fixed_demand(periods: tuple[Period, ...], loads: list[dict[str, Any]], context: dict[str, Any]) -> tuple[Period, ...]:
+    """Merge passive sample holds, leaving controlled appliance placements and original opportunities intact."""
+    changes: dict[datetime, float] = defaultdict(float)
+    headroom: dict[str, float] = defaultdict(float)
+    identities: set[str] = set()
+    for load in loads:
+        if load["id"] in identities:
+            raise ValueError("Repeated fixed load")
+        identities.add(load["id"])
+        for stamp, value in load["reserve_kwh"].items():
+            if not isfinite(value) or value < 0:
+                raise ValueError("Invalid uncertainty allowance")
+            headroom[instant(stamp).isoformat()] += value
+        origin = instant(load["start"])
+        previous = 0.
+        for seconds, watts in load["points"]:
+            if not isfinite(watts) or watts < 0:
+                raise ValueError("Invalid fixed demand")
+            changes[origin + timedelta(seconds=seconds)] += (watts - previous) / 1000
+            previous = watts
+        if previous:
+            raise ValueError("Missing end of fixed demand")
+    context["headroom_kwh"] = dict(headroom)
+    result = []
+    power = 0.
+    edges = iter(sorted(changes))
+    edge = next(edges, None)
+    for period in periods:
+        cursor = period.start
+        while edge is not None and edge < period.end:
+            if edge > cursor:
+                result.append(Period(cursor, edge, period.value + max(0., power)))
+                cursor = edge
+            power += changes[edge]
+            edge = next(edges, None)
+        result.append(Period(cursor, period.end, period.value + max(0., power)))
+    return tuple(result)
 
 
 def capture(s: Snapshot, identity: str, started: float) -> Request:
@@ -117,6 +158,10 @@ def capture(s: Snapshot, identity: str, started: float) -> Request:
     idle = 0.0 if tasks else a.get("idle_w", 0.0) / 1000
     series = []
     for kind in ("house", "pv_ac", "pv_dc"):
+        periods = tuple(Period(i.start, i.end, getattr(i, kind + "_kw") + (idle if kind == "house" else 0))
+                        for i in s.intervals)
+        if kind == "house" and meta.get("fixed_loads"):
+            periods = fixed_demand(periods, meta["fixed_loads"], ctx)
         series.append(
             Series(
                 kind,
@@ -124,10 +169,7 @@ def capture(s: Snapshot, identity: str, started: float) -> Request:
                 UNITS[kind],
                 s.forecast_at,
                 s.forecast_id,
-                tuple(
-                    Period(i.start, i.end, getattr(i, kind + "_kw") + (idle if kind == "house" else 0))
-                    for i in s.intervals
-                ),
+                periods,
             )
         )
     for kind, value in (("purchase", s.policy.import_eur_kwh), ("sale", s.policy.export_eur_kwh)):

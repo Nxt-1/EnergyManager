@@ -2,6 +2,48 @@
 
 Read the tested revision, scope and limitations before reusing an outcome. Current requirements are in [Architecture](ARCHITECTURE.md). External references below are relative to the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). For moved artifacts use `checkpoints/storage-migration-2026-11-13/migration.json`. Keep supplied data there and preserve original evidence.
 
+## Washer forecast and quarter reserve
+
+The 6.1.18 offline replay used the 24 accepted washer recordings, 15 minute-spaced
+start offsets each and synthetic snapshots every five minutes from measured start.
+With each wash withheld, 12.9% of the initial allowance was available for release
+with at least five minutes left. Using earlier recordings only, 19 washes gave
+13.1%. No tested quarter needed more than its remaining allowance plus spent
+positive departures (0.01 Wh tolerance). Offsets repeat the same traces. The
+five-minute planner idle interval, solver time and actual consumption can change
+what is usable. The development sample has no known dryer overlap. This is neither
+a site measurement nor a guarantee against peaks.
+
+Frozen comparisons used the same means on 6.1.17 and the candidate. Only the
+candidate interpreted the allowance. Four synthetic winter weeks (Darks 30,
+Eco 40, Whites 40 and 60) took 51.31 versus 55.93 seconds combined. Both delivered
+26.4 kWh per week with unchanged cash, final stocks and peaks. All four retained
+the requested allowance. Largest peak process memory was about 1.1 GiB on both.
+Native mean edges still grow with history. For Darks 40 at higher household load
+with no initial PV, the baseline search ended unresolved at both 12 and 36 second
+budgets. Trying the later steady start produced verified service in 4.5 seconds
+with 0.783 kWh protected. A synthetic recovery, appliance and EV conflict left
+zero of 150 Wh available. Service, recovery, start and cash matched, while elapsed
+time rose from 4.18 to 6.78 seconds. Partial retention needs additional allocation
+solves. Timings are individual Windows runs, not stable performance estimates.
+
+[Case coverage](research/V6_F7_CASES.md#owners-and-status) for this change:
+
+- 01–03 and 17 exercise frozen native demand, partial quarters, gaps, aggregation,
+  unchanged appliance opportunities and separated measurements.
+- 04–05, 09–11 and 13–16 cover service, recovery, available headroom,
+  financial ranking and unchanged peak proof. Compare full, partial and zero reserve.
+- 06–08, 12 and 18 exercise the later EV start, competing deadlines, restricted
+  budgets, independent audit and retention. Trip, protocol, takeover and preference
+  rules are unchanged.
+- 19–20 retain existing strategic search and lifecycle tests. No new strategy,
+  store schema, controller command or planning trigger. The full regression suite
+  covers unchanged paths. No separate live or both-store commissioning replay.
+
+See the private development workspace under `runs/washer-reserve/` for
+`history.csv`, frozen requests, `baseline-*.json`, `final-*.json` and the
+qualification record in `checkpoints/washer-reserve.md`.
+
 ## Automatic washer recording
 
 Offline replay on the washer branch based on 6.1.10 used a disposable SQLite store, a synthetic clock and an idle reading before each exported trace. In chronological order, the recorder consumed raw measurements with the supplied program grouping and thresholds. Saved labels, trims, membership and interruption flags were withheld. For seven short tails, simulated sensor unavailability ended observation after the measured evidence. A service restart closed the remaining unfinished trace.

@@ -61,6 +61,15 @@ def rating(req: Request, audit: Assessment, limits: dict[datetime, float]) -> Sc
     return score(audit.bill.score, audit.preferences, audit.charged, weighted)
 
 
+def retained_headroom(req: Request, audit: Assessment, limits: dict[datetime, float]) -> float:
+    margins = req.headroom()
+    return sum(min(margins[q], max(0., limits[q] - amount)) for q, amount in audit.imports if q in margins)
+
+
+def allocation_rank(req: Request, audit: Assessment, limits: dict[datetime, float]) -> tuple[float, float]:
+    return -round(retained_headroom(req, audit, limits), 9), rating(req, audit, limits).total
+
+
 def normal_ev_threshold(req: Request) -> float:
     """EV stock in kWh above which a charging increment needs justification."""
     return req.caps.ev_capacity_kwh * req.policy.normal_soc_percent / 100 + 1e-9

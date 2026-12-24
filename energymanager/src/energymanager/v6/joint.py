@@ -293,6 +293,10 @@ class Joint:
                 m.cost[part.columns[0]] -= ALLOCATION * c.ev_efficiency
         uplift = m.col(hi=c.grid_connection_kw, cost=1.0) if objective == "peak" else None
         peak: dict[str, int] = {}
+        # Zero retained headroom leaves the original service and recovery domain intact.
+        margins = req.headroom() if objective == "financial" else {}
+        self.credits: list[int] = []
+        self.retained: int | None = None
         for q, cols in groups.items():
             month = q.astimezone(zone).strftime("%Y-%m")
             base = baseline(req, month)
@@ -306,7 +310,12 @@ class Joint:
                 if limits is not None
                 else (c.grid_connection_kw / 4 if cover else existing)
             )
-            m.row(dict.fromkeys(cols, -1.0), spent - self.caps[q])
+            terms = dict.fromkeys(cols, -1.0)
+            if margins.get(q, 0.) > 0:
+                credit = m.col(hi=margins[q])
+                self.credits.append(credit)
+                terms[credit] = -1.
+            m.row(terms, spent - self.caps[q])
             if uplift is not None:
                 reference = max(existing, p.automatic_peak_kw / 4) if automatic else existing
                 m.row({**dict.fromkeys(cols, -4.0), uplift: 1.0}, 4 * (spent - reference))
@@ -324,6 +333,9 @@ class Joint:
                         prefix_cost = spent - knee * self.caps[q]
                         m.row({**dict.fromkeys(cols, -1.0), over: 1.0}, prefix_cost)
                         m.offset -= price * max(0.0, prefix_cost)
+        if self.credits:
+            self.retained = m.col(hi=sum(m.hi[i] for i in self.credits))
+            m.equal({**dict.fromkeys(self.credits, 1.), self.retained: -1.}, 0.)
         if order:
             constrain(self, physical)
         if self.restoration:
@@ -397,6 +409,21 @@ class Joint:
                     result[left] = (0.0, 0.0)
         return result
 
+    def allocate(self, deadline: float, bounds: dict[int, tuple[float, float]]) -> Solution:
+        """Preserve as much forecast headroom as feasible inside this higher-priority domain."""
+        column = self.retained
+        if column is None:
+            return self.session.solve(deadline, bounds)
+        full = self.matrix.hi[column]
+        try:
+            fixed = {i: (self.matrix.hi[i], self.matrix.hi[i]) for i in self.credits}
+            return self.session.solve(deadline, bounds | fixed)
+        except Miss as error:
+            if "Infeasible" not in str(error):
+                raise
+        retained = min(full, max(0., self.session.maximize(column, deadline, bounds)))
+        return self.session.solve(deadline, bounds | {column: (retained, full)})
+
     def guidance(self, deadline: float) -> tuple[float, ...]:
-        x = self.session.solve(deadline).values
+        x = self.allocate(deadline, {}).values
         return tuple(max(0.0, x[p.columns[0]] / p.span.interval.hours) for p in self.pieces)

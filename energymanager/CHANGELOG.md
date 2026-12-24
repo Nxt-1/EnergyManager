@@ -1,3 +1,8 @@
+## 6.1.18 - Washing machine capacity reserve
+
+- After a recorded wash starts, the planner uses the selected program’s history to forecast consumption and keep extra capacity available for peaks. As the wash progresses, normal planning cycles can release spare capacity.
+- Selecting the program and arming the recording remain manual. A program needs a saved profile first. Required service and battery recovery still take precedence over the reserve.
+
 ## 6.1.17 - EV start and stop timing
 
 - EV control now requires the go-e **Charging allowed** readback. Check the mapping under **Settings**. After a confirmed start, ordinary stops wait 5 seconds. A same-phase restart needs 2 seconds of continuously confirmed stop. Safety and authority stops remain immediate.

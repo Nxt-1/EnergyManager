@@ -464,6 +464,13 @@ class Request(_FrozenBytes):
         for s in self.series:
             s.validate(self.start, self.end, self.policy)
         context = json.loads(self.context_bytes)
+        if "headroom_kwh" in context:
+            zone = ZoneInfo(self.policy.timezone)
+            for stamp, amount in context["headroom_kwh"].items():
+                boundary = instant(stamp)
+                if (boundary != quarter(boundary, zone) or not quarter(self.start, zone) <= boundary < self.end
+                        or type(amount) not in (int, float) or not isfinite(amount) or amount < 0):
+                    raise ValueError("Invalid forecast uncertainty quarter")
         for key in ("curtail_ac", "curtail_dc"):
             if type(context.get(key)) is not bool:
                 raise ValueError("Unknown curtailment capability")
@@ -567,6 +574,9 @@ class Request(_FrozenBytes):
             if encode(json.loads(raw)) != raw:
                 raise ValueError("Noncanonical nested evidence")
         self.canonical
+
+    def headroom(self) -> dict[datetime, float]:
+        return {instant(t): v for t, v in json.loads(self.context_bytes).get("headroom_kwh", {}).items()}
 
     def revised_events(self, kind: str, identity: str, at: datetime) -> tuple[Event, ...]:
         """Restore a material deadline when an elapsed obligation re-enters the horizon."""

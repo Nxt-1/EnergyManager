@@ -16,7 +16,7 @@ from typing import Any
 from ..domain import encode
 from ..worker import PlanningWorker, WorkerExited
 from .activities import explain_worker
-from .assessment import assess, rating
+from .assessment import allocation_rank, assess, rating
 from .authority import (
     Certificate,
     Decision,
@@ -129,7 +129,7 @@ class Search:
             if rank:
                 return rank > 0
         return (
-            rating(self.request, result.audit, limits).total < rating(self.request, old.audit, limits).total
+            allocation_rank(self.request, result.audit, limits) < allocation_rank(self.request, old.audit, limits)
         )
 
     def record(self, result: Verified) -> None:
