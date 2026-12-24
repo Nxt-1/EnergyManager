@@ -56,6 +56,8 @@ class HomeAssistantAdapter:
         self.ess_response: Reading | None = None
         self.p1_sample: Reading | None = None
         self.ess_at_meter_kw: float | None = None
+        self.ess_at_meter_time: datetime | None = None
+        self.ev_at_meter_kw = 0.
 
     async def __aenter__(self) -> HomeAssistantAdapter:
         headers = {"Authorization": f"Bearer {self.token}"} if self.token else {}
@@ -151,7 +153,8 @@ class HomeAssistantAdapter:
             self.last_observation = None
             self.inputs.readings.clear()
             self.ess_response = self.p1_sample = None
-            self.ess_at_meter_kw = None
+            self.ess_at_meter_kw = self.ess_at_meter_time = None
+            self.ev_at_meter_kw = 0.
             return
 
         previous_ess = self.inputs.readings.get("ess_kw")
@@ -175,11 +178,18 @@ class HomeAssistantAdapter:
             # An attribute-only HA update may validate a cached value but is not a new power sample.
             elif values["grid_import_kw"].get("state_received_at") == at:
                 self.p1_sample = meter
+                # A later EV ramp is not yet included in this import sample.
+                ev = self.inputs.readings.get("ev_kw")
+                self.ev_at_meter_kw = (max(0., ev.value) if ev and ev.error is None and isinstance(ev.value, float)
+                                       and (ev.reported_at or ev.received_at) <= (meter.reported_at or at) else 0.)
                 measured_ess = self.inputs.readings.get("ess_kw")
                 if measured_ess and measured_ess.error is None and isinstance(measured_ess.value, float) and (
                     self.ess_response is None or self.p1_after(self.ess_response, at)
                 ):
                     self.ess_at_meter_kw = measured_ess.value
+                    response = self.ess_response
+                    self.ess_at_meter_time = (min(response.received_at, response.reported_at or response.received_at)
+                                              if response else None)
             elif previous_meter is not None and meter.value != previous_meter.value:
                 self.p1_sample = None
 
@@ -240,9 +250,17 @@ class HomeAssistantAdapter:
         meter = self.p1_sample
         response = self.ess_response
         confirmed = prefix_known and meter is not None
+        ev_meter_ready = False
         if meter is not None:
             meter_at = meter.reported_at or meter.received_at
             confirmed = confirmed and meter_at <= at
+            if ev_sent_at is not None:
+                confirmed = confirmed and meter.received_at > ev_sent_at and meter_at > ev_sent_at
+            # A settled discharge command stays settled when the inverter reports again.
+            # Only a later P1 sample can confirm additional assistance.
+            ev_meter_ready = (confirmed and meter_at >= quarter_at and self.ess_at_meter_kw is not None
+                              and self.ess_at_meter_time is not None
+                              and (ess_sent_at is None or self.ess_at_meter_time > ess_sent_at))
             if ess > 0:
                 confirmed = confirmed and meter_at >= quarter_at
             if ess > 0 or ess_sent_at is not None:
@@ -250,11 +268,10 @@ class HomeAssistantAdapter:
             if ess_sent_at is not None:
                 confirmed = (confirmed and response is not None and response.received_at > ess_sent_at
                              and (response.reported_at or response.received_at) > ess_sent_at)
-            if ev_sent_at is not None:
-                confirmed = confirmed and meter.received_at > ev_sent_at and meter_at > ev_sent_at
         reference = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
         return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
-                          measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None)
+                          measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None,
+                          ev_meter_ready=ev_meter_ready, ev_at_meter_kw=self.ev_at_meter_kw)
 
     def cached_ev_observation(self, c: Capabilities, at: datetime, previous: Observation) -> Observation:
         if not self.subscription.ready:

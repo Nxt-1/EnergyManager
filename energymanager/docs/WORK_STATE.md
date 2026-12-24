@@ -12,7 +12,9 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
-**[EV protective stop confirmation](specifications/EV.md#charging-supervision-and-incident-recovery) · 6.1.19.** Local EV architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements B directly at the user's request. Isolated `codex/ev-stop-confirmation` from 107154d. Verify fault stop and acknowledgement handling, then release straight to main. No metering or scheduling changes. See `checkpoints/ev-stop-confirmation.md`.
+**[EV P1 headroom](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.1.20.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements both A fixes at the user's request. Isolated `codex/ev-p1-headroom` from ee2c5a2. Verify EV capacity independently of battery update order and requested current, then release straight to main. See `checkpoints/ev-p1-headroom.md`.
+
+**[EV protective stop confirmation](specifications/EV.md#charging-supervision-and-incident-recovery) · 6.1.19.** Local EV architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements B directly at the user's request. Isolated `codex/ev-stop-confirmation` from 107154d. On main [ee2c5a2](https://github.com/Nxt-1/EnergyManager/commit/ee2c5a2bbe81208aa50011ad9ad568880e95e7a2). [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/51590076847), publication and image verification pending at last check. No metering or scheduling changes. See `checkpoints/ev-stop-confirmation.md`.
 
 **Washer forecast and appliance uncertainty** (local `01a29a18-924f-7f73-8de5-2a6469d16d86`, combined architecture and implementation by user request). Isolated `codex/washer-reserve` from `b1afc043`. 6.1.18 adds [passive wash forecasts](specifications/APPLIANCES.md#washer-demand-and-reserve) and generic capacity headroom. Recalculation timing and dishwasher control are unchanged. Direct main release after [solver review](VERIFICATION.md#washer-forecast-and-quarter-reserve). Track CI, publication and image verification separately. See `checkpoints/washer-reserve.md`.
 

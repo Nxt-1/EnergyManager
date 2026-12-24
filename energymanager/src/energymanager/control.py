@@ -348,14 +348,14 @@ class FastControl:
             if self.deviation_since is None:
                 self.deviation_since = at
             if (at - self.deviation_since).total_seconds() < p.sustained_deviation_seconds:
-                ev = min(self.last_ev_kw, max(0, headroom - net_house + ess))
+                ev = min(self.last_ev_kw, ev if direct else max(0, headroom - net_house + ess))
         else:
             self.deviation_since = None
         if direct:
-            # A command or inverter readback alone cannot free measured grid headroom.
-            measured_ev = max(0., o.ev_power_kw)
-            extra = max(0., headroom - direct.import_kw) if direct.response_confirmed else 0.
-            ev = min(ev, measured_ev + extra)
+            # Projection and the per-amp exposure check bound actual grid demand.
+            # The ESS tracking target includes requested EV power and is not an independent cap.
+            if not direct.can_increase_ev:
+                ev = min(ev, max(0., o.ev_power_kw))
             self.peak_evidence["import_kw"] = direct.import_kw
         if not o.ev_phase_known or not o.connected or not ev_valid or not o.ev_state_known or not progress_usable:
             ev = 0.0

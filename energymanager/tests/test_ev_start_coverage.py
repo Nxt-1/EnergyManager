@@ -17,11 +17,13 @@ from energymanager.v6.replay import Command, replay
 from energymanager.v6.request import Request
 
 
-def split(width, room, *, following=1.0, complete=True, response=True, progress=None):
+def split(width, room, *, following=1.0, complete=True, response=True, progress=None, meter=None):
     at = datetime(2026, 12, 21, 21, 14, 30, tzinfo=UTC)
     prefix = 0.625 - 30 / 3600 - room / 1000
     o = Observation(at, 20, 3, True, 1.0, 0.0, 0.0, quarter_import_kwh=prefix, ev_progress=progress)
     direct = DirectPeak(1.0, prefix, 2.5, 0.0, 3.0, 0.0, response)
+    if meter:
+        direct = replace(direct, **meter)
     cuts = sorted({0, width, 30, 35, 60, 930 if complete else 60})
     rows = [
         dict(
@@ -61,6 +63,24 @@ def split(width, room, *, following=1.0, complete=True, response=True, progress=
     return control.tick(o, at, plan, 1, direct=direct, require_direct=True)
 
 
+@pytest.mark.parametrize("grid, battery, ev", [(.773, -.017, -.010873), (.627, -.012, -.01116)])
+def test_measured_grid_capacity_does_not_depend_on_reconstructed_house_rounding(grid, battery, ev):
+    at = datetime(2026, 12, 24, 9, 52, tzinfo=UTC)
+    house = grid + battery - ev
+    o = Observation(at, 20, 3, True, house, 0., 0., ev_power_kw=ev, ess_power_kw=battery)
+    direct = DirectPeak(grid, .08, 4.429, battery, 3., 0., True)
+    row = dict(start=at, end=at + 15 * MIN, house_kw=house, pv_ac_kw=0., withdrawal_kwh=0.)
+    plan = dict(id="synthetic", format=6, revision=1, execution_id="one", goals=[], grants=[], intervals=[row],
+                flows=dict(grid_store=[0.], ess_kw=[0.], export_kw=[0.], dc_store=[0.], ev_kw=[1.38],
+                           one=[1], three=[0], amps_one=[6], amps_three=[0], ev_energy=[20., 20.25]))
+    for margin, expected in ((.001, 6), (-.0001, 0)):
+        control = FastControl(Capabilities(grid_connection_kw=grid + 1.38 + margin), Policy())
+        command = control.tick(o, at, plan, 1, direct=direct, require_direct=True)
+        assert command.current_a == expected
+        # The final pre-write check must catch a new meter change independently of the sizing tick.
+        assert not control.covered(o, at, plan, 0, 1.38, [], replace(direct, import_kw=grid + .002))
+
+
 @pytest.mark.parametrize("width", [1, 8, 12, 20, 30])
 def test_exposure_invariant_across_row_splits(width):
     # 30 s at 1.38 kW needs 11.5 Wh now, then 9 s in the following quarter.
@@ -70,6 +90,25 @@ def test_exposure_invariant_across_row_splits(width):
     assert split(width, 12, following=2.5).current_a == 0
     assert split(width, 12, complete=False).current_a == 0
     assert split(width, 12, response=False).current_a == 0
+
+
+def test_p1_and_lost_battery_output_constrain_the_actual_quarter_independently():
+    # 12 Wh free covers 30 seconds of 1.38 kW, with just 60 W to spare.
+    assert split(8, 12, meter=dict(import_kw=1.059)).current_a == 6
+    assert split(8, 12, meter=dict(import_kw=1.061)).current_a == 0
+    lag = dict(ess_kw=.4, ev_meter_ready=True)
+    assert split(8, 12, response=False, meter=dict(lag, measured_ess_kw=.35)).current_a == 6
+    assert split(8, 12, response=False, meter=dict(lag, measured_ess_kw=.33)).current_a == 0
+    # Inverter output alone cannot open enough space for a start.
+    assert split(8, 11, response=False, meter=dict(lag, measured_ess_kw=1.5)).current_a == 0
+
+
+def test_only_ev_power_already_in_the_p1_sample_can_be_subtracted():
+    o = Observation(START, 20, 3, True, 1., 0., 0., ev_power_kw=2.3)
+    direct = DirectPeak(3., .1, 4., 0., 3., 0., True, ev_at_meter_kw=1.38)
+    assert direct.non_ev_import(o) == pytest.approx(1.62)
+    assert direct.non_ev_import(replace(o, ev_power_kw=0.)) == 3.
+    assert replace(direct, ev_at_meter_kw=0.).non_ev_import(o) == 3.
 
 
 def test_manual_residual_and_deadline_have_independent_limits():

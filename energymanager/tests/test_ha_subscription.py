@@ -310,6 +310,16 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation):
     assert 1.38 < ev <= 2.3
     assert direct.import_kw + ev - 1.38 <= max(direct.monthly_peak_kw, s.policy.automatic_peak_kw)
 
+    # After the response has been metered, inverter fluctuations leave existing room usable.
+    await push("ess_kw", 1.005)
+    await eventual(lambda: ha.inputs.number("ess_kw", app.now()) == 1.005)
+    changed, available = current()
+    assert not changed.response_confirmed and changed.can_increase_ev
+    assert changed.import_kw == 2.6 and available == ev
+    assert changed.ev_support(ha.cached_observation(c, app.now())) == 1.
+    assert not ha.direct_peak(c, app.now(), ev_sent_at=app.now()).can_increase_ev
+    assert not ha.direct_peak(c, app.now(), ess_sent_at=app.now()).can_increase_ev
+
 
 async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     app, ha, rows, sockets, events, calls, ignore_ping, push = installation

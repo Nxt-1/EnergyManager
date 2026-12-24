@@ -101,6 +101,26 @@ class DirectPeak:
     available_victron_units: int = 1
     measured_ess_kw: float | None = None
     prefix_at: datetime | None = None
+    ev_meter_ready: bool = False
+    ev_at_meter_kw: float | None = None
+
+    @property
+    def can_increase_ev(self) -> bool:
+        return self.response_confirmed or self.ev_meter_ready
+
+    def ev_support(self, observation: Observation) -> float:
+        if not self.can_increase_ev:
+            return 0.
+        latest = self.measured_ess_kw if self.measured_ess_kw is not None else observation.ess_power_kw
+        return max(0., min(self.ess_kw, latest, observation.ess_power_kw))
+
+    def non_ev_import(self, observation: Observation) -> float:
+        """Bound grid demand before adding the proposed EV load to the last P1 reading."""
+        measured = max(0., observation.ev_power_kw)
+        included = measured if self.ev_at_meter_kw is None else min(measured, self.ev_at_meter_kw)
+        latest = self.measured_ess_kw if self.measured_ess_kw is not None else observation.ess_power_kw
+        # Reduced supply or increased charging consumes room immediately. Never pre-credit the reverse.
+        return self.import_kw - included + max(0., self.ess_kw - latest)
 
 
 class LivePeak:
@@ -213,7 +233,7 @@ class LivePeak:
         issued = bool(force or state.get("force") == 2 or (not charger and o.ev_power_kw >= .1))
         hold = routine_off_remaining(at, state) if issued else ROUTINE_OFF_SECONDS
         off = at + timedelta(seconds=hold)
-        if off > deadline or (direct and not direct.response_confirmed and power > o.ev_power_kw):
+        if off > deadline or (direct and not direct.can_increase_ev and power > o.ev_power_kw):
             return False
         response = self.p.measurement_max_age_seconds + self.p.control_period_seconds
         step = o.ev_phases * self.c.voltage / 1000
@@ -236,13 +256,14 @@ class LivePeak:
         if self.at and self.at < at:
             prefix += (at - self.at).total_seconds() * self.c.grid_connection_kw / 3600
         support = 0.
-        if direct and direct.response_confirmed:
-            support = min(max(0., direct.ess_kw), max(0., o.ess_power_kw), self.c.ac_discharge_kw,
+        if direct:
+            support = min(direct.ev_support(o), self.c.ac_discharge_kw,
                           self.c.battery_discharge_kw * self.c.ac_discharge_efficiency)
         stock = max(0., min(o.ess_kwh, direct.ess_kwh if direct else o.ess_kwh)
                     - self.c.ess_lower_kwh) * self.c.ac_discharge_efficiency
         covered_seconds = 900 * ceil((end - quarter).total_seconds() / 900) - (at - quarter).total_seconds()
         support = min(support, stock * 3600 / covered_seconds)
+        meter_base = direct.non_ev_import(o) if direct else None
         while quarter < end:
             boundary = quarter + timedelta(minutes=15)
             baseline = self.p.billing_floor_kw
@@ -269,10 +290,12 @@ class LivePeak:
                 net = max(o.house_kw - o.pv_ac_kw,
                           row["house_kw"] - min(o.pv_ac_kw, row["pv_ac_kw"]))
                 net += max(0., flows["grid_store"][position])
-                if cursor < end:
-                    net += outstanding
-                # Only sustained, measured assistance can reduce the instantaneous peak.
-                demand = max(0., net - support)
+                # Use the higher of the metered and projected baselines. Only the latter
+                # can be reduced by confirmed support, already included in P1.
+                base = net - support
+                if meter_base is not None:
+                    base = max(base, meter_base)
+                demand = max(0., base + (outstanding if cursor < end else 0.))
                 if demand > self.c.grid_connection_kw + 1e-9 or (demand and prefix + demand * hours > cap + 1e-9):
                     return False
                 prefix += demand * hours
@@ -308,8 +331,8 @@ class LivePeak:
             max(0.0, o.ess_power_kw), self.c.ac_discharge_kw,
             max(0.0, o.ess_kwh - (self.c.ess_lower_kwh if direct else self.c.ess_automatic_kwh)) * self.c.ac_discharge_efficiency / hours,
         )
-        if direct and not direct.response_confirmed:
-            confirmed_discharge = 0.0
+        if direct:
+            confirmed_discharge = min(confirmed_discharge, direct.ev_support(o))
         shape: list[tuple[float, float, float]] = []
         household_energy = 0.0
         if plan is not None and position is not None:
@@ -332,6 +355,8 @@ class LivePeak:
             household_energy += (hours - covered) * max(0.0, o.house_kw - o.pv_ac_kw)
             shape.append((hours - covered, o.house_kw - o.pv_ac_kw, 0.0))
 
+        meter_base = direct.non_ev_import(o) if direct and requested_ev > 0 and ev_controllable else None
+
         def imports(scale: float) -> float:
             # An issued reduction does not reduce observed import until its response arrives.
             # A live reduction remains above its final target through acknowledged 1 A steps.
@@ -343,6 +368,8 @@ class LivePeak:
             for duration, net, ev in shape:
                 exposed = min(duration, outstanding)
                 base = net - confirmed_discharge
+                if meter_base is not None:
+                    base = max(base, meter_base)
                 projected += exposed * max(0., base + max(o.ev_power_kw, ev * scale))
                 projected += (duration - exposed) * max(0., base + ev * scale)
                 outstanding -= exposed

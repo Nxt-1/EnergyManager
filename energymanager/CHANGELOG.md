@@ -1,3 +1,8 @@
+## 6.1.20 - EV charging between P1 readings
+
+- A home battery update can no longer withdraw existing EV charging capacity just because it arrived after the last P1 reading. Extra battery support still needs meter confirmation.
+- Charging current now uses the plan, remaining quarter budget and connection limit directly. Small differences in reconstructed household power no longer turn a permitted 6 A start into a stop.
+
 ## 6.1.19 - EV fault acknowledgement
 
 - When the go-e has confirmed a stop, EnergyManager stops sending the same command during an EV fault. Acknowledging the incident no longer starts another fault cycle from those duplicate requests.
