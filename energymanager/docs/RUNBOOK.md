@@ -1,28 +1,20 @@
 # Development and operations runbook
 
-Select the procedure you need. Use [AGENTS.md](../../AGENTS.md) for authorization,
-[Architecture](ARCHITECTURE.md#documentation-routing) for behavior, and
-[WORK_STATE.md](WORK_STATE.md) for ownership and release status.
-
-For historical V5.0.12 behavior use the [published specifications](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications). Local specification links describe the [approved V6 target](research/V6_PACKAGE_4.md). F6 approval changes no operating procedure or release authority.
+Use [AGENTS.md](../../AGENTS.md) for authorization and [work state](WORK_STATE.md)
+for ownership and release status. [Architecture](ARCHITECTURE.md) links the historical
+V5.0.12 specifications and the approved V6 target. F6 approval changes no operating
+procedure or release authority.
 
 ## Development coordination and current work state
 
 Before implementation, identify the approved task, current owner and published workflow
-baseline. A small, isolated fix can be developed on main when the checkout is clean
-and matches published main. Use separate branches from the approved baseline for
-large releases, parallel work or unrelated local changes. Keep pending drafts separate
-and reconcile shared records before integration.
+baseline. The task owner handles verification, integration and authorized publication.
+Record durable answers in the relevant contract or decision. Existing records can
+hold the information needed for recovery and verification.
 
-For project coordination, message another chat only when the assigned work is complete
-or when a question needs that chat's answer to proceed. This applies in both directions.
-Verify the registered destination chat ID/host and link the task. Record routine progress
-and CI run links in the existing checkpoint. The implementation chat owns verification,
-integration and authorized publication, subject to the external dependency rules in
-AGENTS.md. Neither chat waits for the other. Record durable answers in the maintained
-contract or decision and current ownership or blockers in WORK_STATE.md. New behavior
-or expanded scope returns to the user. Continue independent authorized work if useful.
-Otherwise record the dependency and end the turn.
+For planning research and benchmarks, a question about prerequisites authorizes
+read-only preparation. Obtain explicit authorization for the comparison or repair
+scope before starting new runs.
 
 ### Maintaining work state
 
@@ -30,63 +22,30 @@ Keep [WORK_STATE.md](WORK_STATE.md) short enough to read at the start of every t
 Before editing, compare the current file, published main and any announced drafts.
 Reconcile changes by topic and preserve other owners' updates.
 
-1. **Start.** Register each authorized implementation once. Record the owner and
-   counterpart, actual chat IDs and host, scope, checkout or branch, target release
-   if assigned, dependencies and next action. Keep design discussions under research
-   until the user authorizes implementation.
+1. **Start.** Register each authorized implementation once. Record the task owner,
+   scope, checkout or branch, target release if assigned, dependencies and next
+   action. Keep design discussions under research until the user authorizes
+   implementation.
 2. **Update.** Edit the existing entry when scope, ownership or status changes.
    Keep blocked work visible with the unresolved dependency and who can clear it.
-   Record detailed results and workflow links in the external checkpoint.
 3. **Release.** Distinguish the commit on main, successful publication, verified
    registry image and operator-confirmed installation. Update the baseline in place
    with the version, commit and evidence. Keep any outstanding check explicit.
-   Record results that arrive after a push in the checkpoint and reconcile them
-   at the next authorized documentation update.
+   Preserve results that arrive after a push and reconcile them at the next
+   authorized documentation update.
 4. **Close.** Once the authorized scope and all required gates pass, preserve release
-   changes in the [changelog](../CHANGELOG.md), contracts in the specifications,
-   rationale in [Decisions](DECISIONS.md) and reusable evidence in
-   [Verification](VERIFICATION.md) or its linked records. Remove the completed
+   changes in the [changelog](../CHANGELOG.md) and follow [documentation maintenance](ARCHITECTURE.md#maintaining-the-documentation)
+   for contracts, rationale and reusable evidence. Remove the completed
    entry after confirming those records are accessible. Carry forward only genuine
    follow-ups with their owner, authority and next action. Move deferred ideas to
    the [backlog](BACKLOG.md). Retire local preservation notes only after the
    underlying work has been reconciled or explicitly released for cleanup.
 
-### Task-specific implementation chats
+### Coordination across chats
 
-The user's request, for example "Start a new implementation chat for [task]", authorizes
-creating and starting that scoped chat. Design agreement/backlog entries alone do not.
-Automate these steps within the ordinary task flow; no recurring polling task is needed:
-
-1. Create a fresh chat in the EnergyManager project and follow the existing isolation
-   rules. Use the configured model/reasoning defaults unless the user specifies them.
-   Do not fork the old implementation history. If creation is pending, record the
-   request and end the turn. Do not issue a duplicate request. On resumption, confirm
-   the actual chat identity before registration.
-2. Name it **Implementation — [short task name]**. Include a release number only when
-   assigned; the task, not an assumed version, determines its identity.
-3. Supply a concise initial brief with the explicit authorization/scope, relevant
-   architecture/backlog section links, acceptance criteria, architecture-chat identity,
-   dependencies and starting-state constraints that matter. Refer to existing documents;
-   do not copy transcripts, whole specifications, old logs or create another handoff file.
-4. Register the actual title and task details following [Maintaining work state](#maintaining-work-state).
-5. Keep the same chat for related fixes, retries, verification and release. Starting a
-   different task requires a new user request; do not launch unrelated follow-ups.
-6. When the authorized outcome and required verification/integration/publication are
-   complete, save a concise completion report and evidence links, close the
-   [work state entry](#maintaining-work-state) and report completion to the registered architecture counterpart. Then
-   archive the completed implementation chat using the app tool. This is standing
-   authorization for that completion message and archiving, not permanent deletion.
-   Keep incomplete, failed, paused, blocked or decision-pending chats open. Worktree
-   retirement remains subject to its separate cleanup checks; retain required evidence.
-
-For large planning research/benchmark operations, the user also prefers a fresh task
-chat with a concise evidence-based brief, registration and a report back to Planning
-review before archiving. Keep heavy execution out of the architecture chat. A question
-about prerequisites authorizes read-only preparation; the comparison/repair scope
-must be explicitly authorized before starting new runs. Preserve the task chat through
-related preparation, fixes and tests; archive only after its authorized operation is
-complete and the completion report has been received. Leave decision-pending or
-unfinished work open. This does not change live-operation or delivered-code boundaries.
+When tasks involve multiple chats, record the relevant chat IDs and hosts in the
+task entry. Verify the destination and link the task when messaging another chat.
+Standing authorization for completion reports to the coordinating chat remains in effect.
 
 ## Solver changes
 
@@ -124,23 +83,22 @@ complete, retaining compact hash/result evidence. Do not repeat a successful int
 unless a relevant change affects it. Keep full build/test output in external run logs
 and return concise results or the relevant failure excerpt to the chat.
 
-Finish when the authorized outcome and required checks pass. If remote checks or
-external dependencies remain pending, record their status and end the turn instead of
-waiting. Do not mark the task complete, archive its chat or retire its worktree while
-required gates remain unresolved. Do not add optional features, extra rounds of review
-or broader cleanup solely to continue polishing. Report genuine remaining limitations
-and hand off unresolved policy choices explicitly.
+Finish when the authorized outcome and required checks pass. Follow the
+[external dependency rules](../../AGENTS.md#external-workflows-and-dependencies)
+for pending checks and blockers. Do not mark the task complete or retire its
+worktree while required gates remain unresolved. Do not add optional features,
+extra rounds of review or broader cleanup solely to continue polishing.
+Report genuine remaining limitations and hand off unresolved policy choices explicitly.
 
 ## Local development workspace and completion-based cleanup
 
 Keep the repository for versioned project files. Local development storage defaults to
 `~/.codex/project-data/EnergyManager`, or `ENERGYMANAGER_DEV_HOME` when explicitly set.
-The default respects `CODEX_HOME` when set. This is a project convention; do not put
-original evidence in disposable Codex-managed worktrees. Use `evidence/` for original
-incident exports/backups, `research/` for investigations, `checkpoints/` for local
-release records, `runs/` for synthetic output, `environments/` and `cache/` for tools,
-and `history/` for preserved local history. Existing manual checkouts may live in
-`checkouts/`; create new isolated work using Codex-managed worktrees outside Git.
+The default respects `CODEX_HOME` when set. Keep original evidence outside disposable
+workspaces. Use `evidence/` for original incident exports and backups, `research/` for
+investigations, `checkpoints/` for local release records, `runs/` for synthetic output,
+`environments/` and `cache/` for tools,
+and `history/` for preserved local history. Manual checkouts may live in `checkouts/`.
 The ignored machine-local `.codex/config.toml` grants the approved external directory
 as an additional workspace-write root for trusted project sessions. `.worktreeinclude`
 copies that local config to new managed worktrees. Saved configuration applies when
@@ -184,15 +142,17 @@ Active/paused work is protected. There are no 7-day/30-day retention timers.
 
 ```powershell
 python tools/dev_workspace.py path
-python tools/dev_workspace.py complete RUN_ID --record EXTERNAL_CHECKPOINT --reason 'Verification recorded; publication complete or not required'
+python tools/dev_workspace.py complete RUN_ID --record RETAINED_RECORD --reason 'Verification recorded; publication complete or not required'
 python tools/dev_workspace.py cleanup
 python tools/dev_workspace.py cleanup --apply
 ```
 
-Completion requires the run owner to have exited and its retained record to exist
-outside `runs/`. Cleanup checks ownership, completion, record hash and directory links;
-preview is the default. Legacy material without run ownership records stays protected
-until explicitly classified. Worktree retirement separately checks integration, current
+To mark a run complete, its owner must have exited. Pass the path to a retained
+verification or diagnostic record outside `runs/` to `--record`. Cleanup checks ownership,
+completion, record hash and directory links. Preview is the default. Legacy material
+without run ownership records stays protected until explicitly classified.
+
+Worktree retirement separately checks integration, current
 changes, chat activity and unique ignored evidence. Retain branches when retiring a
 checkout. The 13 November migration inventory maps historical repository paths to
 their new locations under `checkpoints/storage-migration-2026-11-13/`.
@@ -295,12 +255,12 @@ large fixture as a routine check for unrelated changes.
 [CI](../../.github/workflows/ci.yml) and the
 [image-publication workflow](../../.github/workflows/publish.yml) define the current
 commands, checks and build targets. Use those sources rather than a copied test list.
-For a small fix already authorized for publication, reconcile published main, complete
-local verification and fast-forward main with the versioned commit in one push.
-This also works from an isolated local branch. The workflow runs the checks and both
-offline fixtures in parallel, then publishes automatically on success.
+For an authorized release, reconcile published main and verify the integrated
+revision locally. For small fixes authorized for publication, fast-forward main
+with the versioned commit in one push. This also works from an isolated branch.
+CI runs the checks and both offline fixtures in parallel, then publishes on success.
 If CI fails, the commit is on main but publication is blocked. Investigate the failure.
-Use a separate branch when only CI is authorized or repository rules require it.
+If only CI is authorized, keep the changes off main and avoid triggering publication.
 
 On a fast-forward push to main, CI can reuse a successful run from a branch
 push in this repository on the exact integrated SHA. If no eligible run exists, or if
@@ -312,13 +272,10 @@ branch results, check the publication job explicitly. It was skipped on the
 [6.0.0 main push](https://github.com/Nxt-1/EnergyManager/actions/runs/49822617306).
 Verify the registry digest separately.
 
-After applicable local verification, initiate the authorized remote workflow and record
-the exact revision, workflow link, pending status and next gated action in the task
-checkpoint. Return control to the user without polling or waiting. On resumption,
-check the relevant outcome once for that revision before continuing. If the result is
-still pending, end the turn unless independent authorized work remains. If the user
-reports a failure, investigate the relevant evidence and repeat affected checks. Never
-treat a pending run as passed or bypass required CI, integration or publication gates.
+Follow the [external workflow rules](../../AGENTS.md#external-workflows-and-dependencies)
+for launch, reporting and resumption. Include the next gated action. On resumption,
+check the result for that exact revision before proceeding. Investigate reported
+failures and repeat affected checks.
 
 Keep application releases ordered on main. Integrate earlier releases and reconcile
 latest shared documents and announced drafts before publication; preserve unrelated
@@ -342,9 +299,9 @@ Build locally with `--outdir` in an external run directory. Verify packaged runt
 code/assets/defaults against the intended source, and import the built wheel from an
 isolated location that cannot silently load the checkout. Linux container verification
 remains required when the local Windows host has no Docker. Capture source revision,
-package identity and substantive failures in the task checkpoint. Record known remote
-outcomes and pending checks in the checkpoint and reply. Update them on resumption
-when confirmed, without a verification-only follow-up commit.
+package identity and substantive failures. Report known remote outcomes and pending
+checks in the reply. Update the results on resumption when confirmed, without a
+verification-only follow-up commit.
 Linux CI runs `bash energymanager/tools/verify_image.sh` on the release Dockerfile using the manifest version. After an authorized publication, supply the already pulled digest reference as its only argument to exercise the exact registry image without rebuilding. Check registry provenance separately. Public image publication does not authorize installation deployment.
 
 ## Backup, recovery and rollback

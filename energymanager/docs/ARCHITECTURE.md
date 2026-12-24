@@ -1,6 +1,6 @@
 # EnergyManager architecture
 
-The active application is `energymanager/`. EnergyManager builds a joint household energy plan for the EV, ESS and supported managed appliances. It uses forecasts and requirements to plan, and current device and meter evidence to decide what can actually execute. Home Assistant supplies measurements and device interfaces. The application owns planning, control authority, durable plan evidence and its dashboard data.
+EnergyManager builds a joint household energy plan for the EV, ESS and supported managed appliances. It uses forecasts and requirements to plan, and current device and meter evidence to decide what can actually execute. Home Assistant supplies measurements and device interfaces. The application owns planning, control authority, durable plan evidence and its dashboard data.
 
 The [published 5.0.12 specifications](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) describe the previous release. The specification links below open the [approved V6 target specifications](research/V6_PACKAGE_4.md). F6 is closed. [F7 closed](research/V6_F7_CASES.md#final-f7-assessment) for representative offline qualification. The unchanged pending statements in the twelve specification headers describe the F6 checkpoint. For current delivery gates see the [approved F8 plan](research/V6_F8_WORK_PLAN.md). In the qualified offline build, configured and demo requests and CLI solves enter `planner.Planner` and the same continuous joint engine under `src/energymanager/v6`. Follow `capture`, `planning` and `decisions` into `publication`, then `service.Application`, activation in `store` or `postgres`, and independent live control. Optional explanations run after admission. [Integration evidence and retirements](research/V6_F7_CASES.md#package-6-evidence) were approved with the [qualification corrections](research/V6_F7_CASES.md#package-7-evidence). See [work state](WORK_STATE.md) for the latest confirmed installation, outstanding commissioning checks and current authority.
 
@@ -23,7 +23,7 @@ The [published 5.0.12 specifications](https://github.com/Nxt-1/EnergyManager/tre
 
 ## Documentation routing
 
-Start with the row that owns the change. Each specification links dependencies for changes that cross its boundary. Work state, evidence and proposals can usually be opened at the relevant heading.
+Start with the owning row. Specifications link cross-contract dependencies. Work state, evidence and proposals can usually be read by section.
 
 | Task | Start here | Read additionally when it applies |
 |---|---|---|
@@ -45,9 +45,11 @@ Start with the row that owns the change. Each specification links dependencies f
 
 ## Maintaining the documentation
 
-Each requirement has one owner. Change the owning text in place when its contract changes. Review the dependent formulas, examples, references and acceptance criteria. Use a stable identifier where it helps trace a significant decision or deployed interface. A code-only refactor with the same contract requires no specification change.
+Update each requirement in its single authoritative location as behavior changes. Review dependent formulas, examples, references, links and acceptance criteria. Use stable identifiers where they help trace significant decisions or deployed interfaces. Contract-preserving refactors need no specification change. Recover superseded text from Git.
 
-Keep future design in proposals with explicit status. When implemented and verified, migrate the contract, link the relevant evidence and retire the completed proposal and workpage. Keep [WORK_STATE.md](WORK_STATE.md) current and [BACKLOG.md](BACKLOG.md) focused on deferred work. Use Git to recover superseded text. Preserve consequential rationale in [DECISIONS.md](DECISIONS.md) and reusable evidence in [VERIFICATION.md](VERIFICATION.md) or its referenced report.
+Keep future design in proposals with explicit status. After implementation and verification, move the contract to the specifications and link the evidence. Retire completed proposals and workpages after preserving unique requirements, rationale and evidence.
+
+Keep [work state](WORK_STATE.md) current and the [backlog](BACKLOG.md) focused on deferred work. Preserve consequential rationale in [Decisions](DECISIONS.md) and reusable evidence in [Verification](VERIFICATION.md) or its linked report.
 
 Resolve conflicting text from actual implementation, its verification and the applicable user decision. Escalate genuine policy conflicts. A release checkpoint does not establish physical installation behavior.
 
