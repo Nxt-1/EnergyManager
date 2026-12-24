@@ -38,6 +38,9 @@ export function planningActivityModel(activity = {}, state = {}) {
   const saved = state.planning_failure;
   const reason = saved?.reason || state.issues?.find(item => item.kind === 'planning')?.reason;
   const details = [userMessage(reason || state.error, ''), previousPlanStatus(state), previous].filter(Boolean).join(' · ');
+  if (activity.state === 'waiting' && activity.stage === 'quarter_meter') {
+    return {tone: 'waiting', label: 'Waiting for the quarter-hour meter reading', detail: previousPlanStatus(state)};
+  }
   if (busy) {
     const label = {requested: 'Starting', restarting: 'Restarting', checking: 'Validating'}[activity.state]
       || stageLabel(activity.stage);

@@ -76,9 +76,15 @@ class FastControl:
         self, o: Observation, at: datetime, plan: dict[str, Any], position: int, power: float,
         grants: list[dict[str, Any]], direct: DirectPeak | None, charger: dict[str, Any] | None = None,
     ) -> bool:
+        return self.ev_blocker(o, at, plan, position, power, grants, direct, charger) is None
+
+    def ev_blocker(
+        self, o: Observation, at: datetime, plan: dict[str, Any], position: int, power: float,
+        grants: list[dict[str, Any]], direct: DirectPeak | None, charger: dict[str, Any] | None = None,
+    ) -> str | None:
         task = self.ev_task
         if not task or task["execution_key"] != plan.get("execution_id"):
-            return False
+            return "Waiting for the current schedule’s EV target"
         deadline = min(instant(task["scheduled_end"]), instant(task["deadline"]))
         if plan.get("forecast_at"):
             expires = instant(plan["forecast_at"]) + timedelta(seconds=self.p.forecast_max_age_seconds)
@@ -97,8 +103,9 @@ class FastControl:
             deadline = min(deadline, instant(manual["goal"]["deadline"]))
             remaining = min(remaining, manual["quantity_kwh"] - manual["delivered_kwh"],
                             manual["limit_kwh"] - o.ev_kwh)
-        remaining -= possible_ev(self.c, o, at)
-        return self.peak.exposure_fits(o, at, plan, position, power, remaining, deadline, grants, direct, charger)
+        unmetered = possible_ev(self.c, o, at)
+        return self.peak.exposure_blocker(o, at, plan, position, power, remaining - unmetered,
+                                          deadline, grants, direct, charger, unmetered_kwh=unmetered)
 
     def tick(
         self,
@@ -364,12 +371,21 @@ class FastControl:
             self.peak_evidence["import_kw"] = direct.import_kw
         if not o.ev_phase_known or not o.connected or not ev_valid or not o.ev_state_known or not progress_usable:
             ev = 0.0
+        minimum = c.minimum_current_a * phases * c.voltage / 1000
+        wait_reason = f"Available power is below the {c.minimum_current_a} A minimum in {phases}-phase mode"
+        if direct and not direct.can_increase_ev and o.ev_power_kw < minimum:
+            wait_reason = direct.ev_meter_wait
+        elif projection.ev_kw + 1e-9 < minimum and protective_reduction:
+            wait_reason = f"Quarter-hour peak limit leaves less than {c.minimum_current_a} A for charging"
         manual = (o.ev_progress or {}).get("manual") or {}
         manual_allowed = True
         if manual.get("enabled"):
             manual_allowed = manual["status"] == "active" and at < instant(manual["goal"]["deadline"])
             remaining = min(manual["quantity_kwh"] - manual["delivered_kwh"], manual["limit_kwh"] - o.ev_kwh) - possible_ev(c,o,at)
-            ev = min(ev, max(0.0, remaining) / c.ev_efficiency / period_h) if manual_allowed else 0.0
+            manual_kw = max(0.0, remaining) / c.ev_efficiency / period_h if manual_allowed else 0.0
+            if ev + 1e-9 >= minimum > manual_kw + 1e-9:
+                wait_reason = "Remaining manual charge allowance cannot cover the minimum current"
+            ev = min(ev, manual_kw)
         amps = min(c.maximum_current_a, math.floor((ev + 1e-9) * 1000 / (c.voltage * phases)))
         if amps < c.minimum_current_a:
             amps = 0
@@ -383,11 +399,16 @@ class FastControl:
             # A live ramp cannot purchase extra peak or quantity permission.
             # Protection requests OFF; ordinary lower setpoints still ramp without stopping.
             amps = 0
+            wait_reason = ("Stopping to protect the quarter-hour peak during current reduction" if emergency
+                           else "Stopping before the current reduction exceeds the charge allowance")
         uncovered = False
         if amps and plan and position is not None:
             while amps >= c.minimum_current_a:
-                if self.covered(o, at, plan, position, amps * phases * c.voltage / 1000, grants, direct, charger):
+                blocker = self.ev_blocker(o, at, plan, position, amps * phases * c.voltage / 1000,
+                                          grants, direct, charger)
+                if blocker is None:
                     break
+                wait_reason = blocker
                 amps -= 1
             else:
                 amps = 0
@@ -424,6 +445,7 @@ class FastControl:
             "Charger phase information unavailable; EV paused, ESS balancing continues"
             if not o.ev_phase_known
             else "EV paused: charging progress unavailable" if not progress_usable
+            else wait_reason if prepare_phase
             else
             "Quarter-hour peak protection"
             if emergency

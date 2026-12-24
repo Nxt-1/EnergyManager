@@ -53,6 +53,9 @@ export function evDiagnosisMarkup(state, model = evStatusModel(state), control =
       title = pause.title;
     } else if (control?.stage === 'blocked') {
       notes.add(control.label);
+    } else if (control?.stage === 'idle' && control.desired?.prepare_phase && !model.flowing) {
+      title = control.label;
+      notes.add(control.detail);
     } else if (model.status === 'Stopped') {
       if (stop && planned && model.requestedPower === 0) title = 'Stopped as planned';
       else if (model.requestedPower > 0) title = 'Stopped despite charging request';

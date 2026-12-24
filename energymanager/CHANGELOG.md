@@ -1,3 +1,9 @@
+## 6.1.24 - Resume planning after a meter reset and explain EV waits
+
+- At a quarter-hour boundary, a delayed P1 reading can leave a calculation waiting. EnergyManager resumes automatically on a usable reading and keeps the existing schedule subject to its usual limits.
+- When the phase is ready and charging is held back, the EV page explains which limit or meter confirmation is blocking the start.
+- No settings changes are required.
+
 ## 6.1.23 - Keep EV starts independent of battery adjustments
 
 - EV charging can use available grid capacity while a battery adjustment is still being confirmed. Extra battery support still requires measured output and a subsequent P1 reading.

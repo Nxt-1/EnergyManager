@@ -166,6 +166,27 @@ test('hands-off hides controller text during external charging but keeps faults 
   assert.equal(evHeaderMessage(state), '');
 });
 
+test('Pending P1 quarter keeps previous plan status visible without a failed calculation', () => {
+  const model = planningActivityModel({state:'waiting', stage:'quarter_meter'},
+    {accepted:{}, plan_authority:{ev:true, ess:true}});
+  assert.equal(model.tone, 'waiting');
+  assert.match(model.label, /meter reading/);
+  assert.match(model.detail, /active for EV and ESS/);
+});
+
+test('Prepared phase shows the controller reason unless there is a fault', () => {
+  const state = syntheticEVStatus();
+  state.observation.ev_power_kw = 0;
+  state.charger.states.force = '1';
+  state.charger.control = 'Waiting for P1 confirmation of available grid capacity';
+  state.charger.activity = {stage:'idle', label:'Waiting to charge', detail:state.charger.control,
+    as_of:state.now, desired:{prepare_phase:true}};
+  assert.equal(evHeaderMessage(state), state.charger.control);
+  assert.match(evDiagnosisMarkup(state), /Waiting to charge[\s\S]*P1 confirmation/);
+  state.charger.states.charger_error = '1';
+  assert.doesNotMatch(evDiagnosisMarkup(state), /P1 confirmation/);
+});
+
 test('EV diagnosis shows a single planned status only when the measurement and request agree', () => {
   const state = syntheticEVStatus();
   state.ev_plan_valid = true;

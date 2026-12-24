@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 24 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.1.20** · [9dc4d10](https://github.com/Nxt-1/EnergyManager/commit/9dc4d10e210ca930e3e09d4c5e457d8672c6f83e) | [All six jobs passed](https://github.com/Nxt-1/EnergyManager/actions/runs/51594036419) after a registry rate limit. 6.1.21 integrated on [6e63f5f](https://github.com/Nxt-1/EnergyManager/commit/6e63f5f531c7ad81431b8652f0cbd3da0d357a58), publication pending at last check. |
-| Last independently verified image | **6.1.17** · [b1afc04](https://github.com/Nxt-1/EnergyManager/commit/b1afc043e0c25709d22b14f954ddee3306f6c661) | GHCR version and linux/amd64 provenance in `runs/ev-start-stop-timing/registry-6117/verified.json`. See `checkpoints/ev-same-phase-timing.md`. |
-| Last operator-reported installation | **6.1.15** | Operator reported installation on 23 December. Post-upgrade drive scoring remains unverified. |
+| Last confirmed publication | **6.1.23** · [07d8750](https://github.com/Nxt-1/EnergyManager/commit/07d87500a9b354aa7c6cda6dda91dc849d66dc76) | [All six jobs passed on publication retry](https://github.com/Nxt-1/EnergyManager/actions/runs/51604882005/job/159508455202). |
+| Last independently verified image | **6.1.23** · [07d8750](https://github.com/Nxt-1/EnergyManager/commit/07d87500a9b354aa7c6cda6dda91dc849d66dc76) | GHCR version and linux/amd64 provenance in `runs/ev-independent-start/registry-6123/verified.json`. See `checkpoints/ev-independent-start.md`. |
+| Last operator-reported installation | **6.1.21** | Operator reported using 6.1.21 on 24 December. |
 
 ## Active implementations
 
-**[EV starts during battery adjustments](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.1.23.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements A and B itself by user request on `codex/ev-independent-start` from 70a9199. Verify independent meter headroom and the unmeasured EV delivery bound offline before direct release to main. Quarter rollover and status text deferred. See `checkpoints/ev-independent-start.md`.
+**[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements C and D itself by user request on `codex/ev-quarter-status` from 07d8750. Verify automatic planning resumption and EV status offline before direct release to main. See `checkpoints/ev-quarter-status.md`.
 
 **[Appliance fault isolation](specifications/PLANNING.md) · 6.1.22.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements C at the user's request. Isolated `codex/appliance-fault-isolation` after 6.1.21 on main. Integrated on [70a9199](https://github.com/Nxt-1/EnergyManager/commit/70a9199fe02eba1fcf27db807209a8e815ff3e23). [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/51599942550) running at last check. Publication and image verification pending. Keep battery retries and grid protection unchanged. See `checkpoints/appliance-fault-isolation.md`.
 

@@ -137,6 +137,8 @@ These waits apply only to ordinary cycling. Never delay a required safety or aut
 
 ## EV-A015 setpoint-driven EV actuator
 
+When a scheduled phase is prepared but even minimum current is withheld, report the limiting check in the command reason, charger status and EV diagnosis. Distinguish missing meter confirmation, the grid connection limit, current or following quarter peak limits, remaining charge allowance (including unconfirmed delivery), and insufficient time or schedule coverage for a restart. Keep faults, hands-off control and active stop or phase transitions visible first. The explanation conveys no permission to start.
+
 Use a desired OFF or fixed-phase integer-current target, scoped by connection epoch, expiry, generation and current source/quantity/peak authority. Apply fresh guarded operations across control/readback events without waiting for a new plan or UI request. Latest compatible intent coalesces. Equivalent targets retain original clocks. OFF cancels unsent starts and superseded work. For a start already sent, distinguish routine cycling from an immediate safety or authority stop under the [accepted timing limits](#ordinary-same-phase-starts-and-stops). A revoked unsent write does not leave a pending acknowledgement. An unknown service outcome may already have reached the charger, so retain its pending evidence. Service-call success alone is not advancing device readback.
 
 - Allow direct increases and stopped settings where valid. Reduce live current by at most 1 A per acknowledged step, with at least 5 s between writes. A safety/authority OFF remains immediate when the ramp cannot meet the constraint.

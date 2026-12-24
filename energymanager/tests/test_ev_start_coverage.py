@@ -58,6 +58,7 @@ def split(width, room, *, following=1.0, complete=True, response=True, progress=
         format=6,
         revision=1,
         execution_id="one",
+        execution={"protocol": 4},
         goals=[],
         grants=[],
     )
@@ -92,6 +93,39 @@ def test_exposure_invariant_across_row_splits(width):
     assert split(width, 12, following=2.5).current_a == 0
     assert split(width, 12, complete=False).current_a == 0
     assert split(width, 12, response=False).current_a == 0
+
+
+def test_phase_preparation_reports_the_limiting_check():
+    at = datetime(2026, 12, 21, 21, 14, 30, tzinfo=UTC)
+    for command, detail in [
+        (split(8, 12, response=False), "P1 quarter-hour"),
+        (split(8, 12, response=False, meter=dict(prefix_at=at)), "P1 confirmation"),
+        (split(8, 12, following=2.5), "next quarter-hour"),
+        (split(8, 12, complete=False), "full quarter-hour"),
+        (split(8, 12, progress=dict(usable=True, valid_until=at+SEC)), "charging time"),
+        (split(8, 12, progress=dict(usable=True, valid_until=at+MIN, counter_received_at=at-60*SEC)),
+         "EV energy meter"),
+        (split(8, 12, meter=dict(import_kw=40.)), "peak limit"),
+        (split(8, 600, meter=dict(import_kw=40.)), "grid connection"),
+    ]:
+        assert command.prepare_phase and not command.current_a, command
+        assert detail in command.reason
+    assert split(8, 12).current_a == 6
+
+
+async def test_confirmed_preparation_explains_wait_even_with_old_current_pending():
+    fixture = ChargerFixture()
+    control = fixture.actuator.goe_control
+    command = replace(split(8, 12, response=False), at=fixture.at)
+    observation = Observation(fixture.at, 20, 3, True, 1., 0., 0.)
+    control.pending["current"] = (7, fixture.at)
+    await control.apply(command, observation)
+    view = control.view(fixture.at, observation, command)
+    assert control.status == view["blocking_reason"] == command.reason
+    assert view["label"] == "Waiting to charge"
+    assert not fixture.calls and not fixture.incidents
+    control.pending["force"] = (1, fixture.at)
+    assert control.view(fixture.at, observation, command)["label"] == "Confirming stop"
 
 
 def test_p1_and_lost_battery_output_constrain_the_actual_quarter_independently():
@@ -164,6 +198,7 @@ def test_manual_residual_and_deadline_have_independent_limits():
     )
     progress = dict(usable=True, valid_until=at + MIN, manual=manual)
     assert not split(8, 12, progress=progress).current_a
+    assert "charge allowance" in split(8, 12, progress=progress).reason
     manual["quantity_kwh"] = 0.1
     assert split(8, 12, progress=progress).current_a == 6
     manual["goal"]["deadline"] = at + 7 * SEC

@@ -116,6 +116,12 @@ class DirectPeak:
         """A usable import baseline still requires the separate per-amp exposure check."""
         return self.ev_support_confirmed or self.unassisted_import_kw is not None
 
+    @property
+    def ev_meter_wait(self) -> str:
+        if self.prefix_at is None:
+            return "Waiting for a valid P1 quarter-hour reading"
+        return "Waiting for P1 confirmation of available grid capacity"
+
     def ev_support(self, observation: Observation) -> float:
         latest = self.measured_ess_kw if self.measured_ess_kw is not None else observation.ess_power_kw
         verified = self.ess_kw if self.ev_support_confirmed else self.retained_supply_kw
@@ -229,22 +235,25 @@ class LivePeak:
             additional_kw = max(additional_kw, import_without_override - budget * 3600 / max(cycle, response))
         return min(physical_kw, max(0., ordinary_kw) + additional_kw), self.target_kw
 
-    def exposure_fits(
+    def exposure_blocker(
         self, o: Observation, at: datetime, plan: dict[str, Any], position: int, power: float,
         remaining_kwh: float, deadline: datetime, grants: list[dict[str, Any]],
         direct: DirectPeak | None, charger: dict[str, Any] | None = None,
-    ) -> bool:
-        """Check the separate immediate-draw, earliest-stop branch. Never book it as service."""
+        *, unmetered_kwh: float = 0.,
+    ) -> str | None:
+        """Explain the first failed immediate-draw check. Never book it as service."""
         state = charger or {}
         pending = state.get("pending") or {}
         force = pending.get("force")
         if force and force["value"] == 1:
-            return False
+            return "Waiting for the charger to confirm stop"
         issued = bool(force or state.get("force") == 2 or (not charger and o.ev_power_kw >= .1))
         hold = routine_off_remaining(at, state) if issued else ROUTINE_OFF_SECONDS
         off = at + timedelta(seconds=hold)
-        if off > deadline or (direct and not direct.can_increase_ev and power > o.ev_power_kw):
-            return False
+        if off > deadline:
+            return "Too little confirmed charging time for a restart"
+        if direct and not direct.can_increase_ev and power > o.ev_power_kw:
+            return direct.ev_meter_wait
         response = self.p.measurement_max_age_seconds + self.p.control_period_seconds
         step = o.ev_phases * self.c.voltage / 1000
         outstanding = max(o.ev_power_kw, power)
@@ -253,8 +262,11 @@ class LivePeak:
                               step * (pending.get("current") or {}).get("value", 0))
         ramp = max(0., (outstanding - power) / step - 1) * CURRENT_STEP_SECONDS
         end = off + timedelta(seconds=max(response, ramp))
-        if outstanding * (end - at).total_seconds() * self.c.ev_efficiency / 3600 > remaining_kwh:
-            return False
+        required = outstanding * (end - at).total_seconds() * self.c.ev_efficiency / 3600
+        if required > remaining_kwh:
+            if required <= remaining_kwh + unmetered_kwh:
+                return "Waiting for the EV energy meter to confirm how much charge remains"
+            return "Remaining charge allowance is too small to cover a start and stop"
         zone = ZoneInfo(self.p.timezone)
         quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         cursor = at
@@ -283,14 +295,14 @@ class LivePeak:
                 while position < len(rows) and instant(rows[position]["end"]) <= cursor:
                     position += 1
                 if position == len(rows) or instant(rows[position]["start"]) > cursor:
-                    return False
+                    return "Schedule does not cover the full quarter-hour peak check"
                 row = rows[position]
                 if cursor < off:
                     authority = (flows["amps_one"][position] + 3 * flows["amps_three"][position]) * self.c.voltage / 1000
                     if (not row.get("available", True) or not row.get("ev_state_known", True)
                             or not flows["three" if phase == 3 else "one"][position]
                             or authority + 1e-9 < power):
-                        return False
+                        return "Scheduled phase or current ends too soon for a restart"
                 until = min(boundary, instant(row["end"]))
                 until = min([until, *(t for t in (off, end) if t > cursor),
                              *(instant(g["expiry"]) for g in grants if instant(g["expiry"]) > cursor)])
@@ -306,12 +318,16 @@ class LivePeak:
                 if meter_base is not None:
                     base = max(base, meter_base)
                 demand = max(0., base + (outstanding if cursor < end else 0.))
-                if demand > self.c.grid_connection_kw + 1e-9 or (demand and prefix + demand * hours > cap + 1e-9):
-                    return False
+                if demand > self.c.grid_connection_kw + 1e-9:
+                    return "Charging would exceed the grid connection limit"
+                if demand and prefix + demand * hours > cap + 1e-9:
+                    if quarter > at:
+                        return "Charging would exceed the next quarter-hour peak limit"
+                    return "Charging would exceed this quarter’s peak limit"
                 prefix += demand * hours
                 cursor = until
             quarter, prefix = boundary, 0.
-        return True
+        return None
 
     def project(self, o: Observation, at: datetime, plan: dict[str, Any] | None,
                 position: int | None, limit: float, requested_ev: float,

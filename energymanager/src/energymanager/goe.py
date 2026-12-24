@@ -369,8 +369,9 @@ class GoEControl:
             return activity("stopping", "Waiting for EV power to stop", "Confirming stopped power before the restart hold.")
         if not command.current_a and not command.prepare_phase:
             return activity("idle", "Stopped as requested", command.reason)
-        if command.prepare_phase and not self.pending and r.code("force") == 1 and observation.ev_power_kw < .1:
-            return activity("idle", "Phase prepared", "Waiting for a fresh permitted charging target.")
+        if (command.prepare_phase and "phase" not in self.pending
+                and r.code("force") == 1 and observation.ev_power_kw < .1):
+            return activity("idle", "Waiting to charge", command.reason)
         if a.resume_after is not None and at < a.resume_after:
             return activity("settling", "Settling before restart", "Charging is deliberately held off before starting.",
                             until=a.resume_after, seconds=RESTART_SETTLE_SECONDS, timer="Restart hold")
@@ -665,7 +666,8 @@ class GoEControl:
         if command.prepare_phase:
             confirmed = await self.confirm("force", 1, command, observation)
             self.observe_stopped(command, observation, confirmed)
-            self.status = "Phase prepared; waiting for permitted charging energy"
+            if confirmed:
+                self.status = command.reason if observation.ev_power_kw < .1 else "Waiting for EV power to stop"
             return
         if (self.no_power_since is not None and observation.ev_power_kw < .1
                 and (command.at - self.no_power_since).total_seconds() >= WAITING_TIMEOUT_SECONDS):

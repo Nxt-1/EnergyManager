@@ -263,6 +263,20 @@ class HomeAssistantAdapter:
         received = row.get("state_received_at", counter.received_at)
         return min(at, received, counter.reported_at or received)
 
+    def planning_quarter_pending(self, c: Capabilities, at: datetime, observation: Observation) -> bool:
+        """Wait for a usable quarter counter before freezing the live worker inputs."""
+        if not self.subscription.ready or observation.quality != "measured":
+            return False
+        sampled = self.meter_time(at)
+        value = self.inputs.number("quarter_import_kwh", at)
+        energy = self.options.quarter_energy(value, sampled)
+        start = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
+        # Match the worker's bound at sample time. Never pair an older observation
+        # with the timestamp of an unapplied push. A steady zero remains valid.
+        return (energy != observation.quarter_import_kwh
+                or bool(value and sampled < start)
+                or energy > c.grid_connection_kw * max(0., (sampled - start).total_seconds()) / 3600)
+
     def direct_peak(
         self, c: Capabilities, at: datetime, ess_sent_at: datetime | None = None, *,
         ev_sent_at: datetime | None = None, ess_requested_kw: float | None = None,

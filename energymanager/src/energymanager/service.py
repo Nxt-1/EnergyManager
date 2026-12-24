@@ -52,6 +52,10 @@ from .appliance_runs import ApplianceRuns
 from .forecast_service import InstallationForecast
 
 
+class QuarterMeterPending(Exception):
+    """The live quarter counter cannot yet be used for this request."""
+
+
 class Application:
     def __init__(
         self,
@@ -338,6 +342,9 @@ class Application:
             raise ValueError("Waiting for validated Home Assistant planning inputs")
         if not self.demo and self.forecast and self.forecast_data is None:
             raise ValueError("Configured forecasts are not ready")
+        at = self.now()
+        if ha and ha.planning_quarter_pending(self.snapshot.capabilities, at, self.observation):
+            raise QuarterMeterPending
         if self.forecast_data is not None:
             prepared = JsonForecastAdapter.snapshot(
                 self.forecast_data,
@@ -346,7 +353,7 @@ class Application:
                 self.policy,
                 self.goals,
                 self.revision,
-                self.now(),
+                at,
             )
         elif self.demo:
             prepared = demo_snapshot(
@@ -530,6 +537,8 @@ class Application:
         except (ValueError, KeyError) as exc:
             self.ev_progress.delivery.interrupt()
             self.observation = replace(previous, quality="unknown")
+            if self.planning_activity.get("stage") == "quarter_meter":
+                self.requested.set()  # Surface genuine input loss through the normal path.
             # A missing meter or power reading need not invalidate the independent SoC.
             if self.ha.subscription.ready:
                 try:
@@ -565,6 +574,9 @@ class Application:
             self.observation = self.ev_progress.delivery.observe(
                 self.observation, self.charger_at(at), self.snapshot.capabilities, self.policy
             )
+        if (self.planning_activity.get("stage") == "quarter_meter"
+                and not self.ha.planning_quarter_pending(self.snapshot.capabilities, at, self.observation)):
+            self.requested.set()
         if self.status == "inputs_unavailable":
             self.status, self.error = "inputs_ready", None
         if previous.quality != "measured":
@@ -821,6 +833,10 @@ class Application:
                 snapshot = self.build_snapshot()
                 if snapshot.policy.planning_budget_seconds != budget:
                     snapshot = replace(snapshot, policy=replace(snapshot.policy, planning_budget_seconds=budget))
+            except QuarterMeterPending:
+                # The next valid control observation wakes the latest request with a fresh budget.
+                self.planning_activity.update(state="waiting", stage="quarter_meter", started_at=None)
+                continue
             except StorageUnavailable as exc:
                 self.status, self.error = "storage_unavailable", str(exc)
                 self.finish_planning("error")
@@ -1386,7 +1402,8 @@ class Application:
         return replace(command, phases=phase, current_a=current,
                        ev_kw=current * phase * self.snapshot.capabilities.voltage / 1000,
                        prepare_phase=not bool(current), target_kwh=command.target_kwh if current else None,
-                       reason="Guarded one-time fixed-phase request")
+                       reason="Guarded one-time fixed-phase request" if current else
+                       "Available charging power is below the minimum for the selected phase mode")
 
     async def request_ev_phase(self, phase: int) -> None:
         """Prepare or charge using current authority; the next ordinary control target supersedes this request."""

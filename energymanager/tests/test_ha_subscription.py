@@ -141,6 +141,52 @@ async def installation(tmp_path, unused_tcp_port):
             store.close()
 
 
+@pytest.mark.parametrize("reset, replace_request", [(0., False), (.001, True)])
+async def test_quarter_rollover_resumes_latest_request_on_meter_push(installation, reset, replace_request):
+    app, ha, _, _, events, _, _, push = installation
+    await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
+    events["release"].set()
+    for task in (app.planning, app.forecast_task):
+        task.cancel()
+    await asyncio.gather(app.planning, app.forecast_task, return_exceptions=True)
+    app.forecast = None
+    at = app.now()
+    start = at.replace(minute=0, second=0, microsecond=0)
+    # A quiet zero can span the boundary. A positive prior-quarter sample cannot.
+    caps = app.snapshot.capabilities
+    assert not ha.planning_quarter_pending(caps, at, app.observation)
+    await push("quarter_import_kwh", .00025, timestamp=start - timedelta(seconds=5))
+    await eventual(lambda: app.observation.quarter_import_kwh == .00025)
+    app.snapshot = replace(app.snapshot, intervals=(Interval(at, at + timedelta(minutes=15), .6, 0., 0.),))
+    calls = []
+
+    async def record(snapshot, deadline):
+        calls.append((app.planning_request_id, snapshot.observation.quarter_import_kwh, deadline - monotonic()))
+        await asyncio.Event().wait()
+
+    app.run_calculation = record
+    previous = app.accepted
+    app.planning = asyncio.create_task(Application.planning_loop(app))
+    request = app.request_plan("synthetic_rollover")["planning_activity"]
+    await eventual(lambda: app.planning_activity.get("stage") == "quarter_meter")
+    assert app.planning_activity["started_at"] is None
+    assert app.accepted is previous and not app.store.get("planning_issue")
+    # Old total stamped one second after reset. Wall time alone must not make it usable.
+    await push("quarter_import_kwh", 1., timestamp=start + timedelta(seconds=1))
+    await eventual(lambda: app.observation.quarter_import_kwh == 1.)
+    assert not app.requested.is_set() and not calls
+    assert ha.direct_peak(caps, app.now()).prefix_at is None
+    if replace_request:
+        request = app.request_plan("synthetic_replacement", restart=True)["planning_activity"]
+        await eventual(lambda: app.planning_activity.get("stage") == "quarter_meter")
+    await push("quarter_import_kwh", reset)
+    await eventual(lambda: calls)
+    assert len(calls) == 1
+    assert calls[0][:2] == (request["request_id"], reset)
+    assert 0 < calls[0][2] <= request["budget_seconds"]
+    assert app.planning_activity["state"] == "calculating" and not app.store.get("planning_issue")
+
+
 async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation):
     app, ha, _, _, events, calls, _, push = installation
     await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
@@ -191,11 +237,19 @@ async def test_pushed_inputs_reach_checked_publication_and_fake_ess(installation
     await push("grid_import_kw", max(0., .6 - delivered))
     await eventual(lambda: app.controller.ess_delivery.power_kw == pytest.approx(delivered)
                    and app.observation.quality == "measured")
-    # Supply a fresh complete native horizon after the second measurement.
-    origin=app.now()
-    app.snapshot=replace(app.snapshot,forecast_id="replacement",forecast_at=origin,
-        intervals=(Interval(origin,origin+timedelta(days=7),.6,0.,0.),))
+    # The live forecast must be sliced at resumption, after the new reading.
+    origin = app.now()
+    app.forecast_data = dict(issued_at=origin, revision="replacement", provenance="synthetic-flat",
+                             intervals=[dict(start=origin, end=origin+timedelta(days=8),
+                                             house_kw=.6, pv_ac_kw=0., pv_dc_kw=0.)])
+    await push("quarter_import_kwh", .00025, timestamp=origin - timedelta(minutes=10))
+    await eventual(lambda: app.observation.quarter_import_kwh == .00025)
+    authority = app.control_permissions(app.now())
     app.request_plan("synthetic_replan")
+    await eventual(lambda: app.planning_activity.get("stage") == "quarter_meter")
+    assert app.accepted is accepted and app.control_permissions(app.now()) == authority
+    assert not app.store.get("planning_issue")
+    await push("quarter_import_kwh", 0.)
     replacement = await eventual(lambda: app.accepted if app.accepted["id"] != accepted["id"] else None, 12)
     assert replacement["admission"]["passed"] and replacement["execution_admission"]["previous_plan_id"] == accepted["id"]
 
