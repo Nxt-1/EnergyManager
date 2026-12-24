@@ -20,6 +20,7 @@ Update affected docs alongside implementation. Follow [documentation maintenance
 
 ## Implementation and delivery
 
+- Use `apply_patch` by default for routine text-file creation and edits, including documentation, review reports and external development records. Use shell-based file writes only when `apply_patch` is unsuitable or unavailable.
 - For solver changes, follow the [solver change procedure](energymanager/docs/RUNBOOK.md#solver-changes) from research through user review and qualification, including small changes to candidate generation.
 - Before delivered-code work load `C:/Users/Arne/.codex/skills/code3/SKILL.md`. Follow its scope exclusions and mixed-task rules. If missing, find skill metadata `name: code3`. If unavailable, ask for its location and continue useful read-only work. Use the repository's required checks.
 - Verify offline with labelled deterministic fixtures and fake/local endpoints. Live HA/databases, hardware, real notifications and installation deployment require separate explicit authorization. Distinguish synthetic checks, benchmarks and live-unverified behavior.
