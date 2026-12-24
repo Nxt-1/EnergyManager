@@ -513,6 +513,7 @@ class GuardedActuator:
         self.ess_lock = asyncio.Lock()
         self.ess_ack: tuple[int, int] | None = None
         self.ess_sent_at: datetime | None = None
+        self.ess_requested_kw = 0.
         self.ev_sent_at: datetime | None = None
         self.phase: int | None = None
         self.target_phase: int | None = None
@@ -660,6 +661,7 @@ class GuardedActuator:
                 return
             if value < (self.ess_ack[1] if self.ess_ack else 0):
                 self.ess_sent_at = self.clock() if self.clock else datetime.now(UTC)
+                self.ess_requested_kw = max(0., -value / 1000)
             self.ess_ack = None
             await self.client.service("number", "set_value", {"entity_id": entity, "value": value})
             self.ess_ack = (epoch, value)

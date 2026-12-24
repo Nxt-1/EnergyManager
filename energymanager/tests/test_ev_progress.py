@@ -6,7 +6,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from energymanager.domain import Capabilities, Goal, Observation, Policy, Snapshot
-from energymanager.ev_progress import EVProgress
+from energymanager.ev_progress import DeliveryBound, EVProgress
+from energymanager.v6.handover import possible_ev
 from energymanager.live_inputs import Reading
 from energymanager.store import Store
 
@@ -29,6 +30,69 @@ def meter(seconds, value, unit="kWh", entity="sensor.synthetic_eto"):
 def update(progress, seconds, value, *, unit="kWh", entity="sensor.synthetic_eto", **kwargs):
     return progress.update(sample(seconds, **kwargs), meter(seconds, value, unit, entity)
                            if value is not None else None, entity, C, P)
+
+
+def delivery_sample(bound, seconds, *, power=0., phase=1, **changes):
+    o = replace(sample(seconds), ev_phases=phase, ev_power_kw=power, ev_progress={
+        "counter_received_at": AT.isoformat(), "counter_kwh": 1162.185, "entity_id": "sensor.synthetic",
+        "usable": True, "credited_kwh": 0., "segments": 1})
+    charger = dict(connection_epoch=1, force=1, acknowledged_phase=phase, current_a=6,
+                   stopped=True, allowed=False, stopped_since=AT.isoformat(), pending={})
+    charger.update(changes)
+    return bound.observe(o, charger, C, P)
+
+
+def test_stopped_time_never_erases_unobserved_delivery_or_manufactures_credit():
+    bound = DeliveryBound()
+    full = 11.04 * .9 / 3600
+    for seconds in range(10, 911, 5):
+        o = delivery_sample(bound, seconds)
+    # First ten seconds unknown. Fifteen minutes of uninterrupted stop.
+    assert possible_ev(C, o, o.at) == pytest.approx(10 * full)
+    assert possible_ev(C, o, o.at + timedelta(seconds=2)) == pytest.approx(12 * full)
+    assert o.ev_progress["credited_kwh"] == 0 and o.ev_kwh == 22.932
+    assert o.ev_progress["counter_received_at"] == AT.isoformat()
+    after_gap = delivery_sample(bound, 950)
+    assert possible_ev(C, after_gap, after_gap.at) == pytest.approx(50 * full)
+    restarted = delivery_sample(DeliveryBound(), 950)
+    assert possible_ev(C, restarted, restarted.at) == pytest.approx(950 * full)
+    new = replace(after_gap, ev_progress=dict(after_gap.ev_progress, counter_received_at=after_gap.at.isoformat(),
+                                             counter_kwh=1162.19))
+    fresh = bound.observe(new, None, C, P)
+    assert possible_ev(C, fresh, fresh.at) == 0
+
+
+@pytest.mark.parametrize("changes", [
+    {"force": 2}, {"allowed": True}, {"power": .2}, {"connection_epoch": 2}, {"stopped": False},
+    {"pending": {"force": {"value": 2}}}, {"pending": {"phase": {"value": 2}}},
+    {"selector_transitioning": True}, {"stopped_since": (AT+timedelta(seconds=8)).isoformat()},
+])
+def test_unconfirmed_intervals_keep_full_physical_exposure(changes):
+    bound = DeliveryBound()
+    delivery_sample(bound, 0)
+    delivery_sample(bound, 5)
+    o = delivery_sample(bound, 10, **changes)
+    assert possible_ev(C, o, o.at) == pytest.approx(5 * 11.04 * .9 / 3600)
+
+
+def test_missing_frame_does_not_bridge_evidence_or_erase_earlier_stop():
+    bound = DeliveryBound()
+    delivery_sample(bound, 0)
+    delivery_sample(bound, 15)
+    bound.interrupt()
+    o = delivery_sample(bound, 20)
+    assert possible_ev(C, o, o.at) == pytest.approx(5 * 11.04 * .9 / 3600)
+
+
+@pytest.mark.parametrize("phase", [1, 3])
+def test_permitted_interval_bounds_both_settings_and_observed_power(phase):
+    bound = DeliveryBound()
+    on = dict(phase=phase, force=2, allowed=True, stopped=False, allowed_since=AT.isoformat())
+    delivery_sample(bound, 0, current_a=10, **on)
+    delivery_sample(bound, 5, pending={"current": {"value": 8}}, **on)
+    delivery_sample(bound, 10, **on)
+    o = delivery_sample(bound, 15, power=2.1*phase, **on)
+    assert possible_ev(C, o, o.at) == pytest.approx((2.3 + 1.84 + 2.1) * phase * 5 * .9 / 3600)
 
 
 def test_unchanged_soc_replans_reconnections_and_restart_keep_each_increment_once(tmp_path):

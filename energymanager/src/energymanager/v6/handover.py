@@ -113,10 +113,17 @@ def remaining_waveform(
 
 def possible_ev(c: Capabilities, o: Observation, at: datetime) -> float:
     """Upper bound only. A cumulative reading never advances on a timer."""
-    stamp = (o.ev_progress or {}).get("counter_received_at")
+    progress = o.ev_progress or {}
+    stamp = progress.get("counter_received_at")
     since = min(o.at, instant(stamp)) if stamp else o.at
-    hours = max(0.0, (at - since).total_seconds()) / 3600
-    return hours * c.maximum_current_a * max(c.phases) * c.voltage / 1000 * c.ev_efficiency
+    maximum = c.maximum_current_a * max(c.phases) * c.voltage / 1000 * c.ev_efficiency
+    elapsed = max(0., (at - since).total_seconds())
+    bound = progress.get("delivery_bound_kwh")
+    through = progress.get("delivery_bound_at")
+    if stamp and through and bound is not None and 0 <= bound and since <= instant(through) <= min(o.at, at):
+        # Unobserved time after the last evidence still carries full physical exposure.
+        return bound + (at - instant(through)).total_seconds() * maximum / 3600
+    return elapsed * maximum / 3600
 
 
 def intervening(

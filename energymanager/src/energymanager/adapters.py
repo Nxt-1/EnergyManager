@@ -58,6 +58,7 @@ class HomeAssistantAdapter:
         self.ess_at_meter_kw: float | None = None
         self.ess_at_meter_time: datetime | None = None
         self.ev_at_meter_kw = 0.
+        self.confirmed_supply: tuple[datetime, float] | None = None
         self.export_sample: tuple[float, float, float] | None = None
 
     async def __aenter__(self) -> HomeAssistantAdapter:
@@ -156,6 +157,7 @@ class HomeAssistantAdapter:
             self.ess_response = self.p1_sample = None
             self.ess_at_meter_kw = self.ess_at_meter_time = None
             self.ev_at_meter_kw = 0.
+            self.confirmed_supply = None
             self.export_sample = None
             return
 
@@ -263,7 +265,7 @@ class HomeAssistantAdapter:
 
     def direct_peak(
         self, c: Capabilities, at: datetime, ess_sent_at: datetime | None = None, *,
-        ev_sent_at: datetime | None = None,
+        ev_sent_at: datetime | None = None, ess_requested_kw: float | None = None,
     ) -> DirectPeak | None:
         if not self.subscription.ready or self.options.house_source != "separate_grid":
             return None
@@ -271,8 +273,10 @@ class HomeAssistantAdapter:
         try:
             imported, quarter, monthly, ess, soc, dc = (self.inputs.number(key, at) for key in keys)
         except (KeyError, ValueError):
+            self.confirmed_supply = None
             return None
         if not 0 <= soc <= 100:
+            self.confirmed_supply = None
             return None
         quarter_at = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         counter_at = self.meter_time(at)
@@ -286,11 +290,24 @@ class HomeAssistantAdapter:
         response = self.ess_response
         confirmed = prefix_known and meter is not None
         ev_meter_ready = False
+        unassisted_import = None
+        retained_supply = 0.
         if meter is not None:
             meter_at = meter.reported_at or meter.received_at
             confirmed = confirmed and meter_at <= at
             if ev_sent_at is not None:
                 confirmed = confirmed and meter.received_at > ev_sent_at and meter_at > ev_sent_at
+            if (confirmed and ess_sent_at is not None and meter_at >= quarter_at
+                    and (at - meter_at).total_seconds() <= self.measurement_max_age_seconds):
+                # A P1 sample taken after the write may already include its response.
+                # Add back unverified output. A pre-write sample already excludes the increase.
+                paired = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
+                allowance = max(0., paired)
+                if meter_at >= ess_sent_at or meter.received_at >= ess_sent_at:
+                    requested = c.ac_discharge_kw if ess_requested_kw is None else ess_requested_kw
+                    # A reduction in battery charging can also lower P1 before inverter confirmation.
+                    allowance = max(allowance, ess, requested) - min(0., paired)
+                unassisted_import = imported + allowance
             # A settled discharge command stays settled when the inverter reports again.
             # Only a later P1 sample can confirm additional assistance.
             ev_meter_ready = (confirmed and meter_at >= quarter_at and self.ess_at_meter_kw is not None
@@ -304,6 +321,15 @@ class HomeAssistantAdapter:
                 confirmed = (confirmed and response is not None and response.received_at > ess_sent_at
                              and (response.reported_at or response.received_at) > ess_sent_at)
         reference = ess if self.ess_at_meter_kw is None else self.ess_at_meter_kw
+        if meter and (confirmed or ev_meter_ready):
+            self.confirmed_supply = (meter.reported_at or meter.received_at, max(0., min(reference, ess)))
+        elif unassisted_import is not None and self.confirmed_supply:
+            verified_at, previous = self.confirmed_supply
+            if quarter_at <= verified_at <= at and (at - verified_at).total_seconds() <= self.measurement_max_age_seconds:
+                retained_supply = max(0., min(previous, reference, ess))
+                self.confirmed_supply = (verified_at, retained_supply)
+        else:
+            self.confirmed_supply = None
         surplus = None
         if self.export_sample is not None and not imported:
             base, ev, pv = self.export_sample
@@ -319,7 +345,9 @@ class HomeAssistantAdapter:
         return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
                           solar_surplus_kw=surplus,
                           measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None,
-                          ev_meter_ready=ev_meter_ready, ev_at_meter_kw=self.ev_at_meter_kw)
+                          ev_meter_ready=ev_meter_ready, ev_at_meter_kw=self.ev_at_meter_kw,
+                          unassisted_import_kw=unassisted_import if not (confirmed or ev_meter_ready) else None,
+                          retained_supply_kw=retained_supply)
 
     def cached_ev_observation(self, c: Capabilities, at: datetime, previous: Observation) -> Observation:
         if not self.subscription.ready:

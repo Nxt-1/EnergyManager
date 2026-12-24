@@ -528,6 +528,7 @@ class Application:
         try:
             observation = self.ha.cached_observation(self.snapshot.capabilities, at)
         except (ValueError, KeyError) as exc:
+            self.ev_progress.delivery.interrupt()
             self.observation = replace(previous, quality="unknown")
             # A missing meter or power reading need not invalidate the independent SoC.
             if self.ha.subscription.ready:
@@ -560,6 +561,10 @@ class Application:
         else:
             self.observation = replace(observation, ev_kwh=previous.ev_kwh,
                                        ev_state_known=previous.ev_state_known, ev_progress=previous.ev_progress)
+        if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control:
+            self.observation = self.ev_progress.delivery.observe(
+                self.observation, self.charger_at(at), self.snapshot.capabilities, self.policy
+            )
         if self.status == "inputs_unavailable":
             self.status, self.error = "inputs_ready", None
         if previous.quality != "measured":
@@ -1444,9 +1449,12 @@ class Application:
         if not ha or ha.options.house_source != "separate_grid":
             return None, False
         ess_sent_at = ev_sent_at = None
+        requested_kw = None
         if isinstance(self.actuator, GuardedActuator):
             ess_sent_at, ev_sent_at = self.actuator.ess_sent_at, self.actuator.ev_sent_at
-        return ha.direct_peak(self.snapshot.capabilities, at, ess_sent_at, ev_sent_at=ev_sent_at), True
+            requested_kw = self.actuator.ess_requested_kw
+        return ha.direct_peak(self.snapshot.capabilities, at, ess_sent_at, ev_sent_at=ev_sent_at,
+                              ess_requested_kw=requested_kw), True
 
     async def control_loop(self) -> None:
         while not self.shutdown:

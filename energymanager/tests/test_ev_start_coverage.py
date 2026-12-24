@@ -5,6 +5,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from test_v6_replay import SEC, MIN, START, inputs, idle
+from test_goe import ChargerFixture
+from energymanager.ev_progress import DeliveryBound
 
 from energymanager.control import FastControl
 from energymanager.domain import Capabilities, Goal, Observation, Policy
@@ -101,6 +103,45 @@ def test_p1_and_lost_battery_output_constrain_the_actual_quarter_independently()
     assert split(8, 12, response=False, meter=dict(lag, measured_ess_kw=.33)).current_a == 0
     # Inverter output alone cannot open enough space for a start.
     assert split(8, 11, response=False, meter=dict(lag, measured_ess_kw=1.5)).current_a == 0
+
+
+async def test_stopped_counter_and_repeated_battery_writes_allow_one_uninterrupted_start():
+    # Synthetic December 24 pattern. The old 3p/16A bound exhausted a 1.556 kWh
+    # remainder while stopped. ESS changes then interrupted each 1p/11A start.
+    f = ChargerFixture()
+    f.set("current", 11)
+    f.refresh(1)
+    control = FastControl(Capabilities(), Policy())
+    history = DeliveryBound()
+    origin = f.at
+    for _ in range(121):
+        _, o = await f.tick(amps=0)
+        o = replace(o, ev_progress=dict(usable=True, counter_received_at=origin.isoformat(),
+                                        entity_id="sensor.synthetic", counter_kwh=1162.185))
+        state = f.actuator.goe_control.planning_state(f.at, o)
+        o = history.observe(o, state, control.c, control.p)
+        f.refresh(5)
+    assert o.ev_progress["delivery_bound_kwh"] < .02
+    f.calls.clear()
+    plan = dict(id="synthetic", format=6, revision=1, execution_id="one", goals=[], grants=[],
+                execution={"protocol": 4}, intervals=[dict(start=f.at, end=f.at+15*MIN, house_kw=.4,
+                                                            pv_ac_kw=0., withdrawal_kwh=0.)],
+                flows=dict(grid_store=[0.], ess_kw=[0.], export_kw=[0.], dc_store=[0.], ev_kw=[2.53],
+                           one=[1], three=[0], amps_one=[11], amps_three=[0], ev_energy=[30., 31.556]))
+    for i in range(25):
+        state = f.actuator.goe_control.planning_state(f.at, o)
+        progress = dict(o.ev_progress, valid_until=(f.at + 30*SEC).isoformat())
+        o = history.observe(replace(o, at=f.at, house_kw=.4, pv_ac_kw=0., ess_power_kw=.3,
+                                    ev_progress=progress), state, control.c, control.p)
+        meter = DirectPeak(.1, .02, 4.429, .3, 7., 0., False, unassisted_import_kw=.4 + .01*(i % 3))
+        cmd = control.tick(o, f.at, plan, 1, direct=meter, require_direct=True, charger=state)
+        assert cmd.current_a == 11 and not cmd.prepare_phase
+        await f.actuator.apply_ev(cmd, 1, o)
+        f.refresh(1)
+    assert [data["option"] for _, _, data in f.calls if "option" in data] == ["2"]
+    assert not f.incidents
+    for missing in (replace(meter, unassisted_import_kw=None), replace(meter, unassisted_import_kw=17.)):
+        assert not control.tick(o, f.at, plan, 1, direct=missing, require_direct=True, charger=state).current_a
 
 
 def test_only_ev_power_already_in_the_p1_sample_can_be_subtracted():

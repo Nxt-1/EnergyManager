@@ -80,6 +80,10 @@ When a restart applies a changed usable capacity, recalculate total and per-band
 
 ## Delivered energy, return stock and reconciliation
 
+For live quantity limits, bound possible delivery since the cumulative meter reading separately from credited energy. Between consecutive fresh observations on one connection, count zero only for continuous confirmed stop with withdrawn permission and power below 100 W in magnitude. During continuous confirmed charging permission, use the larger endpoint power bound from the selected phase, acknowledged and pending currents, and measured draw. Require consistent phase and permission evidence. Include efficiency when converting to battery energy.
+
+Reserve maximum physical delivery through unknown periods including gaps, unconfirmed start or stop, phase transitions, time before observed history or after the last sample, and lost continuity across restart. Keep the accumulated bound through ordinary replans. Anchor it to the counter source, segment, total and receipt time. Use it for live exposure, handover and manual quantity checks. This bound never advances the meter, changes SoC or completes a goal.
+
 Use go-e Car connected to detect the actual home return. A future return projection cannot serve as a measurement. Reconcile only the affected scope and preserve independently valid progress.
 
 On return, accept the current valid, available vehicle SoC as the starting estimate even if Ford reports the same percentage without a physical sample time. For this untimed, unchanged reading require a usable go-e total counter. Anchor the estimate once at the current total, mark timing uncertain and add only later increments to that estimate. Apply the same rule to a persisted pending return (`post_trip`) on upgrade. Preserve source validation and reject known stale or pre-departure samples. An unchanged return cannot renew a manual reference, clear independent feedback faults or reset the stuck-SoC test.

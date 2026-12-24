@@ -152,12 +152,12 @@ def test_export_and_inverter_events_cannot_multiply_the_same_surplus():
     # Charge reduction before EV draw. Import stays at zero throughout.
     sent = o.at + timedelta(seconds=4)
     tick(5, ess_kw=0.)
-    assert not ha.direct_peak(ctl.c, sent+timedelta(seconds=1), sent).can_increase_ev
+    assert not ha.direct_peak(ctl.c, sent+timedelta(seconds=1), sent).ev_support_confirmed
     tick(6, grid_export_kw=0.)
-    assert not ha.direct_peak(ctl.c, sent+timedelta(seconds=2), sent).can_increase_ev
+    assert not ha.direct_peak(ctl.c, sent+timedelta(seconds=2), sent).ev_support_confirmed
     tick(7, grid_export_kw=.1)
     direct = ha.direct_peak(ctl.c, sent+timedelta(seconds=3), sent)
-    assert direct.can_increase_ev and direct.import_kw == 0
+    assert direct.ev_support_confirmed and direct.import_kw == 0
     assert direct.non_ev_import(o) == 0
     assert tick(8, grid_import_kw=.1, grid_export_kw=0.) == 0
     assert tick(9, grid_import_kw=0., ev_kw=0., ess_kw=.6, grid_export_kw=.6) == 0

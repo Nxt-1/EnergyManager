@@ -1,3 +1,9 @@
+## 6.1.23 - Keep EV starts independent of battery adjustments
+
+- EV charging can use available grid capacity while a battery adjustment is still being confirmed. Extra battery support still requires measured output and a subsequent P1 reading.
+- Time spent with the charger confirmed stopped no longer consumes the remaining EV charging allowance. Uncertain intervals still reserve possible energy delivery.
+- No settings changes are required.
+
 ## 6.1.22 - Keep scheduling during an appliance fault
 
 - An EV charging fault triggers a fresh household schedule without EV charging. Charging goals stay visible and on hold. Changing charger stop confirmations can no longer invalidate that independent schedule.

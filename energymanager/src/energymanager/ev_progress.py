@@ -12,12 +12,75 @@ from .live_inputs import Reading
 from .store import Store
 
 
+class DeliveryBound:
+    """Bound uncredited energy between counter updates without changing measured progress."""
+
+    def __init__(self) -> None:
+        self.anchor: tuple[Any, ...] | None = None
+        self.last_at: datetime | None = None
+        self.previous: tuple[Any, ...] | None = None
+        self.previous_kw = 0.
+        self.upper_kwh = 0.
+
+    def interrupt(self) -> None:
+        self.previous = None
+
+    def observe(self, o: Observation, charger: dict[str, Any] | None,
+                c: Capabilities, policy: Policy) -> Observation:
+        progress = o.ev_progress or {}
+        stamp = progress.get("counter_received_at")
+        if not stamp or not progress.get("usable") or progress.get("counter_issue"):
+            self.previous = None
+            return o
+        start = instant(stamp)
+        if start > o.at:
+            self.anchor = None
+            return o
+        anchor = (stamp, progress.get("counter_kwh"), progress.get("entity_id"), progress.get("segments"), c)
+        maximum = c.maximum_current_a * max(c.phases) * c.voltage / 1000
+        if anchor != self.anchor or self.last_at is None or self.last_at > o.at:
+            # No proof for time before the first observation, including after a restart.
+            self.anchor, self.last_at, self.previous = anchor, start, None
+            self.upper_kwh = 0.
+
+        state = charger or {}
+        pending = state.get("pending") or {}
+        phase = state.get("acknowledged_phase")
+        epoch = state.get("connection_epoch")
+        evidence = None
+        power = maximum
+        if (o.connected and o.ev_state_known and o.ev_phase_known and o.quality == "measured" and epoch is not None
+                and phase == o.ev_phases and phase in c.phases and not state.get("selector_transitioning")
+                and not pending.get("force") and not pending.get("phase")):
+            if (state.get("stopped") and state.get("force") == 1 and state.get("allowed") is False
+                    and state.get("stopped_since") and abs(o.ev_power_kw) < .1):
+                evidence = (epoch, phase, "stopped", state["stopped_since"])
+                power = 0.
+            elif (state.get("force") == 2 and state.get("allowed") and state.get("allowed_since")
+                  and state.get("current_a") and not state.get("phase_committed")):
+                evidence = (epoch, phase, "permitted", state["allowed_since"])
+                amps = max(state["current_a"], (pending.get("current") or {}).get("value", 0))
+                power = max(o.ev_power_kw, amps * phase * c.voltage / 1000)
+
+        seconds = (o.at - self.last_at).total_seconds()
+        bound = maximum
+        if (evidence and evidence == self.previous and instant(evidence[-1]) <= self.last_at
+                and seconds <= policy.measurement_max_age_seconds):
+            # Cover both ends of a current change. Never apply a later stop retroactively.
+            bound = max(self.previous_kw, power)
+        self.upper_kwh += bound * seconds * c.ev_efficiency / 3600
+        self.last_at, self.previous, self.previous_kw = o.at, evidence, power
+        return replace(o, ev_progress=dict(progress, delivery_bound_at=o.at.isoformat(),
+                                           delivery_bound_kwh=self.upper_kwh))
+
+
 class EVProgress:
     """Credit measured increments once, independently of plan and requirement IDs."""
 
     def __init__(self, store: Store) -> None:
         self.store = store
         self.feedback = EVFeedback(store)
+        self.delivery = DeliveryBound()
         self.automatic_observation: Observation | None = None
         self.state: dict[str, Any] = store.get("ev_progress", {})
 

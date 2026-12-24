@@ -104,22 +104,31 @@ class DirectPeak:
     ev_meter_ready: bool = False
     ev_at_meter_kw: float | None = None
     solar_surplus_kw: float | None = None
+    unassisted_import_kw: float | None = None
+    retained_supply_kw: float = 0.
+
+    @property
+    def ev_support_confirmed(self) -> bool:
+        return self.response_confirmed or self.ev_meter_ready
 
     @property
     def can_increase_ev(self) -> bool:
-        return self.response_confirmed or self.ev_meter_ready
+        """A usable import baseline still requires the separate per-amp exposure check."""
+        return self.ev_support_confirmed or self.unassisted_import_kw is not None
 
     def ev_support(self, observation: Observation) -> float:
-        if not self.can_increase_ev:
-            return 0.
         latest = self.measured_ess_kw if self.measured_ess_kw is not None else observation.ess_power_kw
-        return max(0., min(self.ess_kw, latest, observation.ess_power_kw))
+        verified = self.ess_kw if self.ev_support_confirmed else self.retained_supply_kw
+        return max(0., min(verified, latest, observation.ess_power_kw))
 
     def non_ev_import(self, observation: Observation) -> float:
         """Bound grid demand before adding the proposed EV load to the last P1 reading."""
         measured = max(0., observation.ev_power_kw)
         included = measured if self.ev_at_meter_kw is None else min(measured, self.ev_at_meter_kw)
         latest = self.measured_ess_kw if self.measured_ess_kw is not None else observation.ess_power_kw
+        if self.unassisted_import_kw is not None:
+            base = max(self.import_kw, self.unassisted_import_kw - self.ev_support(observation))
+            return base - included + max(0., min(0., self.ess_kw) - latest)
         # Reduced supply or increased charging consumes room immediately. Never pre-credit the reverse.
         return self.import_kw - included + max(0., self.ess_kw - latest)
 

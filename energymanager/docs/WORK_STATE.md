@@ -12,7 +12,9 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
-**[Appliance fault isolation](specifications/PLANNING.md) · 6.1.22.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements C at the user's request. Isolated `codex/appliance-fault-isolation` after 6.1.21 on main. Verify EV and dishwasher fault exclusion, measured demand, recovery and admission before direct main release. Keep battery retries and grid protection unchanged. See `checkpoints/appliance-fault-isolation.md`.
+**[EV starts during battery adjustments](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.1.23.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements A and B itself by user request on `codex/ev-independent-start` from 70a9199. Verify independent meter headroom and the unmeasured EV delivery bound offline before direct release to main. Quarter rollover and status text deferred. See `checkpoints/ev-independent-start.md`.
+
+**[Appliance fault isolation](specifications/PLANNING.md) · 6.1.22.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements C at the user's request. Isolated `codex/appliance-fault-isolation` after 6.1.21 on main. Integrated on [70a9199](https://github.com/Nxt-1/EnergyManager/commit/70a9199fe02eba1fcf27db807209a8e815ff3e23). [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/51599942550) running at last check. Publication and image verification pending. Keep battery retries and grid protection unchanged. See `checkpoints/appliance-fault-isolation.md`.
 
 **[Automatic ESS surplus charging](specifications/ESS.md#automatic-solar-surplus-charging) · 6.1.21.** Local architecture and implementation chat `01a2a831-2557-76c0-b46a-4d817997d775` by user request. Isolated `codex/ess-surplus` from 9dc4d10. Verify automatic measured PV capture and existing dispatch safeguards offline, then release directly to main. See `checkpoints/ess-surplus.md`. No installation.
 

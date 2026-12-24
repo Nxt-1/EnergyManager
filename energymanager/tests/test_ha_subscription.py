@@ -248,12 +248,17 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         await asyncio.gather(history, return_exceptions=True)
 
 
-async def test_ev_headroom_requires_post_ess_response_p1(installation):
+@pytest.mark.parametrize("tight", [False, True])
+async def test_ev_headroom_requires_post_ess_response_p1(installation, tight):
     app, ha, _, sockets, events, _, _, push = installation
     events["release"].set()
     await eventual(lambda: ha.subscription.ready)
     app.control_task.cancel()
     await asyncio.gather(app.control_task, return_exceptions=True)
+    # Six minutes elapsed. 466 Wh leaves ~3.56 kW for the rest of the quarter,
+    # enough only once the P1 actually sees the 1 kW battery response.
+    if tight:
+        await push("quarter_import_kwh", .466)
     await push("grid_import_kw", 3.5)
     await push("ev_kw", 1.38)
     await push("connected", "on")
@@ -282,18 +287,26 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation):
         command = FastControl(c,s.policy).tick(replace(o,monthly_peak_kw=4.),now,plan,app.revision,direct=replace(direct,monthly_peak_kw=4.),require_direct=required)
         return direct, command.ev_kw
 
+    def check_pending():
+        direct, ev = current()
+        assert not direct.response_confirmed and direct.ev_support(before) == 0
+        if tight:
+            assert ev <= 1.38
+        else:
+            assert ev == pytest.approx(2.3)
+
     wanted = Command(app.revision, plan["id"], at, 0, 1., 1, 0, 4., "Synthetic ESS discharge")
     await app.actuator.apply_ess(wanted, app.revision)
     assert app.actuator.ess_ack[1] == -1000
-    assert not current()[0].response_confirmed and current()[1] <= 1.38
+    check_pending()
 
     # A P1 update after successful acknowledgement but before the inverter readback still lacks response evidence.
     await push("grid_import_kw", 2.6)
     await eventual(lambda: ha.inputs.number("grid_import_kw", app.now()) == 2.6)
-    assert not current()[0].response_confirmed and current()[1] <= 1.38
+    check_pending()
     await push("ess_kw", 1.)
     await eventual(lambda: ha.inputs.number("ess_kw", app.now()) == 1.)
-    assert not current()[0].response_confirmed and current()[1] <= 1.38
+    check_pending()
 
     # An attribute-only state diff cannot use its metadata time as a new meter reading.
     metadata_at = app.now()
@@ -301,7 +314,7 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation):
         "sensor.grid_import_kw": {"+": {"lu": metadata_at.timestamp(), "a": {"icon": "mdi:flash"}}}
     }}})
     await eventual(lambda: ha.inputs.readings["grid_import_kw"].reported_at == metadata_at)
-    assert not current()[0].response_confirmed and current()[1] <= 1.38
+    check_pending()
 
     # A new P1 sample can report the same value as the pre-response sample.
     await push("grid_import_kw", 2.6)
@@ -314,11 +327,22 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation):
     await push("ess_kw", 1.005)
     await eventual(lambda: ha.inputs.number("ess_kw", app.now()) == 1.005)
     changed, available = current()
-    assert not changed.response_confirmed and changed.can_increase_ev
+    assert not changed.response_confirmed and changed.ev_support_confirmed
     assert changed.import_kw == 2.6 and available == ev
     assert changed.ev_support(ha.cached_observation(c, app.now())) == 1.
-    assert not ha.direct_peak(c, app.now(), ev_sent_at=app.now()).can_increase_ev
-    assert not ha.direct_peak(c, app.now(), ess_sent_at=app.now()).can_increase_ev
+    sent = app.now()
+    waiting = ha.direct_peak(c, app.now(), ess_sent_at=sent, ess_requested_kw=1.2)
+    assert not waiting.ev_support_confirmed and waiting.can_increase_ev
+    assert waiting.ev_support(ha.cached_observation(c, app.now())) == 1.
+    assert waiting.non_ev_import(ha.cached_observation(c, app.now())) == pytest.approx(2.6 - 1.38)
+    await push("ess_kw", .8)
+    await eventual(lambda: ha.inputs.number("ess_kw", app.now()) == .8)
+    waiting = ha.direct_peak(c, app.now(), ess_sent_at=sent, ess_requested_kw=1.2)
+    assert waiting.ev_support(ha.cached_observation(c, app.now())) == .8
+    assert waiting.non_ev_import(ha.cached_observation(c, app.now())) == pytest.approx(2.8 - 1.38)
+    assert not ha.direct_peak(c, app.now(), ess_sent_at=sent, ev_sent_at=app.now()).can_increase_ev
+    stale = ha.direct_peak(c, app.now()+timedelta(seconds=31), ess_sent_at=sent)
+    assert not stale.can_increase_ev
 
 
 async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
