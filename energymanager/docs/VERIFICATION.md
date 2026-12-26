@@ -2,6 +2,10 @@
 
 Check revision and scope against [Architecture](ARCHITECTURE.md). Preserve original evidence in the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). Moved files are listed in `checkpoints/storage-migration-2026-11-13/migration.json`.
 
+## 6.2.3 EV meter timing
+
+December 26 offline replay restored 6 A at 43% SoC. See `test_ev_start_coverage.py` and `test_v6_application.py` for charge limits and handover.
+
 ## 6.2.0 EV and ESS feedback
 
 Both December 24 stops held 8 A in offline replay. See `checkpoints/ess-control-620.md` for assumptions, comparisons and exceptions.
@@ -127,13 +131,13 @@ Saved history was analyzable at 2,792 of 2,846 quarter boundaries. Six observed 
 
 ## Ford Puma and go-e evidence
 
-User-operated testing on 15–16 November accepted the [working envelope](specifications/EV.md#ford-puma--go-e-operating-constraints) with stated limits. Larger current reductions caused persistent stops, including 2 A/5 s. One-amp reductions passed two 30-minute tests at 30 s and one at 5 s. Before later mixed runs, the phase-only sequence had 46 successful transitions and one failed three-phase start. Two mixed runs totaling about 119 min had 28/28 phase transitions, 480 one-amp drops and 48 direct 6→16 A increases, without reported faults or sampled delivery interruption after startup. Small negative samples preceded all 28 mixed restarts. Five-second sampling cannot exclude briefer interruptions. Keep the accepted three-phase extrapolation and hardware uncertainty distinct. Ford app/climate interventions recovered observed sessions without establishing device-side recovery policy or root cause. Original evidence is in `evidence/ev-error-investigation/`.
+The [working envelope](specifications/EV.md#ford-puma--go-e-operating-constraints) reflects 15–16 November user tests. Larger reductions, including 2 A/5 s, caused persistent stops. One-amp reductions passed three 30-minute tests, twice at 30 s intervals and once at 5 s. Phase-only testing had 46 successful transitions and one failed three-phase start. Two mixed runs (~119 min) had 28/28 transitions, 480 one-amp drops and 48 direct 6→16 A increases without reported faults or sampled interruption after startup. Small negative samples preceded all 28 restarts. Five-second sampling could miss shorter interruptions. Three-phase extrapolation and hardware uncertainty remain distinct. Ford app/climate recovery established neither cause nor device recovery policy. See `evidence/ev-error-investigation/`.
 
-The retained 15 November test logs show about 1–3 s for stop confirmation and 0–1 s from selector request to the test's start request at whole-second resolution.
+15 November logs (whole-second resolution) showed about 1–3 s to confirm stop and 0–1 s between selector and start requests.
 
 In the 16 November mixed runs (`20261116T160113` and `20261116T174202`), successful transitions took about 91–93 s overall with 6 A already configured. The first positive power samples appeared about 25–30 s into the block following the restart request. These traces leave application selector readiness, stopped current preparation and the split after the start request unmeasured. The EV charging errors architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` retains the analyses. The test automation is in `research/ev-error-investigation/ev-mixed-test.yaml`.
 
-In the retained 8 November backup comparison, 6 A starts with no preceding selector write recorded had median request-to-sampled-delivery times of 34.9 s on one phase (26 successful starts) and 35.2 s on three phases (four successful starts). The force request and first sample bound these observations. The [EV forecast](specifications/EV.md#planning-forecast) records the approved defaults.
+In the 8 November backup, successful 6 A starts without a recorded selector write took a median 34.9 s on one phase (26 starts) and 35.2 s on three (four starts), measured from force request to first sampled delivery. See [EV forecast defaults](specifications/EV.md#planning-forecast).
 
 The separate incident `c29652d93af042009046da0f4315aff3` showed one-phase charging, a planned stop and failed three-phase 6 A delivery. Recovery did not reboot. Hours later manual acknowledgement preceded successful one-phase charging. It does not establish immediate or same-phase recovery. EV-A015 offline evidence in `checkpoints/ev-a015/implementation.md` uses fake device frames, delayed readback, both phase transitions and independent timing/source audit. No live validation of the delivered protocol follows.
 

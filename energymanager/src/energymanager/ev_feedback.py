@@ -156,15 +156,22 @@ class EVFeedback:
         if manual.get("enabled"):
             energy = min(s.get("capacity_kwh", manual["capacity_kwh"]), manual["reference_kwh"] + manual["delivered_kwh"])
             anchor = s.get("counter")
+            checked = instant(anchor["at"]) if anchor else None
+            # A valid idle total stays current. Once power flows, reading the cache
+            # again must not extend the time allowed for the meter to respond.
+            if checked and not progress.get("counter_issue"):
+                baseline = progress.get("charging_since") or progress.get("counter_at")
+                if baseline:
+                    checked = max(checked, instant(baseline))
             usable = (manual["status"] in ("active", "completed") and automatic.connected
                       and anchor is not None and anchor["source"] == manual["counter_source"]
-                      and -5 <= (at - instant(anchor["at"])).total_seconds() <= policy.measurement_max_age_seconds
+                      and checked is not None and -5 <= (at - checked).total_seconds() <= policy.measurement_max_age_seconds
                       and not progress.get("counter_stalled"))
             known = bool(usable)
             valid_until = None
             if usable:
-                assert anchor is not None
-                valid_until = (instant(anchor["at"]) + timedelta(seconds=policy.measurement_max_age_seconds)).isoformat()
+                assert checked is not None
+                valid_until = (checked + timedelta(seconds=policy.measurement_max_age_seconds)).isoformat()
             progress.update(usable=bool(usable), estimated_kwh=energy, uncertain=True,
                             source="manual SoC + go-e total energy", cause=None if usable else "manual_reference",
                             issue=None if usable else "Manual reference or charging counter unavailable",

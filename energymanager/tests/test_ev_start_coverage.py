@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 import pytest
 from test_v6_replay import SEC, MIN, START, inputs, idle
 from test_goe import ChargerFixture
-from energymanager.ev_progress import DeliveryBound
 
 from energymanager.control import FastControl
 from energymanager.domain import Capabilities, Goal, Observation, Policy
@@ -103,14 +102,15 @@ def test_phase_preparation_reports_the_limiting_check():
         (split(8, 12, following=2.5), "next quarter-hour"),
         (split(8, 12, complete=False), "full quarter-hour"),
         (split(8, 12, progress=dict(usable=True, valid_until=at+SEC)), "charging time"),
-        (split(8, 12, progress=dict(usable=True, valid_until=at+MIN, counter_received_at=at-60*SEC)),
-         "EV energy meter"),
         (split(8, 12, meter=dict(import_kw=40.)), "peak limit"),
         (split(8, 600, meter=dict(import_kw=40.)), "grid connection"),
     ]:
         assert command.prepare_phase and not command.current_a, command
         assert detail in command.reason
     assert split(8, 12).current_a == 6
+    idle = dict(usable=True, valid_until=at + MIN, counter_received_at=at - 60 * SEC)
+    assert split(8, 12, progress=idle).current_a == 6
+    assert split(8, 12, progress=idle, following=2.5).current_a == 0
 
 
 async def test_confirmed_preparation_explains_wait_even_with_old_current_pending():
@@ -146,16 +146,12 @@ async def test_stopped_counter_and_repeated_battery_writes_allow_one_uninterrupt
     f.set("current", 11)
     f.refresh(1)
     control = FastControl(Capabilities(), Policy())
-    history = DeliveryBound()
     origin = f.at
     for _ in range(121):
         _, o = await f.tick(amps=0)
-        o = replace(o, ev_progress=dict(usable=True, counter_received_at=origin.isoformat(),
-                                        entity_id="sensor.synthetic", counter_kwh=1162.185))
-        state = f.actuator.goe_control.planning_state(f.at, o)
-        o = history.observe(o, state, control.c, control.p)
         f.refresh(5)
-    assert o.ev_progress["delivery_bound_kwh"] < .02
+    o = replace(o, ev_progress=dict(usable=True, counter_received_at=origin.isoformat(),
+                                    entity_id="sensor.synthetic", counter_kwh=1162.185))
     f.calls.clear()
     plan = dict(id="synthetic", format=6, revision=1, execution_id="one", goals=[], grants=[],
                 execution={"protocol": 4}, intervals=[dict(start=f.at, end=f.at+15*MIN, house_kw=.4,
@@ -165,8 +161,7 @@ async def test_stopped_counter_and_repeated_battery_writes_allow_one_uninterrupt
     for i in range(25):
         state = f.actuator.goe_control.planning_state(f.at, o)
         progress = dict(o.ev_progress, valid_until=(f.at + 30*SEC).isoformat())
-        o = history.observe(replace(o, at=f.at, house_kw=.4, pv_ac_kw=0., ess_power_kw=.3,
-                                    ev_progress=progress), state, control.c, control.p)
+        o = replace(o, at=f.at, house_kw=.4, pv_ac_kw=0., ess_power_kw=.3, ev_progress=progress)
         meter = DirectPeak(.1, .02, 4.429, .3, 7., 0., False, unassisted_import_kw=.4 + .01*(i % 3))
         cmd = control.tick(o, f.at, plan, 1, direct=meter, require_direct=True, charger=state)
         assert cmd.current_a == 11 and not cmd.prepare_phase
@@ -184,6 +179,52 @@ def test_only_ev_power_already_in_the_p1_sample_can_be_subtracted():
     assert direct.non_ev_import(o) == pytest.approx(1.62)
     assert direct.non_ev_import(replace(o, ev_power_kw=0.)) == 3.
     assert replace(direct, ev_at_meter_kw=0.).non_ev_import(o) == 3.
+
+
+@pytest.mark.parametrize("legacy_bound", [None, 25.82247])
+def test_december_26_idle_start_uses_available_total_even_after_hours(legacy_bound):
+    from test_first_slice import tiny
+    from test_publication_closed_loop import result_for, scheduled_flows
+
+    s = tiny(ev=18.748, automatic_peak_kw=3.5)
+    at = s.observation.at
+    caps = replace(s.capabilities, ev_capacity_kwh=43.6)
+    duration = timedelta(hours=3.052 / (1.38 * caps.ev_efficiency))
+    s = replace(s, capabilities=caps, goals=(Goal("ev", "SYNTHETIC", at + 16 * 60 * MIN, 50),),
+                intervals=(replace(s.intervals[0], end=at + duration),))
+    plan = result_for(s, scheduled_flows(s, [1.38]))
+    assert plan["flows"]["ev_energy"][-1] == pytest.approx(21.8)
+    progress = dict(usable=True, valid_until=at + 30 * SEC, counter_received_at=at - 316 * MIN,
+                    estimated_kwh=18.748, reported_kwh=18.748, counter_kwh=1162.638)
+    if legacy_bound is not None:
+        progress.update(delivery_bound_kwh=legacy_bound, delivery_bound_at=at)
+    o = replace(s.observation, ev_kwh=18.748, ev_power_kw=0., ev_progress=progress)
+    control = FastControl(s.capabilities, s.policy)
+    stopped = dict(force=1, allowed=False, current_a=6, stopped=True)
+    assert control.tick(o, at, plan, 1, charger=stopped).current_a == 6
+    for bad in (dict(usable=False), dict(valid_until=at - SEC)):
+        invalid = replace(o, ev_progress=dict(progress, **bad))
+        assert not control.tick(invalid, at, plan, 1, charger=stopped).current_a
+
+
+@pytest.mark.parametrize("limit", ["quantity", "stock"])
+def test_manual_limit_includes_active_meter_lag_and_future_stop_time(limit):
+    from test_ev_live_protection import example
+
+    s, plan = example(1.38)
+    at = s.observation.at
+    # 31 seconds to stop = 10.695 Wh. Two seconds of unreported draw add 0.69 Wh.
+    manual = dict(enabled=True, status="active", goal=dict(deadline=at + 5 * MIN),
+                  quantity_kwh=1., delivered_kwh=.989 if limit == "quantity" else 0.,
+                  limit_kwh=s.observation.ev_kwh + (.011 if limit == "stock" else 1.))
+    progress = dict(usable=True, valid_until=at + 30 * SEC, counter_received_at=at - 2 * SEC, manual=manual)
+    o = replace(s.observation, ev_progress=progress, ev_power_kw=1.38)
+    active = dict(force=2, allowed=True, allowed_since=at - 20 * SEC, current_a=6)
+    control = FastControl(s.capabilities, s.policy)
+    held = control.tick(o, at, plan, 1, charger=active)
+    assert held.current_a == 0 and "EV energy meter" in held.reason
+    caught_up = replace(o, ev_progress=dict(progress, counter_received_at=at))
+    assert control.tick(caught_up, at, plan, 1, charger=active).current_a == 6
 
 
 def test_manual_residual_and_deadline_have_independent_limits():

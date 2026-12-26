@@ -8,7 +8,8 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 from .domain import Observation, Snapshot, encode, instant, json_data
-from .v6.handover import residual, acknowledged, remaining_waveform, possible_ev
+from .v6.handover import residual, acknowledged, remaining_waveform
+from .ev_progress import meter_lag_kwh
 from .v6.archive import pack, unpack
 from .v6.capture import capture
 from .v6.decisions import offer
@@ -324,7 +325,7 @@ def admit(
         ):
             errors.append("Changed or expired EV progress evidence")
     if m.get("enabled") and active_ev:
-        pending = possible_ev(s.capabilities,o,at)
+        pending = meter_lag_kwh(o, at, s.capabilities, s.policy)
         if (
             m.get("goal") != before.get("goal")
             or m["quantity_kwh"] != before["quantity_kwh"]

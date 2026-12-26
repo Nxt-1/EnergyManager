@@ -784,6 +784,28 @@ async def test_18_20_lost_reply_after_newer_commit(app, monkeypatch):
     assert app.accepted is None
 
 
+def test_idle_total_cannot_disqualify_handover_or_supply_active_evidence():
+    from test_ev_live_protection import example
+    from energymanager.v6.handover import intervening
+
+    s, plan = example(0.)
+    for row in plan["intervals"]:
+        row["dishwasher_kw"] = 0.
+    at = s.observation.at + timedelta(seconds=10)
+    progress = dict(usable=True, counter_at=at, counter_received_at=at - timedelta(hours=5),
+                    delivery_bound_at=at, delivery_bound_kwh=303.)
+    idle = replace(s.observation, at=at, ev_progress=progress)
+    later = at + timedelta(seconds=1)
+    gap = intervening(s, plan, idle, later, {}, None)
+    assert gap and gap["ev_max_kwh"] == gap["forecast_ev_kwh"] == 0
+    assert gap["import_max_kwh"] == pytest.approx(s.capabilities.grid_connection_kw / 3600)
+    assert intervening(s, plan, idle, later, {}, (at - timedelta(minutes=5), at)) is None
+    assert intervening(s, plan, replace(idle, ev_power_kw=1.38), later, {}, None) is None
+    for issue in (dict(counter_stalled=True), dict(counter_issue="unavailable")):
+        missing = replace(idle, ev_progress=dict(progress, **issue))
+        assert intervening(s, plan, missing, later, {}, None) is None
+
+
 @pytest.mark.asyncio
 async def test_08_16_18_progress_before_conditional_activation(app, monkeypatch):
     from test_first_slice import tiny

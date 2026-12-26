@@ -201,6 +201,30 @@ def test_manual_scope_and_measurement_failures_require_confirmation_without_auto
     store.close()
 
 
+def test_manual_idle_total_is_available_until_real_loss_or_stall(tmp_path):
+    store = Store(tmp_path / "synthetic.sqlite")
+    progress = EVProgress(store)
+    cached = replace(meter(0, 100), maximum_read_age=None)
+    progress.update(sample(), cached, cached.entity_id, C, P)
+    g = confirm(progress)
+    idle = progress.update(sample(3600), cached, cached.entity_id, C, P, (g,))
+    assert idle.ev_state_known and idle.ev_progress["usable"]
+    assert idle.ev_progress["manual"]["delivered_kwh"] == 0
+    assert idle.ev_progress["counter_received_at"] == AT.isoformat()
+    assert idle.ev_progress["valid_until"] == (idle.at + timedelta(seconds=30)).isoformat()
+    assert not manual_update(progress, 3631, None, g).ev_state_known
+    for seconds in (3640, 3645, 3671):
+        drawing = replace(sample(seconds), ev_power_kw=1.38)
+        o = progress.update(drawing, cached, cached.entity_id, C, P, (g,))
+        assert o.ev_state_known == (seconds < 3671)
+        if o.ev_state_known:
+            assert o.ev_progress["valid_until"] == (AT + timedelta(seconds=3670)).isoformat()
+    assert o.ev_progress["counter_stalled"]
+    restored = manual_update(progress, 3673, 100.01, g)
+    assert restored.ev_state_known and restored.ev_progress["manual"]["delivered_kwh"] == pytest.approx(.009)
+    store.close()
+
+
 def test_manual_cannot_bypass_missing_counter_or_stall_and_continuous_gap_counts_once(tmp_path):
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)

@@ -7,7 +7,7 @@ from math import isfinite
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..domain import Capabilities, Interval, Observation, Snapshot, instant, json_data
+from ..domain import Interval, Observation, Snapshot, instant, json_data
 from ..ev_timing import ExecutionTimeline, routine_off_remaining
 from ..execution import transition_trace, freeze_execution
 from .archive import unpack
@@ -111,21 +111,6 @@ def remaining_waveform(
     return cursor == end
 
 
-def possible_ev(c: Capabilities, o: Observation, at: datetime) -> float:
-    """Upper bound only. A cumulative reading never advances on a timer."""
-    progress = o.ev_progress or {}
-    stamp = progress.get("counter_received_at")
-    since = min(o.at, instant(stamp)) if stamp else o.at
-    maximum = c.maximum_current_a * max(c.phases) * c.voltage / 1000 * c.ev_efficiency
-    elapsed = max(0., (at - since).total_seconds())
-    bound = progress.get("delivery_bound_kwh")
-    through = progress.get("delivery_bound_at")
-    if stamp and through and bound is not None and 0 <= bound and since <= instant(through) <= min(o.at, at):
-        # Unobserved time after the last evidence still carries full physical exposure.
-        return bound + (at - instant(through)).total_seconds() * maximum / 3600
-    return elapsed * maximum / 3600
-
-
 def intervening(
     s: Snapshot,
     plan: dict[str, Any],
@@ -152,10 +137,17 @@ def intervening(
     stock_h = (at - ess).total_seconds() / 3600
     f = plan["flows"]
     expected = imported = before_meter = 0.0
-    stamp = (o.ev_progress or {}).get("counter_received_at")
+    # The last change of an idle, available total can predate this quarter.
+    # Only ongoing delivery needs a counter-to-adoption power bound.
+    progress = o.ev_progress or {}
+    stamp = progress.get("counter_received_at")
+    drawing = o.ev_power_kw >= 0.1
+    if (not drawing and progress.get("usable") and not progress.get("counter_issue")
+            and not progress.get("counter_stalled")):
+        stamp = progress.get("counter_at")
     counter = min(o.at, instant(stamp)) if stamp else o.at
     if (
-        (counter < s.intervals[0].start and o.ev_power_kw >= 0.1)
+        (counter < s.intervals[0].start and drawing)
         or counter < q
         or (at - counter).total_seconds() > s.policy.measurement_max_age_seconds
     ):
@@ -173,7 +165,7 @@ def intervening(
             return None
         if row["dishwasher_kw"] and not (plan.get("appliance") or {}).get("started_at"):
             return None
-        if right > counter and (f["ev_kw"][i] or o.ev_power_kw >= 0.1):
+        if right > counter and (f["ev_kw"][i] or drawing):
             if (
                 not o.connected
                 or not o.ev_state_known
@@ -186,7 +178,7 @@ def intervening(
                 or state.get("current_a") != f["amps_one"][i] + f["amps_three"][i]
                 or o.ev_phases != f["one"][i] + 3 * f["three"][i]
                 or state.get("acknowledged_phase", state.get("phase")) != o.ev_phases
-                or o.ev_power_kw < 0.1
+                or not drawing
                 or f["ev_kw"][i] <= 0
             ):
                 return None
@@ -205,7 +197,9 @@ def intervening(
                 / 3600
             )
         imported += f["import_kw"][i] * max(0.0, (right - max(left, meter)).total_seconds()) / 3600
-    upper = possible_ev(c, o, at)
+    # Independent proof for a conditional peak grant, limited to the fresh interval above.
+    maximum_kw = c.maximum_current_a * max(c.phases) * c.voltage / 1000
+    upper = maximum_kw * (at - counter).total_seconds() * c.ev_efficiency / 3600 if drawing else 0.
     if expected > upper + 1e-9 or o.ev_kwh + upper > c.ev_capacity_kwh + 1e-9:
         return None
     return json_data(

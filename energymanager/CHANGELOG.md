@@ -1,3 +1,9 @@
+## 6.2.3 - Start EV charging after long idle periods
+
+- An unchanged go-e energy total can no longer consume the car's remaining charge while the charger is idle or disconnected. This also applies to a confirmed manual SoC.
+- During charging, EnergyManager allows for a short delay between measured power and the next energy reading. Unavailable inputs, stalled meters, start and stop timing, and quarter-hour limits keep their separate checks.
+- No settings changes are required.
+
 ## 6.2.2 - Charger feedback and peak approvals
 
 - Current, phase and start or stop commands can be confirmed by matching values on a newer go-e update even when individual Home Assistant timestamps stay unchanged. Current reductions and phase switches keep their physical timing limits.

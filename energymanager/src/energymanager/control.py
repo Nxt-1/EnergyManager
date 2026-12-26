@@ -11,7 +11,7 @@ import asyncio
 
 from .domain import Capabilities, Observation, Policy, instant
 from .live_peak import DirectPeak, LivePeak
-from .v6.handover import possible_ev
+from .ev_progress import meter_lag_kwh
 from .ev_timing import CURRENT_STEP_SECONDS
 from .goe import GoEReadings, GoEControl
 from .execution import requested_mode
@@ -109,7 +109,7 @@ class FastControl:
             deadline = min(deadline, instant(manual["goal"]["deadline"]))
             remaining = min(remaining, manual["quantity_kwh"] - manual["delivered_kwh"],
                             manual["limit_kwh"] - o.ev_kwh)
-        unmetered = possible_ev(self.c, o, at)
+        unmetered = meter_lag_kwh(o, at, self.c, self.p)
         return self.peak.exposure_blocker(o, at, plan, position, power, remaining - unmetered,
                                           deadline, grants, direct, charger, unmetered_kwh=unmetered)
 
@@ -416,7 +416,8 @@ class FastControl:
         manual_allowed = True
         if manual.get("enabled"):
             manual_allowed = manual["status"] == "active" and at < instant(manual["goal"]["deadline"])
-            remaining = min(manual["quantity_kwh"] - manual["delivered_kwh"], manual["limit_kwh"] - o.ev_kwh) - possible_ev(c,o,at)
+            remaining = min(manual["quantity_kwh"] - manual["delivered_kwh"], manual["limit_kwh"] - o.ev_kwh)
+            remaining -= meter_lag_kwh(o, at, c, p)
             manual_kw = max(0.0, remaining) / c.ev_efficiency / period_h if manual_allowed else 0.0
             if ev + 1e-9 >= minimum > manual_kw + 1e-9:
                 wait_reason = "Remaining manual charge allowance cannot cover the minimum current"

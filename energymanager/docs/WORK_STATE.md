@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 26 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.1** · [4754ad5](https://github.com/Nxt-1/EnergyManager/commit/4754ad52a693ac001d462c959ff83c31d1900080) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51925567424/job/160545262263). |
-| Last independently verified image | **6.2.1** · 4754ad5 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:345050fe03a92e611a6658bf5f21855ed1ab2f490dbba579f1c0e646c286e83b`. |
+| Last confirmed publication | **6.2.2** – [ddc8dff](https://github.com/Nxt-1/EnergyManager/commit/ddc8dff5087818aba42e177d2c8436b990c5dcd6) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51967193917/job/160677736915). |
+| Last independently verified image | **6.2.2** – ddc8dff | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:3bc3e273ab90408bdfb626c287b4dc4243aac7a29af3051fc5c7d4dbc378b941`. |
 | Last operator-reported installation | **6.1.21** | Operator reported using 6.1.21 on 24 December. |
 
 ## Active implementations
 
-**Control review.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, branch `codex/control-review` from 4754ad5. A–L addressed locally. The charger uses fresh matching device feedback. Peak questions stay visible with actions disabled during rechecks. ESS history review closed without changes. The Windows process-detection test remains blocked by local tasklist access, reproduced on unchanged 6.2.1. User authorized direct release as 6.2.2. Verify the integrated revision in CI and confirm publication and registry provenance separately. No installation. The reported EV energy allowance issue is under separate investigation.
+**[EV meter timing](specifications/EV.md#delivered-energy-return-stock-and-reconciliation) – 6.2.3.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, branch `codex/ev-meter-623` from ddc8dff. User authorized removing historical delivery reservations and releasing directly to main. Offline replay restored the scheduled 6 A and 111 focused tests passed. See [evidence](VERIFICATION.md#623-ev-meter-timing). Confirm integrated CI, publication and registry provenance separately. No installation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

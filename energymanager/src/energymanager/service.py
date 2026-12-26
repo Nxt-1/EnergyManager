@@ -19,10 +19,10 @@ from .diagnostics import safe_content
 from .control import Actuator, Command, FakeActuator, FastControl, GuardedActuator, required_ev_open
 from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, Policy, Snapshot, daily_goals, instant, json_data
-from .v6.handover import acknowledged, remaining_waveform, possible_ev
+from .v6.handover import acknowledged, remaining_waveform
 from .publication import admit, check_execution_context
 from .ess_history import StrategyHistory
-from .ev_progress import EVProgress, progress_warning
+from .ev_progress import EVProgress, meter_lag_kwh, progress_warning
 from .required_work import capture_required_work, close_required_work, credit_required_work
 from .execution import freeze_execution
 from .ev_timing import RESTART_SETTLE_SECONDS
@@ -535,7 +535,6 @@ class Application:
         try:
             observation = self.ha.cached_observation(self.snapshot.capabilities, at)
         except (ValueError, KeyError) as exc:
-            self.ev_progress.delivery.interrupt()
             self.observation = replace(previous, quality="unknown")
             if self.planning_activity.get("stage") == "quarter_meter":
                 self.requested.set()  # Surface genuine input loss through the normal path.
@@ -570,10 +569,6 @@ class Application:
         else:
             self.observation = replace(observation, ev_kwh=previous.ev_kwh,
                                        ev_state_known=previous.ev_state_known, ev_progress=previous.ev_progress)
-        if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control:
-            self.observation = self.ev_progress.delivery.observe(
-                self.observation, self.charger_at(at), self.snapshot.capabilities, self.policy
-            )
         if (self.planning_activity.get("stage") == "quarter_meter"
                 and not self.ha.planning_quarter_pending(self.snapshot.capabilities, at, self.observation)):
             self.requested.set()
@@ -1402,7 +1397,7 @@ class Application:
         manual = (progress or {}).get("manual") or {}
         if manual.get("enabled") and (manual["status"] != "active" or at >= instant(manual["goal"]["deadline"])
                 or min(manual["quantity_kwh"]-manual["delivered_kwh"],manual["limit_kwh"]-observation.ev_kwh)
-                   <= possible_ev(self.snapshot.capabilities,observation,at)):
+                   <= meter_lag_kwh(observation, at, self.snapshot.capabilities, self.policy)):
             return False
         return observation.ev_state_known and observation.ev_phase_known
 
