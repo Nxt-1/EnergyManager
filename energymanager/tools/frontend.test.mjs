@@ -1972,8 +1972,8 @@ test('An unprofiled running dishwasher shows household accounting instead of a s
   const page = {root, library:{managed, profiles:{}}, deadlinePicker:{value:'synthetic'}};
   ApplianceProfilesPage.prototype.renderManaged.call(page);
   const warning = elements['[data-managed-warning]'];
-  assert.match(warning.textContent, /running.*household use.*no usable power profile/i);
-  assert.doesNotMatch(warning.textContent, /Start now/);
+  assert.match(warning.textContent, /dishwasher.*household use.*no usable power profile/i);
+  assert.doesNotMatch(warning.textContent, /running|finished|start now/i);
   assert.equal(elements['[data-profile-command="run-ready"]'].disabled, true);
   managed.unprofiled_running = false;
   ApplianceProfilesPage.prototype.renderManaged.call(page);

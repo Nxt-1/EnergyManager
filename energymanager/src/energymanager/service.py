@@ -586,11 +586,11 @@ class Application:
 
     def planning_evidence(self) -> ReplanningEvidence:
         """Select evidence at capture time too, since a cycle can finish between forecast reads."""
-        run = self.appliance_runs.correction_run()
-        if not run or not isinstance(self.forecast, InstallationForecast) or not self.forecast.background.meter:
+        separated = isinstance(self.forecast, InstallationForecast) and self.forecast.background.meter
+        key = self.appliance_runs.correction_key() if separated else None
+        if key is None:
             self.run_correction = None
             return self.replanning
-        key = (run["id"], run["program"])
         if self.run_correction is None or self.run_correction[0] != key:
             self.run_correction = (key, self.replanning.fork())
         return self.run_correction[1]
@@ -610,11 +610,10 @@ class Application:
         correction = self.replanning.forecast(separated, prepared)
         if evidence is self.replanning:
             return correction
-        idle = self.appliance_runs.saved["idle"]
-        if background is None or not idle or idle["entity"] != self.forecast.background.meter:
-            return evidence.forecast(replace(observation, quality="unknown"), prepared)
-        # Capture adds measured standby once outside the background series.
-        house_kw = max(background, observation.house_kw - idle["power_w"] / 1000)
+        # The total house meter already includes the appliance. Only remove standby
+        # counted separately in capture, even when the dedicated meter has dropped out.
+        idle = self.appliance_runs.standby_w()
+        house_kw = max(background or 0., observation.house_kw - (idle or 0.) / 1000)
         return evidence.forecast(replace(observation, house_kw=house_kw), prepared)
 
     async def forecast_loop(self) -> None:
@@ -991,7 +990,7 @@ class Application:
             errors.append("Permission revision changed")
         run=result.get("appliance")
         if run:
-            actual=self.appliance_runs.run or {}
+            actual = self.appliance_runs.active_run() or {}
             if any(run.get(k)!=actual.get(k) for k in ("id","revision","started_at")) or actual.get("phase") not in ("queued","running"):
                 errors.append("Appliance commitment changed")
         state=snapshot.execution["charger"]

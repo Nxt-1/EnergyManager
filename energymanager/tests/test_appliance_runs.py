@@ -11,7 +11,7 @@ from energymanager.domain import Policy, instant
 from energymanager.execution import freeze_execution
 from energymanager.planner import Planner
 from energymanager.publication import admit
-from test_bosch import bosch as bosch_fixture, cycle, ECO, INTENSIVE, tick
+from test_bosch import AT, bosch as bosch_fixture, cycle, ECO, INTENSIVE, tick
 from test_first_slice import tiny
 
 
@@ -259,8 +259,9 @@ async def test_ambiguous_service_failure_cannot_replay_and_fresh_revision_is_che
     assert context["id"] is None and context["excluded_run"] == managed.run["id"]
     assert context["measured_w"] == 735 and context["idle_w"] == 5
     app.appliance_profiles.bosch.readings["meter"]["power_w"] = None
-    with pytest.raises(ValueError, match="measured dishwasher demand"):
-        managed.context()
+    missing = managed.context()
+    assert missing["excluded_run"] == managed.run["id"] and missing["measured_w"] is None
+    assert managed.correction_key() == (managed.run["id"], managed.run["program"])
 
 
 async def test_peak_choice_is_explicit_and_scoped_to_the_displayed_run_proposal(managed):
@@ -274,6 +275,136 @@ async def test_peak_choice_is_explicit_and_scoped_to_the_displayed_run_proposal(
         with pytest.raises(ValueError,match="shared decision"):
             await managed.action("choose",{"revision":managed.saved["revision"],"choice":"on_time","approved":True,"proposal_id":identity})
     assert not managed.run.get("approved_peak_kw")
+
+
+@pytest.mark.parametrize("origin", ["managed", "panel"])
+@pytest.mark.parametrize("gap", ["unavailable", "invalid_state", "missing_program"])
+@pytest.mark.parametrize("resume", [False, True])
+async def test_feedback_gap_preserves_timed_cycle_and_reconciles_finished(managed, origin, gap, resume):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    if origin == "managed":
+        await ready(managed)
+        accept(managed)
+        await managed.execute()
+    await tick(bosch, 35, power=650)
+    run = managed.active_run()
+    before = managed.context()
+    assert before["points"] and before["started_at"] == app.now().isoformat()
+    capture = bosch.capture
+    revision = app.revision
+    await tick(bosch, 40, "run" if gap == "missing_program" else gap, "unavailable", power=5)
+    assert managed.active_run() is run and run["phase"] == "running"
+    assert managed.context() == before and managed.correction_key() is None
+    assert app.revision == revision and "dishwasher_fault" not in app.requests
+    if resume:
+        await tick(bosch, 45, power=800)
+        assert managed.context() == before and app.revision == revision
+    await tick(bosch, 50, "finished", power=5)
+    assert managed.active_run() is None and not managed.context()["points"]
+    if origin == "managed":
+        assert managed.run["phase"] == "finished" and not managed.run["blocked"]
+    assert len(app.ha.calls) == int(origin == "managed")
+    assert bosch.profiles.get(capture)["interrupted"]
+    assert capture not in bosch.profiles.members("dishwasher/" + ECO)
+
+
+async def test_timed_profile_survives_stale_status_then_expires_without_finishing(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await ready(managed)
+    accept(managed)
+    await managed.execute()
+    await tick(bosch, 35)
+    original = managed.context()
+    start = app.now()
+    app.now = lambda: start + timedelta(seconds=16)
+    assert managed.context() == original
+    await tick(bosch, 55, "unavailable", "unknown", power=0)
+    assert managed.context() == original
+    await tick(bosch, 35 + original["curve_seconds"], "unavailable", "unknown", power=900)
+    assert managed.context()["id"] is None and not managed.context()["points"]
+    assert managed.correction_key() == (managed.run["id"], ECO) and managed.run["phase"] == "running"
+    assert managed.view()["run"]["estimated_finish"] is None
+    await tick(bosch, 36 + original["curve_seconds"], "error")
+    assert managed.run["phase"] == "attention" and app.requests[-1] == "dishwasher_fault"
+    assert len(app.ha.calls) == 1
+
+
+async def test_queued_cycle_waits_for_status_and_a_fresh_plan(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await ready(managed)
+    accept(managed)
+    identity = managed.run["id"]
+    await tick(bosch, 35, "unavailable", power=5)
+    assert managed.context()["id"] is None and not app.ha.calls
+    assert managed.run["blocked"] and managed.run["plan_id"] is None
+    revision = app.revision
+    await tick(bosch, 36, "unavailable", power=5)
+    assert app.revision == revision
+    assert managed.run["phase"] == "queued" and managed.run["id"] == identity
+    await tick(bosch, 40, "ready", power=5)
+    assert managed.context()["id"] == identity and not app.ha.calls
+    assert app.revision > revision and managed.run["plan_id"] is None
+    app.observation = replace(app.observation, at=app.now())
+    accept(managed)
+    await managed.execute()
+    await managed.execute()
+    assert len(app.ha.calls) == 1
+
+
+async def test_queued_cycle_waits_for_first_standby_measurement(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    managed.saved["idle"] = None
+    await ready(managed)
+    await tick(bosch, 35, "ready", power="unavailable")
+    assert managed.run["blocked"] and managed.context()["id"] is None
+    revision = app.revision
+    await tick(bosch, 40, "ready", power=5)
+    assert app.revision > revision and managed.context()["id"] == managed.run["id"]
+    assert managed.run["blocked"] is None and not app.ha.calls
+
+
+async def test_finished_reconciles_old_interrupted_run_only_when_it_matches(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await ready(managed)
+    await tick(bosch, 35, program=ECO)
+    managed.attention("SYNTHETIC interruption recorded by the previous version")
+    restored = app.appliance_runs = ApplianceRuns(app)
+    await tick(bosch, 40, "finished", INTENSIVE)
+    assert restored.run["phase"] == "attention"
+    await tick(bosch, 45, "finished", ECO)
+    assert restored.run["phase"] == "finished" and not restored.run["blocked"] and not app.ha.calls
+
+
+async def test_persisted_running_profile_survives_startup_with_missing_status(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await ready(managed)
+    await tick(bosch, 35)
+    before = managed.context()
+    restored = app.appliance_runs = ApplianceRuns(app)
+    assert restored.context() == before
+    await tick(bosch, 40, "unavailable", "unknown", power="unavailable")
+    assert restored.context() == before
+    await tick(bosch, 45, "finished", "unknown")
+    assert restored.run["phase"] == "finished" and not app.ha.calls
+
+
+
+async def test_missing_status_does_not_block_an_idle_or_panel_load(managed):
+    app = managed.app
+    bosch = app.appliance_profiles.bosch
+    await tick(bosch, 35, "unavailable", power=5)
+    assert managed.context()["idle_w"] == 5 and not managed.context()["id"]
+    await tick(bosch, 40, program=INTENSIVE, power=155)
+    run = managed.manual
+    await tick(bosch, 45, "unavailable", "unknown", power=155)
+    assert managed.manual is run and managed.correction_key() == (run["id"], INTENSIVE)
+    assert not managed.context()["id"] and not app.ha.calls
 
 
 async def test_standby_is_counted_once_and_missing_measurements_do_not_establish_idle(managed):
@@ -290,24 +421,27 @@ async def test_standby_is_counted_once_and_missing_measurements_do_not_establish
     assert background.matched(replace(app.observation,at=app.now())) is None
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-async def test_panel_or_interrupted_run_keeps_ev_and_storage_schedulable(managed, interrupted):
+@pytest.mark.parametrize("case", ["panel", "interrupted", "missing", "timed_gap"])
+async def test_dishwasher_feedback_keeps_ev_and_storage_schedulable(managed, case):
     import asyncio
     from energymanager.domain import Goal
     from test_first_slice import week
 
     app = managed.app
     bosch = app.appliance_profiles.bosch
-    if interrupted:
+    if case == "interrupted":
         await ready(managed)
-    await tick(bosch, 35, program=INTENSIVE, power=1517)
+    program = ECO if case == "timed_gap" else INTENSIVE
+    await tick(bosch, 35, program=program, power=1517)
     identity = bosch.capture
-    assert managed.view()["unprofiled_running"]
-    if interrupted:
+    assert managed.view()["unprofiled_running"] == (case != "timed_gap")
+    if case == "interrupted":
         await tick(bosch, 40, "error", INTENSIVE, power=1517)
         assert managed.run["phase"] == "attention" and app.requests[-1] == "dishwasher_fault"
     else:
-        assert managed.manual["program"] == INTENSIVE
+        assert managed.manual["program"] == program
+        if case != "panel":
+            await tick(bosch, 40, "unavailable", "unknown", power="unavailable")
     at = app.now()
     base = tiny(planning_budget_seconds=4)
     shift = at - base.observation.at
@@ -320,11 +454,27 @@ async def test_panel_or_interrupted_run_keeps_ev_and_storage_schedulable(managed
     plan = await asyncio.to_thread(Planner().plan, snapshot)
     accepted, errors = admit(snapshot, plan, snapshot.observation, at)
     assert not errors and accepted["admission"]["passed"]
-    assert not accepted["appliance"] and max(accepted["flows"]["ev_kw"]) > 0
-    assert accepted["flows"]["ess_energy"]
+    assert max(accepted["flows"]["ev_kw"]) > 0 and accepted["flows"]["ess_energy"]
+    if case == "timed_gap":
+        from energymanager.service import Application
+
+        application = Application(app.store, snapshot=snapshot, demo=False)
+        application.appliance_runs = managed
+        assert accepted["appliance"]["started_at"] == managed.manual["started_at"]
+        assert accepted["intervals"][0]["dishwasher_kw"] == pytest.approx(.1)
+        assert accepted["intervals"][0]["house_kw"] == pytest.approx(.5)
+        assert not application.transition_errors(snapshot, accepted, at)
+        await tick(bosch, 45, "finished", power=5)
+        assert "Appliance commitment changed" in application.transition_errors(snapshot, accepted, app.now())
+        assert not app.ha.calls
+        return
+    assert not accepted["appliance"]
     assert accepted["intervals"][0]["house_kw"] == pytest.approx(.405)
     assert accepted["intervals"][0]["dishwasher_kw"] == 0
-    if interrupted:
+    if case == "missing":
+        assert not app.ha.calls
+        return
+    if case == "interrupted":
         await tick(bosch, 45, program=INTENSIVE)
         assert managed.run["phase"] == "running" and not app.ha.calls
         return
@@ -334,8 +484,8 @@ async def test_panel_or_interrupted_run_keeps_ev_and_storage_schedulable(managed
     assert not managed.view()["unprofiled_running"] and app.ha.calls == []
 
 
-@pytest.mark.parametrize("attention", [False, True])
-async def test_measured_load_correction_is_scoped_to_the_appliance_run(managed, attention):
+@pytest.mark.parametrize("case", ["running", "attention", "no_status", "no_meter", "no_standby", "expired"])
+async def test_measured_load_correction_is_scoped_to_the_appliance_run(managed, case):
     from energymanager.domain import json_data
     from energymanager.forecast_service import InstallationForecast
     from energymanager.service import Application
@@ -343,14 +493,23 @@ async def test_measured_load_correction_is_scoped_to_the_appliance_run(managed, 
 
     fake = managed.app
     bosch = fake.appliance_profiles.bosch
-    await ready(managed)
-    accept(managed, seconds=100)
-    await tick(bosch, 35, program=INTENSIVE, power=1517)
-    assert managed.run["phase"] == "running" and managed.run["estimated_finish"] is None
-    assert managed.context()["unprofiled_program"] == INTENSIVE
-    if attention:
-        await tick(bosch, 40, "error", INTENSIVE, power=1517)
-        assert managed.context()["excluded_run"] == managed.run["id"]
+    if case in ("running", "attention"):
+        await ready(managed)
+        accept(managed, seconds=100)
+        await tick(bosch, 35, program=INTENSIVE, power=1517)
+        assert managed.run["phase"] == "running" and managed.run["estimated_finish"] is None
+        assert managed.context()["unprofiled_program"] == INTENSIVE
+        if case == "attention":
+            await tick(bosch, 40, "error", INTENSIVE, power=1517)
+            assert managed.context()["excluded_run"] == managed.run["id"]
+    else:
+        if case == "expired":
+            await tick(bosch, 35, program=ECO)
+            assert managed.context()["points"]
+        if case == "no_standby":
+            managed.saved["idle"] = None
+        await tick(bosch, 65, "unavailable", "unknown", power="unavailable" if case == "no_meter" else 1517)
+        assert not managed.context()["points"]
     start = fake.now()
     base = tiny(hours=1)
     shift = start - base.observation.at
@@ -372,31 +531,36 @@ async def test_measured_load_correction_is_scoped_to_the_appliance_run(managed, 
         correction = app.observe_forecast(app.observation, source)
         if t < 900:
             assert correction is None
-    assert correction["house_kw"] == pytest.approx(2.512)
-    assert forecast.background.matched(app.observation) == pytest.approx(1.4)
+    idle_kw = 0 if case == "no_standby" else .005
+    assert correction["house_kw"] == pytest.approx(2.517 - idle_kw)
+    if case == "no_meter":
+        assert forecast.background.matched(app.observation) is None
+    else:
+        assert forecast.background.matched(app.observation) == pytest.approx(1.4)
     snapshot = app.build_snapshot()
     request = capture(snapshot, "SYNTHETIC", 0.)
     assert not request.appliances and snapshot.observation.house_kw == 2.917
     house = next(s for s in request.series if s.kind == "house")
     assert house.periods[0].value == pytest.approx(2.917)
-    assert house.periods[-1].value == pytest.approx(.405)
-    # Finish before another forecast read. The separate 1 kW household correction survives.
-    await tick(bosch, 941 if attention else 936, "finished", INTENSIVE, power=5)
-    assert app.build_snapshot().intervals[0].house_kw == pytest.approx(1.4)
+    assert house.periods[-1].value == pytest.approx(.4 + idle_kw)
+    # Finishing drops the dishwasher correction even before the next forecast read.
+    # An unmeasured background has no independent correction to fall back to.
+    await tick(bosch, (fake.now() - AT).total_seconds() + 1, "finished", "unknown", power=5)
+    assert app.build_snapshot().intervals[0].house_kw == pytest.approx(.4 if case == "no_meter" else 1.4)
+    assert app.run_correction is None
     assert not managed.view()["unprofiled_running"] and not fake.ha.calls
 
 
-async def test_unprofiled_run_still_requires_feedback_and_standby(managed):
+async def test_unprofiled_run_keeps_household_load_without_program_or_standby(managed):
     app = managed.app
     bosch = app.appliance_profiles.bosch
     await tick(bosch, 35, program=INTENSIVE)
     bosch.readings["active_program"]["state"] = None
-    with pytest.raises(ValueError, match="unknown"):
-        managed.context()
-    bosch.readings["active_program"]["state"] = INTENSIVE
+    assert managed.context()["unprofiled_program"] == INTENSIVE
     managed.saved["idle"] = None
-    with pytest.raises(ValueError, match="idle power reading"):
-        managed.context()
+    context = managed.context()
+    assert not context["points"] and context["id"] is None and context["idle_w"] == 0
+    assert managed.saved["idle"] is None and managed.correction_key() == (managed.manual["id"], INTENSIVE)
 
 
 async def test_first_seen_running_never_fabricates_elapsed_profile_phase(managed):
@@ -407,7 +571,7 @@ async def test_first_seen_running_never_fabricates_elapsed_profile_phase(managed
     await bosch.poll()
     assert managed.manual["timing_known"] is False
     assert managed.context()["unprofiled_program"] == ECO
-    assert managed.context()["points"] == [] and managed.correction_run() is managed.manual
+    assert managed.context()["points"] == [] and managed.correction_key() == (managed.manual["id"], ECO)
     assert managed.view()["unprofiled_running"]
     assert app.ha.calls == []
     app.ha.set("operation", "finished")
@@ -435,11 +599,10 @@ async def test_exhausted_dishwasher_curve_uses_household_load_without_new_start(
     seconds = run["profile"]["summary"]["duration_seconds"]
     run["started_at"] = (managed.app.now() - timedelta(seconds=seconds)).isoformat()
     assert managed.context()["unprofiled_program"] == ECO
-    assert managed.correction_run() is run
+    assert managed.correction_key() == (run["id"], ECO)
     assert managed.context()["id"] is None and not managed.app.ha.calls
     bosch.readings["active_program"]["state"] = None
-    with pytest.raises(ValueError, match="unknown"):
-        managed.context()
+    assert managed.context()["unprofiled_program"] == ECO and not managed.context()["points"]
 
 
 async def test_ready_rechecks_revision_after_fresh_ha_reads(managed):

@@ -6,15 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 26 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.3** - [088b6dc](https://github.com/Nxt-1/EnergyManager/commit/088b6dcd76d889609314d2114cdcbc774b9bdbd3) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51971050618/job/160690077267). |
-| Last independently verified image | **6.2.3** - 088b6dc | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:eb874d9c9f9f9e289d4a066c1644c92d5c2416fa95643050f66da9484e02c9bf`. |
+| Last confirmed publication | **6.2.5** - [97d02de](https://github.com/Nxt-1/EnergyManager/commit/97d02de4bf56328650c01915622dae4ca1aba95e) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51989804475/job/160748652588). |
+| Last independently verified image | **6.2.5** - 97d02de | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:9e38d9588850e608a54645686f8601137f35f17d8e7ddef7264c29d857534097`. |
 | Last operator-reported installation | **6.1.21** | Operator reported using 6.1.21 on 24 December. |
 
 ## Active implementations
 
-**[EV current control](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) - 6.2.5.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/ev-current-625` from 989514a. User authorised B directly to main. Use successful current writes for the ramp, remove current acknowledgement faults, retain physical supervision. Verify offline, then check CI, publication and image. C remains separate.
-
-**[EV feedback](specifications/EV.md#vehicle-soc-warnings) - 6.2.4.** Same owner. [989514a on main](https://github.com/Nxt-1/EnergyManager/commit/989514a4f0731fb71cc9f0dbe6e2ab3e983a289d). [Upgrade and paired comparisons](VERIFICATION.md#624-ev-feedback) checked offline. [CI passed, publication failed](https://github.com/Nxt-1/EnergyManager/actions/runs/51985707470/job/160737299319) pulling the base image (ECR 429). Publication retry requested. Verify its result and image on resumption.
+**[Dishwasher feedback](specifications/APPLIANCES.md#bosch-feedback-and-capture) - 6.2.6.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/dishwasher-626` from 97d02de. User authorised C directly to main. Preserve timed running profiles across missing Bosch feedback, account for other consumption as household load and reconcile completion without repeating a start. Verify offline, then check CI, publication and image. D remains separate.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

@@ -1,6 +1,10 @@
 # Verification evidence
 
-Check scope against [Architecture](ARCHITECTURE.md). [Evidence storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) and migration log `checkpoints/storage-migration-2026-11-13/migration.json`.
+[Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
+
+## 6.2.6
+
+[Dishwasher feedback gaps](../tests/test_appliance_runs.py)
 
 ## 6.2.5
 
@@ -8,7 +12,7 @@ Check scope against [Architecture](ARCHITECTURE.md). [Evidence storage](RUNBOOK.
 
 ## 6.2.4 EV feedback
 
-See [replay, upgrade and planner comparisons](research/EV_FEEDBACK_624.md).
+[Replay, upgrade, planner comparisons](research/EV_FEEDBACK_624.md).
 
 ## 6.2.3 EV meter timing
 

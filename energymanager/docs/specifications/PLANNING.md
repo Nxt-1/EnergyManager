@@ -73,12 +73,12 @@ A guarded verification trial or acknowledgement requires fresh planning before
 EV control resumes. A failed trial restores the exclusion.
 
 Keep the dishwasher request and its reason for attention. Clear its placement
-and exclude it from start selection. With fresh feedback and measured standby,
-use the [ordinary household correction](FORECASTING.md#near-term-planning-correction)
-for separately metered demand above standby while operation is uncertain.
-Require a meter reading or confirmed idle. Drop the extra correction at idle.
-Reconcile an observed running cycle under the existing profile and timing rules.
-Never automatically retry an ambiguous start.
+and exclude it from start selection. Never automatically retry an ambiguous
+start. Missing Bosch feedback alone leaves a [timed cycle](APPLIANCES.md#bosch-feedback-and-capture)
+fixed at its observed start. Use the [ordinary household correction](FORECASTING.md#near-term-planning-correction)
+for uncertain demand with no usable curve. No dishwasher status or individual
+meter reading is required to plan other devices from valid shared measurements.
+Reconcile actual execution on return and replan before any queued start.
 
 ## Route selection
 

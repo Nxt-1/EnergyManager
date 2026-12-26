@@ -1,3 +1,10 @@
+## 6.2.6 - Keep planning when dishwasher feedback drops out
+
+- A missing or invalid Bosch status no longer interrupts a known wash cycle. EnergyManager keeps its original start time and remaining power profile, including when you started the cycle at the dishwasher.
+- When the cycle timing or profile is unknown, or the profile runs out, EnergyManager accounts for the load in household demand. The EV and home battery can still be scheduled.
+- Queued washes wait for confirmed readiness and a fresh plan. EnergyManager never repeats an uncertain start. Incomplete recordings stay out of the learned profiles.
+- No settings changes are required.
+
 ## 6.2.5 - Simplify go-e current changes
 
 - EnergyManager uses the last current setting successfully sent through Home Assistant. Missing or delayed updates to that setting can no longer trigger a 30-second current fault or block the next adjustment.

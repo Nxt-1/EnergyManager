@@ -26,8 +26,8 @@ retained points may be joined for at most 315 seconds. Report samples, covered d
 gaps, seven-day window fraction and source identity. This is an engineering bootstrap,
 not a validated representative week. Without a mapped Bosch meter the estimate is
 explicitly unseparated. A meter change invalidates a previously mixed forecast. Current
-matched observations also separate dishwasher draw from forecast-bias corrections
-except during the [unprofiled run](APPLIANCES.md#guarded-bosch-execution) described below.
+matched observations also separate dishwasher draw from forecast corrections
+when idle is confirmed or a [timed profile](APPLIANCES.md#bosch-feedback-and-capture) covers the cycle.
 
 The [appliance contract](APPLIANCES.md#guarded-bosch-execution) owns explicit profile and standby accounting.
 
@@ -132,11 +132,18 @@ covered evidence; gaps clear corrections, which require a fresh successful read.
 This correction is provisional short-term persistence, not appliance prediction or
 PV calibration.
 
-During a confirmed dishwasher run without a usable profile, include measured draw
-above the separately counted standby in the ordinary house correction. Apply the same
-matching, coverage, persistence and fade rules. Keep the separated correction current
-in parallel and resume it immediately when the run ends, including before the next
-forecast read. The seven-day background always excludes the mapped meter.
+When no usable dishwasher curve covers uncertain consumption, use measured
+household demand for the near-term correction. This includes missing operation
+feedback, an unknown start, an exhausted curve and unresolved interruptions.
+Remove only the standby counted separately at capture. Without a standby
+measurement the full demand remains in the household observation. Never record
+a missing reading as zero. A missing dedicated meter does not invalidate a
+measured house total. The same coverage, persistence and fade rules apply.
+
+Keep the separately metered correction current where observations match. Switch
+back as soon as idle with known standby or a timed cycle is confirmed, even
+before the next forecast read. The seven-day background still requires matched
+readings and excludes the mapped meter.
 
 New issuances and corrections alone do not request a calculation, cancel work, change
 the control revision or invalidate accepted ESS/EV/conditional authority. The next

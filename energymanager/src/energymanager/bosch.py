@@ -32,6 +32,7 @@ FIELDS = {
 }
 UNAVAILABLE = {"unknown", "unavailable", "none", "", "None"}
 IDLE = {"ready", "inactive", "finished"}
+OPERATIONS = IDLE | {"delayedstart", "run", "pause", "actionrequired", "error", "aborting"}
 
 
 class BoschDishwasher:
@@ -104,6 +105,10 @@ class BoschDishwasher:
                     options = []
                 # Home Connect can list startable programs while no program is active.
                 unknown_active = key == "active_program" and value == "unknown"
+                if key == "operation" and value not in OPERATIONS:
+                    raise ValueError("Invalid or unavailable operation")
+                if key == "active_program" and not unknown_active and not self.valid_program(raw.get("state")):
+                    raise ValueError("Invalid or unavailable active program")
                 if len(value) > 200 or (value in UNAVAILABLE and not unknown_active):
                     raise ValueError("Unavailable")
                 power = {"power_w": power_reading(raw)} if key == "meter" else {}
@@ -155,12 +160,16 @@ class BoschDishwasher:
         now = at or self.app.now()
         operation, program = self.value("operation"), self.value("active_program")
         prior = self.previous
-        if operation is None:
+        if operation is None or (operation == "run" and not program):
+            reason = ("Bosch operation feedback unavailable" if operation is None
+                      else "Running program unavailable; cannot assign this capture")
             if self.capture:
-                self.profiles.interrupt(self.capture, "Bosch operation feedback unavailable")
-                self.profiles.ingest(self.capture, now, None, "Bosch operation feedback unavailable")
+                self.profiles.interrupt(self.capture, reason)
+                self.profiles.ingest(self.capture, now, None, reason)
+            self.capture_error = reason
             self.previous = None
             return
+        self.capture_error = None
         if self.capture:
             rows = self.profiles._rows("id=?", (self.capture,))
             if not rows or rows[0]["status"] != "recording":
@@ -169,15 +178,11 @@ class BoschDishwasher:
                 self.profiles.end_automatic(self.capture, now, "Program changed during execution")
                 self.capture, self.seen_run = None, False
                 prior = None
-        if operation == "run" and not self.seen_run:
-            if not program or not self.valid_program(program):
-                self.capture_error = "Running program unavailable; cannot assign this capture"
-            else:
-                observed_start = bool(prior and prior[0] in IDLE | {"delayedstart"} and
-                                      0 <= (now - instant(prior[1])).total_seconds() <= MAX_GAP_SECONDS)
-                self.capture = self.profiles.begin_automatic(program, observed_start, at=now)
-                self.seen_run = True
-                self.capture_error = None
+        if operation == "run" and program and not self.seen_run:
+            observed_start = bool(prior and prior[0] in IDLE | {"delayedstart"} and
+                                  0 <= (now - instant(prior[1])).total_seconds() <= MAX_GAP_SECONDS)
+            self.capture = self.profiles.begin_automatic(program, observed_start, at=now)
+            self.seen_run = True
         if self.capture:
             meter = self.readings.get("meter", {})
             self.profiles.ingest(self.capture, now, meter.get("power_w"), meter.get("error"))

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from .bosch import IDLE
 from .domain import instant
 
 if TYPE_CHECKING:
@@ -48,30 +49,34 @@ class ApplianceRuns:
 
     def usable_profile(self, run: dict[str, Any]) -> dict[str, Any] | None:
         profile = run.get("profile")
-        if not profile or run["phase"] != "running":
-            return profile
-        if not run.get("started_at") or run.get("timing_known") is False:
+        if run["phase"] == "queued":
+            return profile if self.operation() in IDLE and self.standby_w() is not None else None
+        if not profile or run["phase"] != "running" or not run.get("started_at") or run.get("timing_known") is False:
             return None
         elapsed = (self.app.now() - instant(run["started_at"])).total_seconds()
-        return profile if elapsed < profile["summary"]["duration_seconds"] else None
+        return profile if 0 <= elapsed < profile["summary"]["duration_seconds"] else None
 
-    def unprofiled_run(self) -> dict[str, Any] | None:
-        run = self.active_run()
-        if not run or run["phase"] != "running" or self.usable_profile(run) is not None:
-            return None
+    def operation(self) -> str | None:
         bosch = self.app.appliance_profiles.bosch
-        if (self.reconciled and bosch.enabled and bosch.at and (self.app.now() - instant(bosch.at)).total_seconds() <= 15
-                and bosch.value("operation") == "run" and bosch.value("active_program") == run["program"]):
-            return run
-        return None
+        if not self.reconciled or not bosch.at or not 0 <= (self.app.now() - instant(bosch.at)).total_seconds() <= 15:
+            return None
+        return bosch.value("operation")
 
-    def correction_run(self) -> dict[str, Any] | None:
-        """Track an unassigned load only while the dishwasher may still draw power."""
+    def standby_w(self) -> float | None:
+        idle = self.saved["idle"]
+        entity = self.app.appliance_profiles.settings["machines"]["dishwasher"]["entity_id"]
+        return idle["power_w"] if idle and idle["entity"] == entity else None
+
+    def correction_key(self) -> tuple[str, str] | None:
+        """Keep ordinary demand separate from a timed profile, even without a run ID."""
         run = self.active_run()
-        if run and run["phase"] == "attention":
-            operation = self.app.appliance_profiles.bosch.value("operation")
-            return None if operation in ("ready", "inactive", "finished") else run
-        return self.unprofiled_run()
+        if run and run["phase"] == "running":
+            return None if self.usable_profile(run) else (run["id"], run["program"])
+        if self.operation() in IDLE and self.standby_w() is not None:
+            return None
+        if run:
+            return run["id"], run["program"]
+        return "household", self.app.appliance_profiles.settings["machines"]["dishwasher"]["entity_id"]
 
     def view(self) -> dict[str,Any]:
         row = deepcopy(self.run)
@@ -79,8 +84,9 @@ class ApplianceRuns:
             row.pop("profile",None)
             if row["phase"] == "running" and self.run and not self.usable_profile(self.run):
                 row["estimated_finish"] = None
+        active = self.active_run()
         return {"revision":self.saved["revision"],"run":row,"error":self.error,
-                "unprofiled_running": self.unprofiled_run() is not None,
+                "unprofiled_running": bool(active and active["phase"] == "running" and not self.usable_profile(active)),
                 "reconciled":self.reconciled,"idle":self.saved["idle"],
                 "notification":"phone configured" if self.app.notifications.target else "phone not configured"}
 
@@ -118,12 +124,13 @@ class ApplianceRuns:
                 raise ValueError("Review the earliest-finish warning before confirming Ready for ASAP")
             bosch = self.app.appliance_profiles.bosch
             await bosch.read()
-            if bosch.value("operation") not in ("ready","inactive","finished") or bosch.value("power") != "on":
+            if bosch.value("operation") not in IDLE or bosch.value("power") != "on":
                 raise ValueError("Power on the idle dishwasher before confirming Ready")
             if bosch.value("selected_program") != body["program"]:
                 raise ValueError("Select the program on the dishwasher and wait for feedback first")
             self.native_delay()
             self.revision(body)  # Reads/profile derivation may yield to another request.
+            self.last_eligibility = None
             self.saved["revision"] += 1
             self.saved["run"] = {"id":uuid4().hex,"revision":self.saved["revision"],"program":body["program"],
                 "ready_at":self.app.now().isoformat(),"deadline":preview["deadline"],"original_deadline":preview["deadline"],
@@ -181,37 +188,24 @@ class ApplianceRuns:
         bosch = self.app.appliance_profiles.bosch
         if not bosch.enabled or self.app.demo:
             return None
-        if not self.reconciled or bosch.at is None or (self.app.now()-instant(bosch.at)).total_seconds()>15:
-            raise ValueError("Dishwasher feedback has not been reconciled")
         run = self.active_run()
-        idle = self.saved["idle"]
-        entity = bosch.profiles.settings["machines"]["dishwasher"]["entity_id"]
-        if not idle or idle["entity"] != entity:
-            raise ValueError("Waiting for an idle power reading from the dishwasher")
-        if not run:
-            if bosch.value("operation") not in ("ready","inactive","finished"):
-                raise ValueError("Dishwasher status and remaining power use unknown")
-            return {"id":None,"idle_w":idle["power_w"],"points":[]}
-        idle_confirmed = bosch.value("operation") in ("ready", "inactive", "finished")
-        if run["phase"] == "attention":
-            power = bosch.readings.get("meter", {}).get("power_w")
-            if power is None and not idle_confirmed:
-                raise ValueError("Waiting for measured dishwasher demand or confirmed idle")
-            return {"id": None, "idle_w": idle["power_w"], "points": [], "excluded_run": run["id"],
-                    "measured_w": power, "reason": run.get("blocked")}
-        if run["phase"] == "queued" and not run.get("profile") and idle_confirmed:
-            return {"id":None,"idle_w":idle["power_w"],"points":[]}
-        if run["phase"] == "starting":
-            raise ValueError("Waiting for the dishwasher to confirm the start")
-        profile = self.usable_profile(run)
-        if not profile:
-            if self.unprofiled_run():
-                return {"id": None, "idle_w": idle["power_w"], "points": [], "unprofiled_program": run["program"]}
-            raise ValueError("Dishwasher status and remaining power use unknown")
+        idle = self.standby_w()
+        # Missing standby adds no separate allowance. The household correction then
+        # uses the whole measured demand, without recording an invented idle sample.
+        idle_w = idle if idle is not None else 0.
+        profile = self.usable_profile(run) if run else None
+        if not run or not profile:
+            context: dict[str, Any] = {"id": None, "idle_w": idle_w, "points": []}
+            if run and run["phase"] == "attention":
+                context.update(excluded_run=run["id"], reason=run.get("blocked"),
+                               measured_w=bosch.readings.get("meter", {}).get("power_w"))
+            elif run and run["phase"] == "running":
+                context["unprofiled_program"] = run["program"]
+            return context
         summary = profile["summary"]
         return {"id":run["id"],"revision":run["revision"],"program":run["program"],"ready_at":run["ready_at"],
                 "deadline":run["deadline"],"asap":run["asap"],"approved_peak_kw":run.get("approved_peak_kw"),
-                "started_at":run.get("started_at"),"idle_w":idle["power_w"],"points":deepcopy(profile["points"]),
+                "started_at":run.get("started_at"),"idle_w":idle_w,"points":deepcopy(profile["points"]),
                 "mean_duration_seconds":summary["mean_duration_seconds"],"curve_seconds":summary["duration_seconds"],
                 "profile_revision":profile["revision"],"profile_signature":profile.get("selection_signature"),
                 "recording_ids":profile["recording_ids"],
@@ -219,18 +213,15 @@ class ApplianceRuns:
 
     async def reconcile(self) -> None:
         bosch = self.app.appliance_profiles.bosch
-        operation,program = bosch.value("operation"),bosch.value("active_program")
         now = self.app.now()
         self.reconciled = True
+        operation, program = self.operation(), bosch.value("active_program")
         meter = bosch.readings.get("meter",{}).get("power_w")
-        if operation in ("ready","inactive","finished") and meter is not None:
+        if operation in IDLE and meter is not None:
             self.saved["idle"] = {"power_w":meter,"at":now.isoformat(),
                                    "entity":bosch.profiles.settings["machines"]["dishwasher"]["entity_id"]}
         run = self.run
-        if operation == "run":
-            if not program:
-                self.error = "Running program is unavailable; demand cannot be assigned"
-                return
+        if operation == "run" and program:
             active_recording = bosch.profiles._rows("status='recording'",limit=10)
             recording = next((r for r in active_recording if r["machine"]=="dishwasher" and r["program"]==program),None)
             started = recording["started_at"] if recording else now.isoformat()
@@ -250,23 +241,34 @@ class ApplianceRuns:
                 self.app.changed("manual_dishwasher_observed")
                 self.app.request_plan("manual_dishwasher_observed")
         else:
-            if self.manual:
+            # A gap is neither an interruption nor confirmation that a start was received.
+            missing = operation is None or operation == "run"  # Run without an active program.
+            if missing and (not run or run["phase"] not in ("starting", "queued")):
+                return
+            if self.manual and not missing:
                 self.manual = None
                 self.app.changed("manual_dishwasher_changed")
                 self.app.request_plan("manual_dishwasher_changed")
-            if run and run["phase"] == "running":
-                if operation == "finished":
-                    run.update(phase="finished", blocked=None)
-                    self.changed("dishwasher_execution_ended")
-                else:
-                    self.attention("Cycle interrupted; EnergyManager will not resume it automatically")
+            if run and operation == "finished" and (
+                run["phase"] in ("running", "starting") or
+                run["phase"] == "attention" and run.get("started_at") and (not program or program == run["program"])
+            ):
+                run.update(phase="finished", blocked=None)
+                self.changed("dishwasher_execution_ended" if run.get("started_at") else "dishwasher_completion_observed")
+            elif run and run["phase"] == "running":
+                self.attention("Cycle interrupted; EnergyManager will not resume it automatically")
             elif run and run["phase"] == "starting":
-                if operation == "finished":
-                    run.update(phase="finished",blocked=None)
-                    self.changed("dishwasher_completion_observed")
-                elif run["command_at"] and (now-instant(run["command_at"])).total_seconds()>=30:
+                if run["command_at"] and (now-instant(run["command_at"])).total_seconds()>=30:
                     self.attention("Start unconfirmed. Check the dishwasher. To retry, cancel this request and create a new one.")
             elif run and run["phase"] == "queued":
+                if operation not in IDLE or self.standby_w() is None:
+                    # Withdraw the placement once. Returning feedback needs a fresh plan.
+                    if self.last_eligibility != ():
+                        self.last_eligibility = ()
+                        run.update(blocked=self.start_reason(), planned_start=None, estimated_finish=None,
+                                   plan_id=None, conflict=None)
+                        self.changed("dishwasher_eligibility_changed")
+                    return
                 selected = bosch.value("selected_program")
                 if selected and selected != run["program"]:
                     run.update(program=selected,profile=await self.profile(selected),approved_peak_kw=None,planned_start=None,estimated_finish=None,plan_id=None,conflict=None)
@@ -299,8 +301,10 @@ class ApplianceRuns:
 
     def start_reason(self) -> str | None:
         bosch = self.app.appliance_profiles.bosch
-        if bosch.value("operation") not in ("ready","inactive","finished") or bosch.value("power") != "on":
+        if self.operation() not in IDLE or bosch.value("power") != "on":
             return "Appliance is not confirmed powered on and idle"
+        if self.standby_w() is None:
+            return "Waiting for a standby power reading from the dishwasher"
         if bosch.value("door") not in ("off","closed"):
             return "Door open or unavailable; readiness is retained"
         if bosch.value("remote_start") != "on" or bosch.value("remote_control") != "on":
