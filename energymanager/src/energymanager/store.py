@@ -245,8 +245,6 @@ class Store:
                                     "ON CONFLICT(id) DO UPDATE SET detected_at=excluded.detected_at, body=excluded.body",
                                     (incident["id"], incident["detected_at"], body))
             self.connection.execute(STATE_UPSERT, ("ev_incident", body))
-            if incident.get("status") == "rebooting":
-                self.connection.execute(STATE_UPSERT, ("ev_last_reboot", encode(incident["attempted_at"])))
             self.connection.execute("INSERT INTO events(at,kind,body) VALUES (?,'ev_incident',?)",
                                     (datetime.now(UTC).isoformat(), body))
 

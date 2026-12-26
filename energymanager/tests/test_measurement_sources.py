@@ -10,9 +10,8 @@ from aiohttp.test_utils import TestServer
 
 from energymanager.adapters import HomeAssistantAdapter
 from energymanager.configuration import configured_application, create_configuration_if_missing
-from energymanager.control import Command, FastControl, GuardedActuator
+from energymanager.control import FastControl
 from energymanager.domain import Capabilities, Policy
-from energymanager.forecasts import demo_snapshot
 from energymanager.measurements import MeasurementOptions
 from energymanager.settings import ConfigurationFile, SettingsValidationError
 from energymanager.store import Store
@@ -157,35 +156,25 @@ async def test_p1_split_powers_and_goe_selector_over_local_http():
 
 
 async def test_phase_change_waits_for_readback_before_resuming_charge():
-    class Client:
-        def __init__(self):
-            self.calls = []
+    from test_goe import ChargerFixture
 
-        async def service(self, domain, service, data):
-            self.calls.append(data)
-
-    client = Client()
-    actuator = GuardedActuator(client, {"force": "select.force", "phase": "select.phase",
-                                       "current": "number.current", "ess_setpoint": "number.ess"},
-                               Capabilities(), enabled=True)
-    at = datetime(2026, 10, 23, 12, 7, 30, tzinfo=UTC)
-    observation = replace(demo_snapshot(hours=1, goals=()).observation, at=at,
-                          ev_power_kw=0, ev_phases=1, ev_phase_source="goe_selector")
-    command = Command(1, "synthetic", at, 4.14, 0.3, 3, 6, 4, "test")
-    await actuator.apply(command, 1, observation)
-    await actuator.apply(replace(command, at=at + timedelta(seconds=10)), 1,
-                         replace(observation, at=at + timedelta(seconds=10)))
-    assert {"entity_id": "select.phase", "option": "2"} in client.calls
-    client.calls.clear()
-    await actuator.apply(replace(command, at=at + timedelta(seconds=11)), 1,
-                         replace(observation, at=at + timedelta(seconds=11)))
-    assert all(call.get("entity_id") != "number.current" for call in client.calls)
-    assert client.calls[-1] == {"entity_id": "select.force", "option": "1"}
-    # A fresh readback confirms the forced mode; AC hardware telemetry is not fabricated.
-    await actuator.apply(replace(command, at=at + timedelta(seconds=12)), 1,
-                         replace(observation, at=at + timedelta(seconds=12), ev_phases=3))
-    assert {"entity_id": "select.force", "option": "2"} not in client.calls
-    await actuator.apply(replace(command, at=at + timedelta(seconds=42)), 1,
-                         replace(observation, at=at + timedelta(seconds=42), ev_phases=3))
-    assert client.calls[-1] == {"entity_id": "select.force", "option": "2"}
-    assert {"entity_id": "number.current", "value": 6} in client.calls
+    f = ChargerFixture()
+    f.set("current", 8)
+    f.ignore.add(f.actuators["phase"])
+    f.refresh()
+    await f.tick(phases=3)
+    await f.advance(60, phases=3)
+    assert f.actuator.goe_control.pending["phase"][0] == 2
+    assert (f.actuators["current"], 6) in [(d["entity_id"], d.get("value")) for _, _, d in f.calls]
+    f.refresh()
+    await f.tick(phases=3)
+    assert not any(d == {"entity_id": f.actuators["force"], "option": "2"} for _, _, d in f.calls)
+    f.set("phase", 2)
+    f.set("charger_status", 23)
+    f.refresh()
+    await f.tick(phases=3)
+    assert f.rows[f.actuators["force"]]["state"] == "1"
+    f.set("charger_status", 4)
+    f.refresh()
+    await f.tick(phases=3)
+    assert f.calls[-1][2] == {"entity_id": f.actuators["force"], "option": "2"}

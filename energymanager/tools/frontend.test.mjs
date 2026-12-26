@@ -1,5 +1,5 @@
 import {breakdown, cheapest, deliverySlots, publication} from '../src/energymanager/assets/market.js';
-import {DiagnosticsPage, consumptionSummary, collectionSummary, marketSummary, calculationLabel, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
+import {DiagnosticsPage, consumptionSummary, collectionSummary, marketSummary, calculationLabel, decisionActions, diagnosticsAttention, coverageWarnings, periodLabel} from '../src/energymanager/assets/diagnostics.js';
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -343,8 +343,8 @@ test('EV faults and recovery stay visible above power flow; detail text is escap
   const state = syntheticEVStatus();
   state.charger.states.charger_error = '1';
   assert.equal(evStatusModel(state).tone, 'fault');
-  state.ev_incident = {status: 'rebooting', detected_at: state.now, reason: '<img src=x onerror=alert(1)>'};
-  assert.equal(evStatusModel(state).status, 'Recovering');
+  state.ev_incident = {status: 'unresolved', detected_at: state.now, reason: '<img src=x onerror=alert(1)>'};
+  assert.equal(evStatusModel(state).status, 'Fault · attention needed');
   const markup = evStatusMarkup(state);
   assert.match(markup, /&lt;img src=x onerror=alert\(1\)&gt;/);
   assert.doesNotMatch(markup, /<img/);
@@ -505,6 +505,11 @@ test('EV diagnostics separate charging permission, waiting states and selected s
   state.charger.states.charger_status = '23';
   const fields = Object.fromEntries(evStatusModel(state).diagnostics.map(field => [field.key, field]));
   assert.equal(fields.charge_allowed.tone, 'good');
+  for (const [raw, text] of [['true','Allowed'], [true,'Allowed'], ['off','Blocked'], ['false','Blocked'],
+    [false,'Blocked'], ['unavailable','Unverified']]) {
+    state.charger.states.charge_allowed = raw;
+    assert.equal(evStatusModel(state).diagnostics.find(field => field.key === 'charge_allowed').text, text);
+  }
   assert.equal(fields.ev_status.tone, 'neutral');
   assert.equal(fields.charger_status.text, 'Phase switching (23)');
   assert.equal(fields.charger_status.tone, 'neutral');
@@ -533,7 +538,6 @@ test('power display preserves signs, missing values and energy units', () => {
 test('EV incident text includes local seconds and recovery phase without offsets', () => {
   const incident = {detected_at: '2026-10-25T12:01:30Z', status:'unresolved', reason:'No delivery'};
   assert.match(evFaultText(incident,'Europe/Brussels'), /stopped · check the charger.*13:01:30 · No delivery/);
-  assert.match(evFaultText({...incident,status:'verifying'},'Europe/Brussels'), /Checking whether charging resumed/);
   assert.equal(evFaultText(null,'Europe/Brussels'), '');
   assert.equal(evFaultText({...incident,status:'recovered'},'Europe/Brussels'), '');
   for (const instant of ['2026-10-25T00:30Z', '2026-10-25T01:30Z'])
@@ -1968,7 +1972,7 @@ test('An unprofiled running dishwasher shows household accounting instead of a s
   const page = {root, library:{managed, profiles:{}}, deadlinePicker:{value:'synthetic'}};
   ApplianceProfilesPage.prototype.renderManaged.call(page);
   const warning = elements['[data-managed-warning]'];
-  assert.match(warning.textContent, /running.*household use.*no power profile/i);
+  assert.match(warning.textContent, /running.*household use.*no usable power profile/i);
   assert.doesNotMatch(warning.textContent, /Start now/);
   assert.equal(elements['[data-profile-command="run-ready"]'].disabled, true);
   managed.unprofiled_running = false;
@@ -2620,7 +2624,7 @@ test('Valid Manual SoC with no upcoming goal explains the missing goal', async (
 test('one full beside-sensors diagnosis retains independent evidence and real countdowns without duplicate fault cards', () => {
   const state=syntheticEVStatus();
   state.ev_incident={id:'synthetic-fault',status:'unresolved',reason:'SYNTHETIC delivery stopped',
-    detected_at:state.now,started_at:state.now,reboot_allowed:false,reboot_attempts:0,notification:'delivered'};
+    detected_at:state.now,started_at:state.now,notification:'delivered'};
   state.charger.activity={stage:'fault',as_of:state.now,label:'Delivery fault',detail:'SYNTHETIC delivery stopped'};
   state.display_issues=[{kind:'ev_progress',title:'SYNTHETIC independent feedback fault',action:'Restore actual SoC',text:'ESS continues'}];
   let html=evStatusMarkup(state);
@@ -2635,6 +2639,19 @@ test('one full beside-sensors diagnosis retains independent evidence and real co
   assert.doesNotMatch(html, /ev-controller|Restart sequence/);
 });
 
+
+test('Diagnostics keeps a rechecking choice visible without a usable action', () => {
+  for (const kind of ['collective','conflict']) {
+    const issue = {kind, state:'rechecking', goal_id:'new-proof'};
+    const html = decisionActions(issue, String);
+    assert.equal(diagnosticsAttention({issues:[issue]}), 'pending');
+    assert.match(html, /Rechecking.*button disabled/);
+    assert.doesNotMatch(html, /data-approve|data-reject/);
+    const ready = decisionActions({...issue, state:'pending'}, String);
+    assert.match(ready, /data-approve="new-proof"/);
+    assert.equal(ready.includes('data-reject'), kind === 'collective');
+  }
+});
 
 test('Diagnostics marks pending choices, prioritizes active errors and clears resolved items', () => {
   const choice = {kind: 'collective', state: 'pending'};

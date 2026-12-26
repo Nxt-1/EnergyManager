@@ -368,7 +368,7 @@ export class ApplianceProfilesPage {
     const cancel=this.root.querySelector('[data-profile-command="run-cancel"]');cancel.hidden=!active;cancel.disabled=this.busy || ['starting','running'].includes(run?.phase);
     const warning=this.root.querySelector('[data-managed-warning]');
     warning.textContent=managed.unprofiled_running
-      ? 'Dishwasher running. Power use is included in household use because this program has no power profile.'
+      ? 'Dishwasher running. Power use is included in household use because no usable power profile remains.'
       : (!known?'No usable profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+(managed.error || '');
     const panel=this.root.querySelector('[data-managed-state]');
     const markup=run?`<p><strong>${escapeHTML(programLabel(run.phase))}</strong> · ${escapeHTML(programLabel(run.program))} · latest finish ${this.managedTime(run.deadline)}</p>

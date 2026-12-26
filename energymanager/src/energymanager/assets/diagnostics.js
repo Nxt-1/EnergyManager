@@ -18,12 +18,24 @@ export function calculationLabel(row, currentId) {
   }
 }
 
+export function decisionActions(issue, esc) {
+  const peak = issue.kind === 'collective';
+  const label = peak ? 'Allow higher peak' : 'Accept new deadline';
+  if (issue.state === 'rechecking') {
+    return `<p role="status">Rechecking against current measurements…</p><button disabled>${label}</button>`;
+  }
+  if (issue.state !== 'pending') return esc(issue.state);
+  const id = esc(issue.goal_id);
+  return `<button data-approve="${id}">${label}</button>` +
+    (peak ? ` <button data-reject="${id}">Refuse</button>` : '');
+}
+
 export function diagnosticsAttention(state) {
   if (state.planning_failure || state.error || state.ev_incident?.status === 'unresolved') return 'error';
   let tone = '';
   for (const issue of state.display_issues ?? state.issues) {
     if (['collective', 'conflict'].includes(issue.kind)) {
-      if (issue.state === 'pending') tone = 'pending';
+      if (['pending', 'rechecking'].includes(issue.state)) tone = 'pending';
     } else if (issue.state === 'pending' && issue.proposed_peak_kw) {
       tone = 'pending';
     } else return 'error';

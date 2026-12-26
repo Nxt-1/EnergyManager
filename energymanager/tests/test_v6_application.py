@@ -335,6 +335,67 @@ async def test_10_16_20_changed_evidence_withdraws_offer(app):
         app.approve("p", "granted", 4.5, 1)
     assert not app.store.get("v6.answer")
     assert app.planning_activity["reason"] == "options_changed"
+    assert app.visible_choices(app.now())[0]["state"] == "rechecking"
+    assert app.state()["display_issues"][0]["state"] == "rechecking"
+    # A new proof of the same terms is a single question. Never accept the old proof ID.
+    question = app.visible_choices(app.now())[0]["question"]
+    app.requested.clear()
+    await app.publish_choices(replace(s, observation=app.observation),
+                              dict(proposal=dict(proposal, id="p2"), id="two"))
+    assert app.visible_choices(app.now())[0]["question"] == question
+    assert app.visible_choices(app.now())[0]["state"] == "pending"
+    assert len([e for e in app.store.events() if e["kind"] == "local_notification"]) == 1
+    with pytest.raises(ValueError):
+        app.approve("p", "granted", 4.5, 1)
+    app.approve("p2", "granted", 4.5, 1)
+    assert app.store.get("v6.answer")["id"] == "p2"
+    assert not app.visible_choices(app.now()) and app.requested.is_set()
+
+
+async def test_moving_meter_at_publication_coalesces_recheck_and_expires(app):
+    s = app.build_snapshot()
+    at = app.now()
+    expiry = at + timedelta(minutes=5)
+    offer = dict(id="first", members=["ev"], state="review", limit_kw=4.5, expiry=expiry.isoformat())
+    app.observation = replace(s.observation, quarter_import_kwh=s.observation.quarter_import_kwh + .001)
+    await app.publish_choices(s, dict(proposal=offer, id="one"))
+    assert app.requested.is_set() and app.planning_activity["reason"] == "options_changed"
+    first = app.visible_choices(at)[0]
+    assert first["state"] == "rechecking" and not app.current_choices(at)
+    app.requested.clear()
+    second = replace(s, observation=app.observation)
+    for i in range(10):
+        app.observation = replace(app.observation, quarter_import_kwh=.1+i*.001)
+        app.refresh_decisions(at)
+        assert not app.requested.is_set()
+    await app.publish_choices(second, dict(proposal=dict(offer, id="second"), id="two"))
+    assert app.visible_choices(at)[0]["question"] == first["question"]
+    assert not app.requested.is_set() and not app.current_choices(at)
+    assert not app.visible_choices(expiry)
+    with pytest.raises(ValueError):
+        app.approve("second", "granted", 4.5, app.revision)
+    assert not app.store.get("v6.answer")
+    app.changed("goal_cancelled", ev=True)
+    assert not app.visible_choices(at)
+
+
+async def test_review_restart_replacement_and_withdrawal(app):
+    s = app.build_snapshot()
+    at = app.now()
+    offer = dict(id="first", members=["ev"], state="review", limit_kw=4.5,
+                 expiry=(at+timedelta(minutes=5)).isoformat())
+    await app.publish_choices(s, dict(proposal=offer, id="one"))
+    question = app.visible_choices(at)[0]["question"]
+    restored = Application(app.store, snapshot=s, policy=app.policy)
+    assert not restored.current_choices(at)
+    assert restored.visible_choices(at)[0]["state"] == "rechecking"
+    with pytest.raises(ValueError):
+        restored.approve("first", "granted", 4.5, restored.revision)
+    await restored.publish_choices(s, dict(proposal=dict(offer, id="second", limit_kw=5), id="two"))
+    assert restored.visible_choices(at)[0]["question"] != question
+    assert restored.current_choices(at)[0]["proposed_peak_kw"] == 5
+    await restored.publish_choices(s, dict(id="resolved", status="verified"))
+    assert not restored.visible_choices(at) and not restored.store.get("v6.pending")
 
 
 def test_08_truncated_replacement_caps_future_and_does_not_restore_measured():
@@ -513,6 +574,14 @@ async def test_10_17_phone_change_uses_only_future_verified_option(app, monkeypa
     monkeypatch.setattr(app.notifications, "inform", inform)
     await app.publish_choices(snapshot, dict(status="conflict", id="pending", options=options))
     assert messages and app.current_choices(t)
+    messages.clear()
+    original = app.observation
+    app.observation = replace(original, quarter_import_kwh=original.quarter_import_kwh+.001)
+    await app.publish_choices(snapshot, dict(status="conflict", id="pending", options=options))
+    assert not messages and not app.current_choices(t)
+    assert all(row["state"] == "rechecking" for row in app.visible_choices(t))
+    app.observation = original
+    await app.publish_choices(snapshot, dict(status="conflict", id="new", options=options))
     old = app.revision
     app.approve(opt["id"], "granted", None, old)
     assert app.appliance_runs.run["deadline"] == opt["deadline"]

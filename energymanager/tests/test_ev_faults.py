@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from energymanager.control import Command, GuardedActuator, StaleDispatch
+from energymanager.control import Command, GuardedActuator
 from energymanager.domain import json_data
 from energymanager.ev_faults import EVFaults, incident_report
 from energymanager.notifications import Notifications, NotificationTarget
@@ -27,8 +27,6 @@ class SyntheticHA:
         self.entities = {key: f"sensor.{key}" for key in ("ev_soc", "connected", "ev_kw", "ev_phases")}
         self.inputs = LiveInputs(self.entities, MeasurementOptions.installation(), 30)
         self.fail_notify = False
-        self.fail_reboot = False
-        self.stop_entered = self.stop_release = None
 
     async def entity_state(self, entity):
         if entity == "sensor.bad":
@@ -44,19 +42,13 @@ class SyntheticHA:
 
     async def service(self, domain, service, data):
         self.calls.append((domain, service, data))
-        if domain == "select" and self.stop_entered:
-            self.stop_entered.set()
-            await self.stop_release.wait()
         if domain == "button":
-            saved = self.app.store.get("ev_incident")
-            assert saved["reboot_attempts"] == 1 and saved["status"] == "rebooting"
-            if self.fail_reboot:
-                raise RuntimeError("SYNTHETIC reboot response lost")
+            pytest.fail("No EV incident may request a reboot")
         if domain == "notify" and self.fail_notify:
             raise RuntimeError("SYNTHETIC phone unavailable")
 
 
-def installation(tmp_path, reboot="button.synthetic_reboot"):
+def installation(tmp_path):
     snapshot = tiny()
     store = Store(tmp_path / "synthetic.sqlite")
     app = Application(store, snapshot=snapshot, policy=snapshot.policy, demo=False)
@@ -70,9 +62,29 @@ def installation(tmp_path, reboot="button.synthetic_reboot"):
         "current": "number.current", "ess_setpoint": "number.ess"}, snapshot.capabilities,
         enabled=True, generation=lambda: app.revision)
     app.notifications = Notifications(store, ha, NotificationTarget("notify.synthetic_phone", "action"))
-    manager = EVFaults(app, reboot, {"charger_error": "sensor.bad"})
+    manager = EVFaults(app, {"charger_error": "sensor.bad"})
     app.ev_faults = manager
     return app, ha, manager, clock
+
+
+def test_display_cannot_retire_ev_permission_before_control_observes_completion(tmp_path):
+    app, _, _, clock = installation(tmp_path)
+    now = clock[0]
+    app.accepted = dict(id="synthetic", revision=app.revision, intervals=[],
+                        grants=[dict(revision=app.revision, expiry=(now+timedelta(minutes=40)).isoformat(),
+                                     members=["ev"])],
+                        goals=[dict(id="g", revision=1, target_kwh=20., deadline=(now+timedelta(hours=1)).isoformat())])
+    app.observation = replace(app.observation, ev_progress=None, ev_kwh=20., ev_state_known=True)
+    app.ev_valid = app.conditional_valid = True
+    app.state()
+    assert not app.applicable_grants(now) and "ev" not in app.revoked_members
+    app.observation = replace(app.observation, ev_kwh=19.)
+    assert app.applicable_grants(now)
+    app.observation = replace(app.observation, ev_kwh=20.)
+    app.retire_completed_ev_grant(now)
+    app.observation = replace(app.observation, ev_kwh=19.)
+    assert not app.applicable_grants(now) and "ev" in app.revoked_members
+    app.store.close()
 
 
 def advance(app, clock, seconds, power=0):
@@ -83,40 +95,37 @@ def advance(app, clock, seconds, power=0):
 
 
 async def detect(app, clock):
-    await app.actuator.apply(advance(app, clock, 0), app.revision, app.observation)
-    await app.actuator.apply(advance(app, clock, 30), app.revision, app.observation)
-    await app.actuator.apply(advance(app, clock, 1), app.revision, app.observation)
-    await app.actuator.apply(advance(app, clock, 90), app.revision, app.observation)
+    from test_goe import ChargerFixture, GoEControl
+
+    charger = ChargerFixture()
+    charger.set("force", 2)
+    charger.set("ev_status", 2)
+    charger.set("charger_status", 3)
+    charger.set("charge_allowed", "on")
+    app.actuator.charger = charger.readings
+    app.actuator.goe_control = GoEControl(app.actuator, charger.readings)
+    for seconds in (31, 30, 30, 29, 1):
+        command = advance(app, clock, seconds)
+        charger.at = clock[0]
+        charger.refresh(0)
+        assert not app.actuator.delivery_fault
+        await app.actuator.apply(command, app.revision, app.observation)
     assert app.actuator.delivery_fault
 
 
-async def test_fault_timestamp_one_persisted_reboot_and_verified_charging(tmp_path):
+async def test_fault_timestamp_and_persisted_stop_without_automatic_restart(tmp_path):
     app, ha, manager, clock = installation(tmp_path)
     await detect(app, clock)
     fault = dict(manager.current)
     assert instant_seconds(fault["detected_at"], fault["started_at"]) == 90
-    await manager.step()
-    assert manager.current["status"] == "rebooting" and manager.current["reboot_attempts"] == 1
-    assert [call for call in ha.calls if call[0] == "button"] == [
-        ("button", "press", {"entity_id": "button.synthetic_reboot"})]
-    await app.actuator.apply(advance(app, clock, 59), app.revision, app.observation)
-    await manager.step()
-    assert app.actuator.delivery_fault
-    advance(app, clock, 1)
-    await manager.step()
-    assert manager.current["status"] == "verifying" and not app.actuator.delivery_fault
-    assert app.planning_activity["reason"] == "ev_recovery_trial"
-    await app.actuator.apply(advance(app, clock, 1), app.revision, app.observation)
-    advance(app, clock, 1, power=1.2)
-    await manager.step()
-    clock[0] += timedelta(seconds=10)
-    await manager.step()
-    assert manager.current["status"] == "verifying"  # Repeated cached power is not recovery evidence.
-    advance(app, clock, 0, power=1.2)
-    await manager.step()
-    assert manager.current["status"] == "recovered" and manager.current["resolved_at"]
-    assert not any(call[0] == "notify" for call in ha.calls)
-    assert app.store.ev_incident(fault["id"])["status"] == "recovered"
+    assert fault["status"] == "unresolved"
+    assert app.store.ev_incident(fault["id"])["status"] == "unresolved"
+    assert any(data.get("option") == "1" for _, _, data in ha.calls)
+    for _ in range(7):
+        advance(app, clock, 60)
+        await manager.step()
+    assert manager.current["status"] == "unresolved" and app.actuator.delivery_fault
+    assert not any(data.get("option") == "2" for _, _, data in ha.calls)
     app.store.close()
 
 
@@ -124,16 +133,9 @@ def instant_seconds(later, earlier):
     return (datetime.fromisoformat(later) - datetime.fromisoformat(earlier)).total_seconds()
 
 
-async def test_failed_retry_stops_and_notifies_once_with_retryable_delivery(tmp_path):
+async def test_fault_notifies_once_with_retryable_delivery(tmp_path):
     app, ha, manager, clock = installation(tmp_path)
     await detect(app, clock)
-    await manager.step()
-    advance(app, clock, 60)
-    await manager.step()
-    await app.actuator.apply(advance(app, clock, 0), app.revision, app.observation)
-    await app.actuator.apply(advance(app, clock, 30), app.revision, app.observation)
-    await app.actuator.apply(advance(app, clock, 1), app.revision, app.observation)
-    await app.actuator.apply(advance(app, clock, 90), app.revision, app.observation)
     assert manager.current["status"] == "unresolved" and app.actuator.delivery_fault
     assert app.planning_activity["reason"] == "ev_fault"
     ha.fail_notify = True
@@ -148,83 +150,41 @@ async def test_failed_retry_stops_and_notifies_once_with_retryable_delivery(tmp_
     advance(app, clock, 60)
     await manager.step()
     assert len([call for call in ha.calls if call[0] == "notify"]) == 2
-    assert len([call for call in ha.calls if call[0] == "button"]) == 1
+    assert not any(call[0] == "button" for call in ha.calls)
     message = [call[2]["message"] for call in ha.calls if call[0] == "notify"][-1]
     assert "13:02:01" in message and "CET" not in message and manager.current["id"] not in message
     assert "Open the EV tab" in message and "five-minute report" in message
     app.store.close()
 
 
-async def test_restart_and_unknown_reboot_outcome_never_replay_button(tmp_path):
+@pytest.mark.parametrize("old_status", ["pending", "rebooting", "verifying"])
+async def test_restart_preserves_older_incident_without_replaying_recovery(tmp_path, old_status):
     app, ha, manager, clock = installation(tmp_path)
     await detect(app, clock)
-    ha.fail_reboot = True
-    with pytest.raises(RuntimeError):
-        await manager.step()
-    assert app.store.get("ev_incident")["reboot_attempts"] == 1
-    restored = EVFaults(app, "button.synthetic_reboot")
-    assert app.actuator.delivery_fault
+    old = dict(manager.current, status=old_status, reboot_attempts=1, attempted_at=clock[0].isoformat())
+    app.store.save_ev_incident(old)
+    restored = EVFaults(app)
+    assert restored.current["status"] == "unresolved" and app.actuator.delivery_fault
+    assert restored.current["id"] == old["id"] and restored.current["reboot_attempts"] == 1
     await restored.step()
-    assert len([call for call in ha.calls if call[0] == "button"]) == 1
-    advance(app, clock, 60)
-    await restored.step()
-    assert restored.current["status"] == "verifying"
-    restarted_again = EVFaults(app, "button.synthetic_reboot")
-    assert restarted_again.current["status"] == "unresolved" and app.actuator.delivery_fault
-    await restarted_again.step()
-    assert len([call for call in ha.calls if call[0] == "button"]) == 1
-    app.store.close()
-
-
-@pytest.mark.parametrize("reason", ["missing_button", "disabled", "stale", "disconnected", "power"])
-async def test_reboot_requires_mapping_authority_fresh_connection_and_zero_power(tmp_path, reason):
-    app, ha, manager, clock = installation(tmp_path, "" if reason == "missing_button" else "button.synthetic_reboot")
-    await detect(app, clock)
-    if reason == "disabled":
-        app.actuator.enabled = False
-    elif reason == "stale":
-        clock[0] += timedelta(seconds=120)
-    elif reason == "disconnected":
-        advance(app, clock, 120)
-        app.observation = replace(app.observation, connected=False)
-    elif reason == "power":
-        advance(app, clock, 120, power=1)
-    await manager.step()
-    assert manager.current["status"] == "unresolved"
     assert not any(call[0] == "button" for call in ha.calls)
-    assert app.actuator.delivery_fault
     app.store.close()
 
 
-async def test_disable_during_recovery_stop_revokes_button_press(tmp_path):
-    app, ha, manager, clock = installation(tmp_path)
-    await detect(app, clock)
-    ha.stop_entered, ha.stop_release = asyncio.Event(), asyncio.Event()
-    task = asyncio.create_task(manager.step())
-    await ha.stop_entered.wait()
-    app.actuator.enabled = False
-    app.revision += 1
-    ha.stop_release.set()
-    with pytest.raises(StaleDispatch):
-        await task
-    assert manager.current["reboot_attempts"] == 0 and not any(call[0] == "button" for call in ha.calls)
-    app.store.close()
-
-
-async def test_acknowledge_requires_current_incident_and_cooldown_survives_it(tmp_path):
+async def test_acknowledge_requires_current_incident_and_does_not_hide_new_fault(tmp_path):
     app, ha, manager, clock = installation(tmp_path)
     await detect(app, clock)
     await manager.step()
-    manager.unresolved("SYNTHETIC failure")
     with pytest.raises(ValueError):
         manager.acknowledge("obsolete")
-    manager.acknowledge(manager.current["id"])
+    original = manager.current["id"]
+    manager.acknowledge(original)
     assert manager.current["status"] == "acknowledged" and not app.actuator.delivery_fault
     await asyncio.gather(*app.protective_tasks)
     await detect(app, clock)
     await manager.step()
-    assert manager.current["status"] == "unresolved" and "30 minutes" in manager.current["reason"]
-    assert len([call for call in ha.calls if call[0] == "button"]) == 1
+    assert manager.current["status"] == "unresolved" and manager.current["id"] != original
+    assert not any(call[0] == "button" for call in ha.calls)
     app.store.close()
 
 
@@ -311,7 +271,7 @@ async def test_incident_http_history_report_and_acknowledgement_boundary(tmp_pat
     from aiohttp.test_utils import TestClient, TestServer
     from energymanager.web import create_web
 
-    app, _, manager, clock = installation(tmp_path, "")
+    app, _, manager, clock = installation(tmp_path)
     await detect(app, clock)
     await manager.step()
     identity = manager.current["id"]
@@ -370,32 +330,20 @@ async def test_incident_report_worker_does_not_block_state_api(tmp_path, monkeyp
         assert response.status == 200
 
 
-async def test_reboot_is_not_sent_when_attempt_cannot_be_persisted(tmp_path, monkeypatch):
-    import sqlite3
-
+async def test_failed_incident_save_keeps_physical_stop_and_retries_persistence(tmp_path, monkeypatch):
+    from energymanager.store import StorageUnavailable
     app, ha, manager, clock = installation(tmp_path)
-    await detect(app, clock)
 
     def no_storage(incident):
-        raise sqlite3.OperationalError("SYNTHETIC full disk")
+        raise StorageUnavailable("SYNTHETIC outage")
 
-    monkeypatch.setattr(app.store, "save_ev_incident", no_storage)
-    with pytest.raises(sqlite3.OperationalError):
-        await manager.step()
-    assert not any(call[0] == "button" for call in ha.calls)
+    with monkeypatch.context() as patch:
+        patch.setattr(app.store, "save_ev_incident", no_storage)
+        with pytest.raises(StorageUnavailable):
+            await detect(app, clock)
+    assert manager.pending_save
+    assert any(data.get("option") == "1" for _, _, data in ha.calls)
+    manager.save()
+    assert app.store.ev_incident(manager.current["id"])["status"] == "unresolved"
     app.store.close()
-
-
-@pytest.mark.parametrize("state,allowed", [("unknown", True), ("unavailable", False)])
-async def test_button_without_press_history_is_valid_but_unavailable_button_is_not(tmp_path, state, allowed):
-    app, ha, manager, clock = installation(tmp_path)
-    await detect(app, clock)
-
-    async def button_state(entity):
-        return {"entity_id": entity, "state": state}
-
-    ha.entity_state = button_state
-    await manager.step()
-    assert any(call[0] == "button" for call in ha.calls) == allowed
-    assert manager.current["status"] == ("rebooting" if allowed else "unresolved")
     app.store.close()

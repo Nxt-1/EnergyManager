@@ -372,7 +372,7 @@ the exact installation and keep control off until commissioning is authorized.
   Car state, model status and error sensors and advancing device frame age. Enable
   those entities if needed. Do not choose translated counterparts or Time since boot
   rounded in hours. See [EV supervision](specifications/EV.md#charging-supervision-and-incident-recovery)
-  for optional Ford and reboot mappings and their effect.
+  for the optional Ford mapping. Legacy charger reboot settings are ignored.
 - Save and restart to apply installed measurement and ordinary device options.
   Verify valid units/availability and matching reads with writes disabled.
   The immediate hardware switches are separate from JSON and commissioning.

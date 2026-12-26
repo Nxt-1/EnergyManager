@@ -95,7 +95,7 @@ class RecoveryFixture:
         app.observation = replace(self.snapshot.observation, at=self.charger.at, ev_power_kw=1.38)
         app.actuator = GuardedActuator(self.charger, self.charger.actuators, app.snapshot.capabilities,
                                       generation=lambda: app.revision, charger=self.charger.readings)
-        app.ev_faults = EVFaults(app, "", self.charger.diagnostics)
+        app.ev_faults = EVFaults(app, self.charger.diagnostics)
         editor = ConfigurationFile(self.path, mode="configured")
 
         async def inventory():

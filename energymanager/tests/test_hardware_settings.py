@@ -71,6 +71,25 @@ async def installation(tmp_path):
             store.close()
 
 
+@pytest.mark.parametrize("entity", ["number.current", "select.phase", "select.force"])
+async def test_hands_off_does_not_require_live_charger_writes(installation, entity):
+    app, _, control, rows, calls = installation
+    await control.set_ev_requested(False)
+    rows[:] = [row for row in rows if row["entity_id"] != entity]
+    await control.set_requested(True)
+    await asyncio.gather(*app.protective_tasks)
+    assert app.actuator.enabled and not app.actuator.ev_enabled
+    with pytest.raises(ValueError, match="entity not found"):
+        await control.set_ev_requested(True)
+    assert app.actuator.enabled and not app.actuator.ev_enabled
+    assert app.store.get("ev_control_enabled") is False
+    assert all(call["entity_id"] == "number.ess_setpoint" for call in calls)
+    await control.set_requested(False)
+    rows[:] = [row for row in rows if row["entity_id"] != "number.ess_setpoint"]
+    with pytest.raises(ValueError, match="ESS AC setpoint"):
+        await control.set_requested(True)
+
+
 async def test_single_switch_changes_live_authority_persists_and_stops_both_devices(installation):
     app, editor, control, _, calls = installation
     original = editor.path.read_bytes()
@@ -527,29 +546,9 @@ async def test_ev_control_api_rejects_writes_while_hands_off(installation):
         assert calls == []
 
 
-async def test_takeover_between_reboot_steps_never_presses_button(installation):
-    from energymanager.control import StaleDispatch
-    app, _, control, _, calls = installation
-    await control.set_requested(True)
-    started, release = asyncio.Event(), asyncio.Event()
-    original = app.actuator.client.service
-    async def delayed(domain, service, data):
-        await original(domain, service, data)
-        if data.get("entity_id") == "select.force":
-            started.set()
-            await release.wait()
-    app.actuator.client.service = delayed
-    attempts = []
-    reboot = asyncio.create_task(app.actuator.reboot_ev("button.synthetic_reboot", lambda: True,
-                                                     lambda: attempts.append(True)))
-    await started.wait()
-    off = asyncio.create_task(control.set_ev_requested(False))
-    await asyncio.sleep(0)
-    release.set()
-    with pytest.raises(StaleDispatch):
-        await reboot
-    await off
-    assert not attempts and all(row["service"] != "press" for row in calls)
+async def test_no_reboot_button_is_exposed_in_settings(installation):
+    _, editor, _, _, _ = installation
+    assert "actuators.ev_reboot" not in editor.read()["values"]
 
 
 async def test_phase_api_rejects_auto_and_submits_guarded_off_preparation(installation):

@@ -4,8 +4,8 @@ from datetime import timedelta
 import pytest
 
 from energymanager.adapters import JsonForecastAdapter, checked_url
-from energymanager.control import Command, FastControl, GuardedActuator
-from energymanager.domain import Capabilities, Goal, Policy, Snapshot, json_data
+from energymanager.control import Command, FastControl
+from energymanager.domain import Goal, Policy, Snapshot, json_data
 from energymanager.forecasts import background_sample, daily_goals, demo_snapshot
 from energymanager.service import Application
 from energymanager.store import Store
@@ -67,52 +67,31 @@ def test_quarter_prefix_protection_and_stale_data():
     assert stale.replan
 
 
-class FakeClient:
-    def __init__(self):
-        self.calls = []
-
-    async def service(self, domain, service, data):
-        self.calls.append((domain, service, data))
-
-
 async def test_goe_stop_phase_readback_resume_and_stale_generation():
-    s = demo_snapshot(hours=1, goals=())
-    o = replace(s.observation, ev_phases=1, ev_power_kw=0)
-    client = FakeClient()
-    actuator = GuardedActuator(
-        client,
-        {
-            "force": "select.force",
-            "phase": "select.phase",
-            "current": "number.current",
-            "ess_setpoint": "number.ess",
-        },
-        Capabilities(),
-        enabled=True,
-    )
-    command = Command(1, "accepted", o.at, 4.14, -0.2, 3, 6, 4, "test")
-    await actuator.apply(command, 2, o)
-    assert client.calls == []
-    await actuator.apply(command, 1, o)
-    assert len(client.calls) == 2
-    assert client.calls[0][2] == {"entity_id": "number.ess", "value": 200}
-    assert client.calls[-1][2]["option"] == "1"
-    await actuator.apply(replace(command, at=o.at + timedelta(seconds=9)), 1, o)
-    assert not any(call[2].get("entity_id") == "select.phase" for call in client.calls)
-    await actuator.apply(replace(command, at=o.at + timedelta(seconds=10)), 1, o)
-    assert client.calls[-1][2] == {"entity_id": "select.phase", "option": "2"}
-    await actuator.apply(replace(command, at=o.at + timedelta(seconds=11)), 1,
-                         replace(o, at=o.at + timedelta(seconds=11), ev_phases=3))
-    assert any(call[2].get("entity_id") == "number.ess" and call[2]["value"] == 200 for call in client.calls)
-    previous = len([call for call in client.calls if call[2].get("entity_id") == "select.phase"])
-    await actuator.apply(
-        replace(command, at=o.at + timedelta(seconds=50), phases=1, current_a=6), 1,
-        replace(o, at=o.at + timedelta(seconds=50), ev_phases=3)
-    )
-    assert len([call for call in client.calls if call[2].get("entity_id") == "select.phase"]) == previous
-    await actuator.apply(replace(command, at=o.at + timedelta(seconds=60), phases=1), 1,
-                         replace(o, at=o.at + timedelta(seconds=60), ev_phases=3))
-    assert client.calls[-1][2] == {"entity_id": "select.phase", "option": "1"}
+    from test_goe import ChargerFixture
+
+    f = ChargerFixture()
+    o = replace(demo_snapshot(hours=1, goals=()).observation, at=f.at, ev_phases=1, connected=True, ev_power_kw=0)
+    command = Command(1, "accepted", f.at, 4.14, -0.2, 3, 6, 4, "test")
+    await f.actuator.apply(command, 2, o)
+    assert f.calls == []
+    await f.actuator.apply(command, 1, o)
+    assert f.calls[0][2] == {"entity_id": f.actuators["ess_setpoint"], "value": 200}
+
+    def selectors():
+        return [d["option"] for _, _, d in f.calls if d["entity_id"] == f.actuators["phase"]]
+
+    await f.advance(55, phases=3)
+    assert selectors() == []
+    await f.advance(5, phases=3)
+    assert selectors() == ["2"]
+    await f.advance(10, phases=3)
+    assert f.rows[f.actuators["force"]]["state"] == "2"
+    await f.tick(amps=0, phases=3, required=True)
+    await f.advance(60, phases=1)
+    assert selectors() == ["2"]
+    await f.advance(5, phases=1)
+    assert selectors() == ["2", "1"]
 
 
 def test_unknown_returns_and_manual_goals_do_not_withdraw():

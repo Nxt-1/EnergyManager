@@ -46,9 +46,18 @@ class ApplianceRuns:
             return self.run
         return self.manual
 
+    def usable_profile(self, run: dict[str, Any]) -> dict[str, Any] | None:
+        profile = run.get("profile")
+        if not profile or run["phase"] != "running":
+            return profile
+        if not run.get("started_at") or run.get("timing_known") is False:
+            return None
+        elapsed = (self.app.now() - instant(run["started_at"])).total_seconds()
+        return profile if elapsed < profile["summary"]["duration_seconds"] else None
+
     def unprofiled_run(self) -> dict[str, Any] | None:
         run = self.active_run()
-        if not run or run["phase"] != "running" or run.get("profile") is not None:
+        if not run or run["phase"] != "running" or self.usable_profile(run) is not None:
             return None
         bosch = self.app.appliance_profiles.bosch
         if (self.reconciled and bosch.enabled and bosch.at and (self.app.now() - instant(bosch.at)).total_seconds() <= 15
@@ -68,6 +77,8 @@ class ApplianceRuns:
         row = deepcopy(self.run)
         if row:
             row.pop("profile",None)
+            if row["phase"] == "running" and self.run and not self.usable_profile(self.run):
+                row["estimated_finish"] = None
         return {"revision":self.saved["revision"],"run":row,"error":self.error,
                 "unprofiled_running": self.unprofiled_run() is not None,
                 "reconciled":self.reconciled,"idle":self.saved["idle"],
@@ -192,16 +203,12 @@ class ApplianceRuns:
             return {"id":None,"idle_w":idle["power_w"],"points":[]}
         if run["phase"] == "starting":
             raise ValueError("Waiting for the dishwasher to confirm the start")
-        profile = run.get("profile")
+        profile = self.usable_profile(run)
         if not profile:
             if self.unprofiled_run():
                 return {"id": None, "idle_w": idle["power_w"], "points": [], "unprofiled_program": run["program"]}
             raise ValueError("Dishwasher status and remaining power use unknown")
-        if run.get("timing_known") is False:
-            raise ValueError("Dishwasher was already running. Start time unknown.")
         summary = profile["summary"]
-        if run.get("started_at") and (self.app.now()-instant(run["started_at"])).total_seconds()>=summary["duration_seconds"]:
-            raise ValueError("Dishwasher running longer than expected. Remaining power use unknown.")
         return {"id":run["id"],"revision":run["revision"],"program":run["program"],"ready_at":run["ready_at"],
                 "deadline":run["deadline"],"asap":run["asap"],"approved_peak_kw":run.get("approved_peak_kw"),
                 "started_at":run.get("started_at"),"idle_w":idle["power_w"],"points":deepcopy(profile["points"]),

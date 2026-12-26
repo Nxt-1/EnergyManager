@@ -17,7 +17,7 @@ from energymanager.v6.capture import capture
 
 
 async def test_fault_replaces_calculation_and_admits_independent_schedule(tmp_path):
-    app, _, manager, clock = installation(tmp_path, reboot="")
+    app, _, manager, clock = installation(tmp_path)
     at = tiny().observation.at
     goal = Goal("morning", "SYNTHETIC deadline", at + timedelta(minutes=45), 50.)
     snap = tiny(hours=168, goals=(goal,), planning_budget_seconds=20)

@@ -15,7 +15,10 @@ from test_first_slice import tiny
 
 
 async def test_ha_measurements_and_actuator_calls_against_local_http_server():
-    s = demo_snapshot(hours=1, goals=())
+    from test_goe import ChargerFixture
+
+    f = ChargerFixture()
+    s = demo_snapshot(start=f.at, hours=1, goals=())
     calls = []
     vals = {
         "ev_soc": (42, "%"),
@@ -53,6 +56,9 @@ async def test_ha_measurements_and_actuator_calls_against_local_http_server():
         ) as adapter:
             observation = await adapter.observe(s.capabilities, at=s.observation.at)
             assert observation.house_kw == pytest.approx(0.42)
+            f.set("current", 8)
+            f.set("force", 0)
+            f.refresh(0)
             actuator = GuardedActuator(
                 adapter,
                 {
@@ -62,7 +68,7 @@ async def test_ha_measurements_and_actuator_calls_against_local_http_server():
                     "ess_setpoint": "fake.ess",
                 },
                 s.capabilities,
-                enabled=True,
+                enabled=True, charger=f.readings,
             )
             command = Command(1, "fake-plan", observation.at, 1.38, -0.5, 1, 6, 4, "local verification")
             await actuator.apply(command, 1, observation)
@@ -71,13 +77,15 @@ async def test_ha_measurements_and_actuator_calls_against_local_http_server():
                 {"entity_id": "fake.force", "option": "1"},
             ]
             calls.clear()
-            later = observation.at + timedelta(seconds=30)
-            await actuator.apply(replace(command, at=later), 1, replace(observation, at=later))
-            assert calls == [
-                {"entity_id": "fake.ess", "value": 500},
-                {"entity_id": "fake.current", "value": 6},
-                {"entity_id": "fake.force", "option": "2"},
-            ]
+            f.set("force", 1)
+            f.refresh(5)
+            await actuator.apply(replace(command, at=f.at), 1, replace(observation, at=f.at))
+            assert calls == [{"entity_id": "fake.ess", "value": 500}, {"entity_id": "fake.current", "value": 6}]
+            calls.clear()
+            f.set("current", 6)
+            f.refresh(5)
+            await actuator.apply(replace(command, at=f.at), 1, replace(observation, at=f.at))
+            assert calls == [{"entity_id": "fake.ess", "value": 500}, {"entity_id": "fake.force", "option": "2"}]
             vals["ev_soc"] = ("unavailable", "%")
             unknown = await adapter.observe(s.capabilities, at=s.observation.at)
             assert not unknown.ev_state_known

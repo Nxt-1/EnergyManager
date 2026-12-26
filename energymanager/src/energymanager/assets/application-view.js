@@ -1,6 +1,6 @@
 import {localStamp} from './date-time.js';
 import {MarketPage} from './market.js';
-import {DiagnosticsPage, diagnosticsAttention} from './diagnostics.js';
+import {DiagnosticsPage, decisionActions, diagnosticsAttention} from './diagnostics.js';
 import {ApplianceProfilesPage} from './appliance-profiles.js';
 import {
   SettingsPage
@@ -450,7 +450,7 @@ export async function mountApplication(root, options = {}) {
     const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
     const message = error ? `<p class="error">${esc(userMessage(state.error))}</p>` : '';
     $('approvals').innerHTML = message + displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
-      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(choiceText(i))}</p>${i.state==='pending'?`<button data-approve="${esc(i.goal_id)}">${i.kind==='conflict'?'Accept new deadline':'Allow higher peak'}</button>${i.kind==='collective'?` <button data-reject="${esc(i.goal_id)}">Refuse</button>`:''}`:esc(i.state)}</section>` : i.kind === 'ev_progress' ?
+      `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(choiceText(i))}</p>${decisionActions(i, esc)}</section>` : i.kind === 'ev_progress' ?
       progressWarningMarkup(i, state, options) :
       `<section class="issue"><strong>${esc(i.title||goalTitle(i.goal_id))}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Waiting for updated EV SoC':num(i.shortfall_kwh)+' kWh short'}${i.state && i.state !== 'reconciliation_required' ? ' · ' + esc(i.state.replaceAll('_', ' ')) : ''}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
     ).join('');
@@ -472,7 +472,7 @@ export async function mountApplication(root, options = {}) {
     renderChargerStatus();
     const faultText = evFaultText(fault, state.policy.timezone);
     $('ev-fault-banner').hidden = !faultText;
-    $('ev-fault-banner').innerHTML = faultText ? `<strong>${['pending','rebooting','verifying'].includes(fault.status) ? 'EV recovery in progress' : 'EV charging needs attention'}</strong><button data-incident="${esc(fault.id)}">Incident details & logs</button>${fault.status === 'unresolved' ? ` <button data-ack-incident="${esc(fault.id)}">Acknowledge after checking</button>` : ''}` : '';
+    $('ev-fault-banner').innerHTML = faultText ? `<strong>EV charging needs attention</strong><button data-incident="${esc(fault.id)}">Incident details & logs</button>${fault.status === 'unresolved' ? ` <button data-ack-incident="${esc(fault.id)}">Acknowledge after checking</button>` : ''}` : '';
     $('new-goal').disabled = false;
     $('app-version').textContent = ` ${state.version}`;
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
@@ -653,7 +653,7 @@ export async function mountApplication(root, options = {}) {
   async function showIncident(id) {
     incidentReport = await api(`ev-incidents/${encodeURIComponent(id)}`);
     const item = incidentReport.incident;
-    detail('EV delivery incident', `<p>Detected ${evIncidentTime(item.detected_at,state.policy.timezone)} · Began ${evIncidentTime(item.started_at,state.policy.timezone)}</p><p>${esc(item.status)} · ${esc(item.reason)}</p><p>Reboot attempts ${item.reboot_attempts}/1 · Phone alert: ${esc(notificationText(item.notification))}</p><p>${esc(incidentReport.note)}</p><button data-download-incident="true">Download full incident JSON</button><p>${incidentReport.events.length} recorded events${incidentReport.truncated ? ' (report limit reached)' : ''}; preview shows the latest 100.</p><pre class="incident-trace">${esc(JSON.stringify(incidentReport.events.slice(-100),null,2))}</pre>`);
+    detail('EV delivery incident', `<p>Detected ${evIncidentTime(item.detected_at,state.policy.timezone)} · Began ${evIncidentTime(item.started_at,state.policy.timezone)}</p><p>${esc(item.status)} · ${esc(item.reason)}</p><p>Phone alert: ${esc(notificationText(item.notification))}</p><p>${esc(incidentReport.note)}</p><button data-download-incident="true">Download full incident JSON</button><p>${incidentReport.events.length} recorded events${incidentReport.truncated ? ' (report limit reached)' : ''}; preview shows the latest 100.</p><pre class="incident-trace">${esc(JSON.stringify(incidentReport.events.slice(-100),null,2))}</pre>`);
   }
 
   function showSessionDetail(id, source = state) {

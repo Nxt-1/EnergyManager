@@ -125,20 +125,21 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
         if connection.allow_remote and isinstance(store, PostgresStore):
             store.enable_market()
     application.notifications = Notifications(store, ha, target)
+    actuators = {key: value for key, value in data["actuators"].items()
+                 if key in ("force", "phase", "current", "ess_setpoint")}
     application.actuator = GuardedActuator(
-        ha, data.get("actuators", {}), c, enabled=False,
+        ha, actuators, c, enabled=False,
         generation=lambda: application.revision,
         clock=application.now,
         ev_guard=application.ev_command_usable,
         start_guard=application.ev_start_covered,
         connection_epoch=lambda: (ha.subscription.epoch if ha.subscription.ready else None) if ha.subscribed else 0,
         on_write=lambda body: store.event("actuator_service", body),
-        charger=GoEReadings(data.get("actuators", {}), data.get("ev_diagnostics", {}), p.measurement_max_age_seconds),
+        charger=GoEReadings(actuators, data.get("ev_diagnostics", {}), p.measurement_max_age_seconds),
     )
     application.actuator.ev_enabled = store.get("ev_control_enabled", True) is True
     application.controller.ev_enabled = application.actuator.ev_enabled
-    application.ev_faults = EVFaults(application, data.get("actuators", {}).get("ev_reboot", ""),
-                                     data.get("ev_diagnostics", {}))
+    application.ev_faults = EVFaults(application, data.get("ev_diagnostics", {}))
     return application
 
 

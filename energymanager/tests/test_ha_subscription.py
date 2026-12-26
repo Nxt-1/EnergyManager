@@ -116,10 +116,12 @@ async def installation(tmp_path, unused_tcp_port):
                           policy=replace(Policy(), control_period_seconds=3))
         app.now = ha.subscription.clock = now
         app.appliance_profiles.settings["machines"]["washing_machine"]["entity_id"] = "sensor.washer"
+        from energymanager.goe import GoEReadings
         app.actuator = GuardedActuator(
             ha, {"force": "select.force", "phase": "select.phase", "current": "number.current",
                  "ess_setpoint": "number.ess"}, app.snapshot.capabilities, enabled=True,
             generation=lambda: app.revision, clock=app.now, ev_guard=app.ev_command_usable,
+            charger=GoEReadings({}, {}),  # Missing diagnostics requests a protective stop on the fake HA.
             connection_epoch=lambda: ha.subscription.epoch if ha.subscription.ready else None,
         )
         app.planning_loop = solver

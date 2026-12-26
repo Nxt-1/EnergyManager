@@ -60,6 +60,7 @@ class TripCalendar:
             "trip_calendar_v1",
             {"enabled": False, "series": {}, "matches": {}, "resolved": {}, "context": [], "selected": []},
         )
+        self.returned_through = app.store.get("trip_returned_through", self.data.get("returned_through"))
         self.session: aiohttp.ClientSession | None = None
         self.oauth: CalendarOAuth | None = None
         self.sync: TripSync | None = None
@@ -834,8 +835,11 @@ class TripCalendar:
             and observed.quality not in ("unknown", "stale", "settling")
             and (now - observed.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
         ):
-            self.data["returned_through"] = observed.at.isoformat()
-            self.save()
+            stamp = observed.at.isoformat()
+            if stamp != self.returned_through:
+                self.app.store.put("trip_returned_through", stamp)
+                self.returned_through = stamp
+                self.data.pop("returned_through", None)
         goals = []
         for key, drive, route in checked:
             start = instant(route["start"])
@@ -854,7 +858,7 @@ class TripCalendar:
                 and (now - observed.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
                 and observed.quality not in ("unknown", "stale", "settling")
             )
-            returned_through = self.data.get("returned_through")
+            returned_through = self.returned_through
             if (
                 actual_return
                 or (returned_through and start < instant(returned_through))

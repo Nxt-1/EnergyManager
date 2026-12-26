@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+from weakref import WeakValueDictionary
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -33,8 +35,14 @@ class Notifications:
     def __init__(self, store: Store, client: ServiceClient | None = None,
                  target: NotificationTarget | None = None) -> None:
         self.store, self.client, self.target = store, client, target
+        self._sending: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
     async def inform(self, key: str, body: dict[str, Any]) -> bool:
+        # Serialize just this notice. Unrelated alerts can still be sent concurrently.
+        async with self._sending.setdefault(key, asyncio.Lock()):
+            return await self._deliver(key, body)
+
+    async def _deliver(self, key: str, body: dict[str, Any]) -> bool:
         # Tenths of kW and the affected peak identify material updates, not solver IDs.
         material = {
             k: (round(v, 1) if isinstance(v, float) else v)
@@ -62,6 +70,8 @@ class Notifications:
         self.store.event(
             "local_notification" if self.target is None else "notification_delivered", {"key": key, **body}
         )
+        # Other notices can finish while Home Assistant is processing this one.
+        notices = self.store.get("notices", {})
         notices[key] = signature
         self.store.put("notices", notices)
         return True

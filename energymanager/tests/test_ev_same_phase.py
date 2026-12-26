@@ -84,15 +84,20 @@ async def test_issued_stop_needs_matching_withdrawal_even_after_epoch_change():
     await f.tick(amps=0, required=True)
     sent = f.at
     f.actuator.ev_epoch += 1
+    f.set("charge_allowed", "on")
     f.refresh(4)
     stamps = dict.fromkeys(f.rows, f.at)
     stamps[f.diagnostics["charge_allowed"]] = sent
     f.readings.received = stamps
     await f.tick()
     assert "force" in f.actuator.goe_control.pending
+    f.set("charge_allowed", "off")
     f.refresh(1)
     f.readings.received = dict.fromkeys(f.rows, f.at)
+    f.readings.received[f.diagnostics["charge_allowed"]] = sent
     await f.tick()
+    assert "force" not in f.actuator.goe_control.pending
+    assert f.actuator.goe_control.stopped_since == f.at
     assert writes(f) == ["2", "1"]
     f.refresh(2)
     await f.tick()
@@ -127,23 +132,42 @@ async def test_urgent_stop_preempts_hold_but_hands_off_vetoes_every_write():
     assert writes(f) == ["2", "1"]
 
 
-@pytest.mark.parametrize("offset", [-1, 0, 9])
-async def test_cached_or_future_permission_cannot_acknowledge_a_sent_start(offset):
+@pytest.mark.parametrize("offset", [-1, 0, 3])
+async def test_cached_or_future_device_frame_cannot_acknowledge_a_sent_start(offset):
     f = ChargerFixture()
     await f.tick()
     f.refresh(2)
     await f.tick()
     sent = f.at
-    for key in ("force", "charge_allowed"):
-        row = f.rows[(f.actuators | f.diagnostics)[key]]
-        row["last_updated"] = sent + timedelta(seconds=offset if key == "charge_allowed" else 1)
-        row["state_received_at"] = sent + timedelta(seconds=1)
-    f.refresh(2)
-    f.readings.received = dict.fromkeys(f.rows, f.at)
+    f.at += timedelta(seconds=2)
+    received = dict.fromkeys(f.rows, f.at)
+    received[f.diagnostics["heartbeat"]] = sent + timedelta(seconds=offset)
+    f.set("heartbeat", f.readings.heartbeat + 1)
+    f.readings.update(f.rows, f.at, received)
+    assert f.readings.device_at == sent + timedelta(seconds=offset)
     await f.tick(amps=0)
     control = f.actuator.goe_control
     assert control.pending["force"] == (2, sent) and not control.allowed_since
     assert writes(f) == ["2"]
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 9])
+async def test_new_matching_frame_confirms_start_even_with_skewed_permission_time(offset):
+    f = ChargerFixture()
+    await f.tick()
+    f.refresh(2)
+    await f.tick()
+    sent = f.at
+    f.rows[f.diagnostics["charge_allowed"]].update(
+        last_updated=sent + timedelta(seconds=offset), state_received_at=sent)
+    f.refresh(2)
+    await f.tick(amps=0)
+    control = f.actuator.goe_control
+    assert "force" not in control.pending and control.allowed_since == f.at
+    assert writes(f) == ["2"]
+    f.refresh(5)
+    await f.tick(amps=0)
+    assert writes(f) == ["2", "1"]
 
 
 async def test_no_start_or_phantom_ack_after_actual_write_guard_veto():

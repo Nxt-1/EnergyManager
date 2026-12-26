@@ -1,3 +1,4 @@
+import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -11,6 +12,27 @@ from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.adapters import HomeAssistantAdapter
 from energymanager.store import Store
 from test_first_slice import tiny
+
+
+async def test_overlapping_alerts_keep_each_receipt_and_failed_delivery_can_retry(tmp_path):
+    calls = []
+
+    class Phone:
+        async def service(self, domain, service, data):
+            calls.append(data)
+            await asyncio.sleep(0)
+            if len(calls) == 3:
+                raise TimeoutError
+
+    store = Store(tmp_path / "synthetic.sqlite")
+    notices = Notifications(store, Phone(), NotificationTarget("notify.synthetic", "action"))
+    body = {"kind": "peak_precharge", "peak_kw": 3.1, "avoided_peak_kw": 5.0, "day": "2026-10-23"}
+    assert all(await asyncio.gather(*(notices.inform(k, body) for k in ("ev", "peak", "ev"))))
+    assert len(calls) == 2 and set(store.get("notices")) == {"ev", "peak"}
+    assert not await notices.inform("other", body)
+    assert await notices.inform("other", body)
+    assert len(calls) == 4
+    store.close()
 
 
 async def test_peak_notice_is_deduplicated_through_real_local_ha_notify_action(tmp_path):

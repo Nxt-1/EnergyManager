@@ -1236,7 +1236,7 @@ class Application:
                 title = item["title"]
                 if not title.endswith((".", "?")):
                     title += "."
-                await self.notifications.inform("decision:" + item["goal_id"], {
+                await self.notifications.inform("decision:" + item["question"], {
                     "kind": item["kind"], "message": f"{title} {item['text']} Open Diagnostics to review."
                 })
 
@@ -1270,26 +1270,39 @@ class Application:
                              text=f"Move the deadline for {name} to {local(opt['deadline'])}? "
                                   f"Estimated cost €{opt['cost']:.2f} · peak {opt['peak_kw'] * 1000:.0f} W. "
                                   f"Decide by {local(opt['first_action'])}."))
-        if result.get("status")=="conflict" and (self.decision_basis(s.observation)!=self.decision_basis() or not any(instant(x["expiry"])>self.now() for x in rows)):
-            await self.notifications.inform("conflict:"+str(s.revision),dict(kind="conflict",message="These deadlines can’t all be met. No alternative is available. Check the remaining deadlines."))
-        conflict=result.get("status")=="conflict"
+        at = self.now()
+        conflict = result.get("status") == "conflict"
+        rows = [row for row in rows if at < instant(row["expiry"])]
         if rows or conflict:
-            rows=[row for row in rows if self.now()<instant(row["expiry"])]
-            pending=dict(revision=s.revision,basis=self.decision_basis(s.observation),choices=rows,decision=result["id"],
-                         conflict=conflict,options=result.get("options",[]))
+            for row in rows:
+                # The proof ID changes on recalculation. The question is defined by the
+                # work and terms shown to the operator. Answers still need the exact proof ID.
+                offer = row.get("offer", {})
+                option = row.get("option", {})
+                terms = (s.revision, row["kind"], offer.get("scope"), offer.get("members"),
+                         offer.get("caps"), offer.get("limit_kw"), row["expiry"],
+                         option.get("kind"), option.get("change"), option.get("deadline"))
+                row["question"] = sha256(encode(terms).encode()).hexdigest()
+            pending = dict(revision=s.revision, basis=self.decision_basis(s.observation),
+                           choices=rows, decision=result["id"], scope=self.decision_scope(s.observation),
+                           conflict=conflict, options=result.get("options", []))
             if conflict:
                 pending["prior"] = (self.accepted or {}).get("id")
                 pending["reference"] = json_data(s.observation)
                 pending["run_revision"] = self.appliance_runs.saved["revision"]
-            if not any(self.now()<instant(x["expiry"]) for x in rows) or pending["basis"]!=self.decision_basis():
-                pending["withdrawn"]=True
-            self.pending_decision=pending
-            self.store.put("v6.pending",pending)
+            self.pending_decision = pending
+            self.refresh_decisions(at, publishing=True)
         else:
-            self.pending_decision={}
-            self.store.put("v6.pending",None)
+            self.pending_decision = {}
+            self.store.put("v6.pending", None)
         self.control_changed.set()
-        await self.notify_permission_issues()
+        if conflict and not rows and self.pending_decision["basis"] == self.decision_basis():
+            await self.notifications.inform("conflict:" + str(s.revision), {
+                "kind": "conflict",
+                "message": "These deadlines can’t all be met. No alternative is available. Check the remaining deadlines.",
+            })
+        else:
+            await self.notify_permission_issues()
 
     def update_issues(self, plan: dict[str, Any]) -> None:
         issues = self.store.get("issues", {})
@@ -1503,6 +1516,7 @@ class Application:
                 self.error = str(exc)
             self.plan_recovery.attempt()
             self.refresh_decisions(at)
+            self.retire_completed_ev_grant(at)
             command = self.controller.tick(
                 self.observation,
                 at,
@@ -1706,35 +1720,48 @@ class Application:
             },
         )
 
-    def refresh_decisions(self,at:datetime)->None:
-        pending=self.pending_decision
+    def refresh_decisions(self, at: datetime, *, publishing: bool = False) -> None:
+        pending = self.pending_decision
         if not pending or pending.get("withdrawn"):
             return
-        if (pending["revision"]!=self.revision or pending["basis"]!=self.decision_basis()
-                or any(at>=instant(x["expiry"]) for x in pending["choices"])):
-            self.pending_decision=dict(pending,withdrawn=True)
-            self.store.put("v6.pending",self.pending_decision)
-            self.store.event("options_withdrawn",dict(id=pending["decision"],at=at))
-            if not self.requested.is_set() and self.status!="planning":
+        expired = any(at >= instant(row["expiry"]) for row in pending["choices"])
+        changed = pending["revision"] != self.revision or pending["basis"] != self.decision_basis()
+        if not pending["choices"] or expired or changed:
+            self.pending_decision = dict(pending, withdrawn=True)
+            self.store.put("v6.pending", self.pending_decision)
+            self.store.event("options_withdrawn", dict(id=pending["decision"], at=at))
+            # One follow-up to a normal solve, including readings changed during publication.
+            # A moving meter must never turn that follow-up into a loop of new solves.
+            if ((expired or changed) and not self.requested.is_set() and self.status != "planning"
+                    and self.planning_activity.get("reason") != "options_changed"):
                 self.request_plan("options_changed")
+        elif publishing:
+            self.store.put("v6.pending", pending)
+
+    def ev_progress_current(self, at: datetime) -> bool:
+        o = self.observation
+        progress = o.ev_progress
+        return bool(self.ev_valid and o.connected and o.ev_state_known
+                    and (progress is None or progress.get("usable") and progress.get("valid_until")
+                         and at <= instant(progress["valid_until"])))
+
+    def retire_completed_ev_grant(self, at: datetime) -> None:
+        """Only the controller retires spent permission. A dashboard read cannot consume it."""
+        plan = self.accepted
+        if (plan and self.conditional_valid and plan.get("grants")
+                and self.revision in (plan["revision"], self.grant_revision)
+                and self.ev_progress_current(at) and not required_ev_open(plan, self.observation, at)):
+            self.revoked_members.add("ev")
 
     def applicable_grants(self, at: datetime) -> list[dict[str, Any]]:
         plan = self.accepted or {}
         if (not self.conditional_valid or not plan.get("grants")
                 or self.revision not in (plan["revision"], self.grant_revision)):
             return []
-        o = self.observation
-        progress = o.ev_progress
         run = self.appliance_runs.run or {}
         active = set()
-        if (self.ev_valid and o.connected and o.ev_state_known
-                and (progress is None or progress.get("usable") and progress.get("valid_until")
-                     and at <= instant(progress["valid_until"]))):
-            if required_ev_open(plan, o, at):
-                active.add("ev")
-            else:
-                # A later fall in stock must not revive spent authority.
-                self.revoked_members.add("ev")
+        if self.ev_progress_current(at) and required_ev_open(plan, self.observation, at):
+            active.add("ev")
         task = plan.get("appliance") or {}
         if (run.get("id") and run["id"] == task.get("id") and run.get("revision") == task.get("revision")
                 and run.get("phase") in ("queued", "starting", "running")):
@@ -1862,6 +1889,23 @@ class Application:
         return bool(task.get("accounting_end") and task.get("planned_start")
                     and start_fits(plan, grants, at, observation, self.policy, self.controller.c.grid_connection_kw,
                                    outstanding_ev_kw=outstanding))
+
+    def decision_scope(self, observed: Observation | None = None) -> str:
+        o = observed or self.observation
+        manual = (o.ev_progress or {}).get("manual") or {}
+        return encode((self.revision, self.appliance_runs.saved["revision"], o.connected,
+                       o.ev_state_known, manual.get("id"), manual.get("status")))
+
+    def visible_choices(self, at: datetime) -> list[dict[str, Any]]:
+        """Only Diagnostics may show a question while its proof is being replaced."""
+        pending = self.pending_decision
+        if not pending or pending["revision"] != self.revision or pending.get("scope") != self.decision_scope():
+            return []
+        current = self.current_choices(at)
+        if current:
+            return current
+        return [dict(row, state="rechecking") for row in pending["choices"]
+                if row["state"] == "pending" and at < instant(row["expiry"])]
 
     def current_choices(self,at:datetime)->list[dict[str,Any]]:
         pending=self.pending_decision
@@ -2080,7 +2124,7 @@ class Application:
             requirements.append(goal)
         warning = progress_warning(self.observation, now, (*current_goals, *requirements),
                                    self.ha.entities.get("ev_soc") if self.ha else None)
-        issues = self.current_choices(now)+list(self.store.get("issues", {}).values()) + (
+        issues = self.visible_choices(now)+list(self.store.get("issues", {}).values()) + (
             [planning_issue] if planning_issue else [])
         statuses = {(g["id"], g["revision"]): g.get("status") for g in (self.accepted or {}).get("goals", [])}
         display_issues = []
@@ -2110,7 +2154,6 @@ class Application:
             "ev_control": self.hardware.ev_state() if self.hardware else None,
             "actuator_health": {
                 "delivery_fault": bool(getattr(self.actuator, "delivery_fault", False)),
-                "write_failures": getattr(self.actuator, "failures", 0),
                 "preparing_phase": (getattr(self.actuator, "target_phase", None)
                                     or getattr(self.actuator, "awaiting_phase", None)),
             },

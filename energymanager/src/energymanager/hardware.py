@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from .service import Application
 
 
+EV_ACTUATORS = frozenset(("actuators.force", "actuators.phase", "actuators.current"))
+
+
 class HardwareControl:
     def __init__(self, application: Application, configuration: ConfigurationFile) -> None:
         self.application, self.configuration = application, configuration
@@ -43,6 +46,11 @@ class HardwareControl:
 
     async def set_ev_requested(self, enabled: bool) -> dict[str, Any]:
         app = self.application
+        if enabled and not self.ev_requested and getattr(app.actuator, "enabled", False):
+            previous = self.ev_epoch
+            await self.check_entities(ev_only=True)
+            if previous != self.ev_epoch:
+                return self.ev_state()
         self.ev_epoch += 1
         epoch = self.ev_epoch
         # Persist before acknowledging; revocation itself is synchronous before the first await.
@@ -52,9 +60,6 @@ class HardwareControl:
             if isinstance(app.actuator, GuardedActuator):
                 app.actuator.ev_enabled = False
                 app.actuator.ev_epoch += 1
-            if app.ev_faults and app.ev_faults.current and app.ev_faults.current["status"] in (
-                    "pending", "rebooting", "verifying"):
-                app.ev_faults.unresolved("EV hands-off selected; automatic recovery cancelled")
         app.store.put("ev_control_enabled", enabled)
         self.ev_requested = enabled
         self.ev_changing = True
@@ -66,9 +71,8 @@ class HardwareControl:
                             return self.ev_state()
                         actuator = app.actuator
                         actuator.ev_epoch += 1
-                        actuator.last = actuator.phase = None
                         actuator.target_phase = actuator.awaiting_phase = None
-                        actuator.stopped_at = actuator.zero_since = actuator.resume_after = None
+                        actuator.zero_since = actuator.resume_after = None
                         actuator.charging_since = None
                         if actuator.goe_control:
                             actuator.goe_control.reset()
@@ -122,6 +126,25 @@ class HardwareControl:
         if enabled:
             app.plan_recovery.attempt()
 
+    async def check_entities(self, *, ev_only: bool = False) -> None:
+        inventory = await self.configuration.entities()
+        available = {entity["entity_id"]: entity for entity in inventory["entities"]}
+        settings = self.configuration.read()
+        for field in SETTING_FIELDS:
+            if field.kind != "entity" or not field.required:
+                continue
+            if ev_only and field.path not in EV_ACTUATORS:
+                continue
+            if not ev_only and not self.ev_requested and field.path in EV_ACTUATORS:
+                continue
+            entity = available.get(settings["values"][field.path])
+            if entity is None:
+                raise ValueError(f"{field.label}: entity not found")
+            if field.path.startswith("actuators.") and entity["state"] in ("unknown", "unavailable"):
+                raise ValueError(f"{field.label}: unavailable")
+            if field.units and entity["unit"] and entity["unit"] not in field.units:
+                raise ValueError(f"{field.label}: incompatible unit")
+
     async def set_requested(self, enabled: bool) -> dict[str, Any]:
         self.epoch += 1
         epoch = self.epoch
@@ -156,19 +179,7 @@ class HardwareControl:
             reason = self.readiness_reason()
             if reason:
                 raise ValueError(reason)
-            inventory = await self.configuration.entities()
-            available = {entity["entity_id"]: entity for entity in inventory["entities"]}
-            settings = self.configuration.read()
-            for field in SETTING_FIELDS:
-                if field.kind != "entity" or not field.required:
-                    continue
-                entity = available.get(settings["values"][field.path])
-                if entity is None:
-                    raise ValueError(f"{field.label}: entity not found")
-                if field.path.startswith("actuators.") and entity["state"] in ("unknown", "unavailable"):
-                    raise ValueError(f"{field.label}: unavailable")
-                if field.units and entity["unit"] and entity["unit"] not in field.units:
-                    raise ValueError(f"{field.label}: incompatible unit")
+            await self.check_entities()
             if epoch != self.epoch:
                 raise ValueError("Hardware control request was superseded")
             reason = self.readiness_reason()
@@ -178,7 +189,6 @@ class HardwareControl:
                 raise ValueError("No hardware adapter is available")
             app.store.put("hardware_control_enabled", True)
             self.requested, self.error = True, None
-            actuator.last, actuator.phase = None, None
             if actuator.goe_control:
                 actuator.goe_control.reset()
             actuator.enabled = True

@@ -1,3 +1,12 @@
+## 6.2.2 - Charger feedback and peak approvals
+
+- Current, phase and start or stop commands can be confirmed by matching values on a newer go-e update even when individual Home Assistant timestamps stay unchanged. Current reductions and phase switches keep their physical timing limits.
+- Diagnostics keeps an outstanding choice visible while EnergyManager rechecks changed readings. Approval stays disabled until the choice is verified. A moving meter can trigger one follow-up calculation.
+- EV hands-off mode lets battery control start when a charger selector is unavailable. Restoring EV control checks the selectors again. Opening the dashboard no longer consumes EV permission.
+- Removed automatic charger reboots, the accumulated EV write penalty and the older charger controller. Existing incidents remain available for inspection and acknowledgement. Charging permission labels now match the controller.
+- A confirmed running dishwasher with unknown timing or an exhausted profile counts as household demand. Other planning can continue.
+- Overlapping alerts retain their delivery records. New connected-car readings save a return timestamp without rewriting the calendar.
+
 ## 6.2.1 - Avoid repeat EV faults when the charger is already stopped
 
 - Acknowledging a fault could immediately trigger another one while the go-e was stopped and drawing no power. EnergyManager now accepts fresh confirmation of that state even when unchanged Home Assistant settings keep their old timestamps.

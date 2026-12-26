@@ -73,7 +73,6 @@
     "heat_pump_outdoor_kw": ""
   },
   "actuators": {
-    "ev_reboot": "",
     "force": "select.replace_goe_force",
     "phase": "select.replace_goe_phases",
     "current": "number.replace_goe_current",

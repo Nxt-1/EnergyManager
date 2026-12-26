@@ -1,4 +1,4 @@
-"""Persisted EV delivery incidents, bounded recovery and read-only diagnostic exports."""
+"""Persisted EV delivery incidents, notifications and read-only diagnostic exports."""
 
 from __future__ import annotations
 
@@ -25,17 +25,14 @@ CLOSED = ("recovered", "acknowledged")
 
 
 class EVFaults:
-    def __init__(self, application: Application, reboot_entity: str = "",
-                 diagnostics: dict[str, str] | None = None) -> None:
+    def __init__(self, application: Application, diagnostics: dict[str, str] | None = None) -> None:
         self.app = application
-        self.reboot_entity = reboot_entity or ""
         self.diagnostics = diagnostics or {}
         self.current: dict[str, Any] | None = application.store.get("ev_incident")
         self.pending_save = False
         self.tasks: list[asyncio.Task[None]] = []
         self.sample_changed = asyncio.Event()
         self.next_notification: datetime | None = None
-        self.power_since: datetime | None = None
         actuator = application.actuator
         if not isinstance(actuator, GuardedActuator):
             raise ValueError("EV recovery requires the guarded actuator")
@@ -44,8 +41,10 @@ class EVFaults:
         if self.current and self.current["status"] not in CLOSED:
             self.actuator.delivery_fault = True
             self.actuator.delivery_fault_at = instant(self.current["detected_at"])
-            if self.current["status"] == "verifying":
-                self.unresolved("Application restarted during charging verification; inspect before acknowledging")
+            if self.current["status"] in ("pending", "rebooting", "verifying"):
+                # Older versions could exit mid-recovery. Preserve the incident for inspection.
+                self.current.update(status="unresolved", reason="Previous charging fault requires inspection")
+                self.save()
 
     def start(self) -> None:
         self.tasks = [asyncio.create_task(self.loop()), asyncio.create_task(self.sample_loop())]
@@ -66,16 +65,12 @@ class EVFaults:
 
     def capture(self, command: Command, observation: Observation, since: datetime) -> None:
         if self.current and self.current["status"] not in CLOSED:
-            if self.current["status"] == "verifying":
-                self.current["recovery_charger"] = self.actuator.charger.view(command.at) if self.actuator.charger else None
-                self.unresolved(self.actuator.delivery_reason.rstrip(".") + ". Charging recovery failed")
             return
         self.current = {"id": uuid4().hex, "started_at": since.isoformat(),
-                        "detected_at": command.at.isoformat(), "status": "pending",
+                        "detected_at": command.at.isoformat(), "status": "unresolved",
                         "reason": self.actuator.delivery_reason,
-                        "reboot_allowed": self.actuator.delivery_reboot_allowed,
                         "charger": self.actuator.charger.view(command.at) if self.actuator.charger else None,
-                        "reboot_attempts": 0, "attempted_at": None, "resolved_at": None,
+                        "resolved_at": None,
                         "notification": "pending", "command": json_data(command),
                         "observation": json_data(observation)}
         self.next_notification = None
@@ -99,20 +94,6 @@ class EVFaults:
                 and o.quality == "measured" and -5 <= age <= self.app.policy.measurement_max_age_seconds
                 and o.connected and o.ev_phase_known and o.ev_state_known)
 
-    def permitted(self) -> bool:
-        charger = self.actuator.charger
-        return (self.actuator.enabled and self.actuator.ev_enabled and self.fresh() and self.app.observation.ev_power_kw < .1
-                and (charger is None or charger.reboot_issue(self.app.now()) is None and charger.code("force") == 1))
-
-    def unresolved(self, reason: str) -> None:
-        assert self.current is not None
-        trial_failed = self.current["status"] == "verifying"
-        self.actuator.delivery_fault = True
-        self.current.update(status="unresolved", reason=reason)
-        self.save()
-        if trial_failed:
-            self.exclude_from_plan()
-
     async def loop(self) -> None:
         while not self.app.shutdown:
             try:
@@ -121,12 +102,8 @@ class EVFaults:
                 await self.step()
             except StorageUnavailable as exc:
                 self.app.error = str(exc)
-            except (RuntimeError, OSError, ValueError, aiohttp.ClientError, TimeoutError):
-                if self.current and self.current["status"] not in CLOSED:
-                    try:
-                        self.unresolved("Charging recovery failed. Check the charger connection")
-                    except StorageUnavailable as storage_error:
-                        self.app.error = str(storage_error)
+            except (RuntimeError, OSError, ValueError, aiohttp.ClientError) as exc:
+                self.app.error = f"EV incident processing failed: {exc}"
             await asyncio.sleep(1)
 
     async def step(self) -> None:
@@ -137,95 +114,6 @@ class EVFaults:
         if not incident or incident["status"] in CLOSED:
             return
         at = self.app.now()
-        charger = self.actuator.charger
-        if (incident["status"] in ("pending", "rebooting", "verifying") and charger
-                and (fault := charger.vehicle.fault(at))):
-            incident["recovery_charger"] = charger.view(at)
-            self.unresolved(fault)
-        if incident["status"] == "pending":
-            charger = self.actuator.charger
-            if not incident.get("reboot_allowed", False):
-                self.unresolved(incident["reason"] + "; automatic reboot is not eligible")
-            elif charger and charger.reboot_issue(at):
-                self.unresolved(charger.reboot_issue(at) or "Charger recovery unavailable")
-            elif not self.reboot_entity:
-                self.unresolved("No charger reboot button is configured")
-            elif not self.actuator.enabled:
-                self.unresolved("Hardware control is off; no reboot was attempted")
-            elif not self.permitted():
-                if (at - instant(incident["detected_at"])).total_seconds() >= 120:
-                    self.unresolved("Fresh connected EV inputs and zero charging power could not be confirmed")
-            else:
-                last_reboot = self.app.store.get("ev_last_reboot")
-                if last_reboot and (at - instant(last_reboot)).total_seconds() < 1800:
-                    self.unresolved("A reboot was already attempted within the last 30 minutes")
-                    return
-                assert self.app.ha is not None
-                epoch = self.actuator.ev_epoch
-                button = await self.app.ha.entity_state(self.reboot_entity)
-                if (epoch != self.actuator.ev_epoch or not self.actuator.ev_enabled
-                        or incident["status"] != "pending"):
-                    return
-                if str(button.get("state", "unavailable")) == "unavailable":
-                    self.unresolved("The configured charger reboot button is unavailable")
-                    return
-
-                def before_press() -> None:
-                    attempted_at = self.app.now().isoformat()
-                    incident.update(status="rebooting", reboot_attempts=1, attempted_at=attempted_at,
-                                    reason="One reboot requested; waiting for fresh charger inputs")
-                    try:
-                        self.save()  # Commit incident and cooldown before dispatching the reboot.
-                    except StorageUnavailable:
-                        incident.update(status="unresolved", reboot_attempts=0, attempted_at=None,
-                                        reason="Could not persist the reboot request; no reboot was dispatched")
-                        raise
-
-                await self.actuator.reboot_ev(self.reboot_entity, self.permitted, before_press)
-                return
-        elif incident["status"] == "rebooting":
-            attempted = instant(incident["attempted_at"])
-            if at < attempted + timedelta(seconds=60):
-                return
-            if not self.actuator.enabled:
-                self.unresolved("Hardware control was disabled during recovery")
-            elif (self.fresh() and self.app.observation.at >= attempted + timedelta(seconds=60)
-                  and (self.actuator.charger is None or self.actuator.charger.device_at is not None
-                       and self.actuator.charger.device_at >= attempted + timedelta(seconds=60))):
-                incident.update(status="verifying", verification_started_at=at.isoformat(),
-                                reason="Reboot wait completed; verifying actual charging")
-                self.actuator.delivery_fault = False
-                self.actuator.delivery_fault_at = None
-                self.actuator.charging_since = None
-                self.actuator.last = self.actuator.phase = None
-                if self.actuator.goe_control:
-                    self.actuator.goe_control.reset()
-                self.power_since = None
-                self.save()
-                self.app.request_plan("ev_recovery_trial", restart=True)
-                self.app.control_changed.set()
-            elif at >= attempted + timedelta(seconds=180):
-                self.unresolved("Fresh connected charger inputs did not return after reboot")
-        elif incident["status"] == "verifying":
-            command = self.app.current_command
-            charger = self.actuator.charger
-            power_ok = (self.actuator.enabled and self.fresh() and self.app.observation.ev_power_kw >= .1
-                        and command is not None and command.ev_kw > .1 and command.current_a > 0
-                        and (charger is None or charger.error() is None and charger.code("force") == 2
-                             and charger.number("current") == command.current_a and charger.waiting() is None))
-            if power_ok:
-                sample_at = charger.device_at if charger else self.app.observation.at
-                assert sample_at is not None
-                self.power_since = self.power_since or sample_at
-                if (sample_at - self.power_since).total_seconds() >= 10:
-                    incident.update(status="recovered", reason="Charging delivery verified after reboot",
-                                    resolved_at=at.isoformat(), notification="not needed")
-                    self.save()
-                    return
-            else:
-                self.power_since = None
-            if not self.actuator.enabled or at >= instant(incident["verification_started_at"]) + timedelta(minutes=5):
-                self.unresolved("Charging restart unconfirmed. Check the charger")
         if incident["status"] == "unresolved" and (self.next_notification is None or at >= self.next_notification):
             self.next_notification = at + timedelta(seconds=60)
             detected = instant(incident["detected_at"]).astimezone(ZoneInfo(self.app.policy.timezone))
@@ -245,9 +133,8 @@ class EVFaults:
         at, sent = self.app.now(), control.disabled_stop_at
         # This watchdog verifies physical cessation. It never retires a
         # submitted stop or supplies restart credit to the sequencer.
-        if (charger.issue(at) is None and charger.device_at is not None and charger.device_at > sent
-                and charger.stopped() and abs(self.app.observation.ev_power_kw) < .1
-                and self.app.observation.at > sent):
+        if (charger.device_at is not None and charger.device_at > sent and self.app.observation.at > sent
+                and control.measured_stop(at, self.app.observation)):
             control.disabled_stop_at = None
         elif (at - sent).total_seconds() >= 30:
             control.disabled_stop_at = None
@@ -279,7 +166,6 @@ class EVFaults:
             raise
         self.actuator.delivery_fault = False
         self.actuator.delivery_fault_at = self.actuator.charging_since = None
-        self.actuator.last = None
         if self.actuator.goe_control:
             self.actuator.goe_control.reset()
         self.app.changed("ev_fault_acknowledged", ev=True)

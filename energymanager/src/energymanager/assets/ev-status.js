@@ -35,7 +35,7 @@ export function evDiagnosisMarkup(state, model = evStatusModel(state), control =
   const notes = new Set();
   let title = model.status;
   if (active || model.tone === 'fault' || control?.stage === 'fault') {
-    title = model.status === 'Recovering' ? 'Recovering' : 'EV charging fault';
+    title = 'EV charging fault';
     if (active) notes.add(incident.reason);
     else if (model.tone === 'fault') notes.add(model.reason);
     if (control?.stage === 'fault') notes.add(control.detail || control.label);
@@ -132,6 +132,8 @@ function diagnosticReadings(healthy, states, connected, vehicle, vehicleHealthy)
     return field(key, label, text, errors.includes(code) ? 'error' : good.includes(code) ? 'good' : 'neutral');
   };
   const allowed = healthy ? String(states.charge_allowed ?? '').toLowerCase() : '';
+  const permitted = ['on', 'true'].includes(allowed);
+  const blocked = ['off', 'false'].includes(allowed);
   const chargerCode = numeric(states.charger_status);
   const chargerNames = {...waitingStates, 1: 'Error', 26: 'Overtemperature'};
   if (chargingStates.has(chargerCode)) chargerNames[chargerCode] = 'Charging permitted';
@@ -139,8 +141,8 @@ function diagnosticReadings(healthy, states, connected, vehicle, vehicleHealthy)
   return [
     field('connected', 'Cable', connected === null ? 'Unknown' : connected ? 'Connected' : 'Disconnected',
       connected === true ? 'good' : 'neutral'),
-    field('charge_allowed', 'Charge allowed', allowed === 'on' ? 'Allowed' : allowed === 'off' ? 'Blocked' : 'Unverified',
-      allowed === 'on' ? 'good' : 'neutral'),
+    field('charge_allowed', 'Charge allowed', permitted ? 'Allowed' : blocked ? 'Blocked' : 'Unverified',
+      permitted ? 'good' : 'neutral'),
     coded('force', 'Force setting', {0: 'Neutral', 1: 'Stop', 2: 'Start'}),
     coded('ev_status', 'Car state', {1: 'No car', 2: 'Charging', 3: 'Waiting', 4: 'Charging complete', 5: 'Error'}, [2, 4], [5]),
     coded('charger_status', 'Charger status', chargerNames, [...chargingStates], [1, 26]),
@@ -187,7 +189,6 @@ export function evStatusModel(state) {
   const requestedPhases = commandKnown && command.current_a > 0 && [1, 3].includes(command.phases) ? command.phases : null;
   const incident = state.demo ? null : state.ev_incident;
   const activeIncident = incident && !['recovered', 'acknowledged'].includes(incident.status);
-  const recovering = activeIncident && ['pending', 'rebooting', 'verifying'].includes(incident.status);
   const vehicle = charger?.vehicle_charging;
   const vehicleHealthy = vehicle?.configured && !vehicle.issue && fresh(vehicle.read_at);
   const vehicleFault = connected === true && vehicleHealthy && vehicle.error;
@@ -195,8 +196,7 @@ export function evStatusModel(state) {
     [1, 26].includes(numeric(states.charger_status)));
   const deliveryFault = !state.demo && state.actuator_health?.delivery_fault;
   let status = 'Connected · idle', tone = 'idle';
-  if (recovering) { status = 'Recovering'; tone = 'warning'; }
-  else if (activeIncident || deviceFault || deliveryFault) { status = 'Fault · attention needed'; tone = 'fault'; }
+  if (activeIncident || deviceFault || deliveryFault) { status = 'Fault · attention needed'; tone = 'fault'; }
   else if (connected === false) status = 'Disconnected';
   else if (connected === null || power === null || !state.demo && !healthy) { status = 'Readings unavailable'; tone = 'warning'; }
   else if (power > 0.1) { status = 'Charging'; tone = 'charging'; }
@@ -206,8 +206,7 @@ export function evStatusModel(state) {
   const reason = activeIncident ? evFaultText(incident, policy.timezone || 'UTC') :
     vehicleFault || charger?.issue || (deviceFault ? `go-e fault ${states.charger_error} · car ${states.ev_status} · status ${states.charger_status}` :
       charger?.waiting || charger?.control || commandKnown && command.reason || '');
-  const summary = recovering ? 'EnergyManager is checking recovery' :
-    activeIncident || deviceFault || deliveryFault ? 'EV charging needs attention' :
+  const summary = activeIncident || deviceFault || deliveryFault ? 'EV charging needs attention' :
     status === 'Charging' ? 'Power is reaching the car' :
     status === 'Charging complete' ? 'Car reports charging complete' :
     status === 'Stopped' ? 'Charger is set to stop' :

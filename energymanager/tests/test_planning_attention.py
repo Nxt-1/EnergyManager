@@ -1,6 +1,7 @@
 """Synthetic rejection recovery and phone notices; no installation endpoint is used."""
 
 import asyncio
+from dataclasses import replace
 
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.service import Application
@@ -95,6 +96,41 @@ async def test_real_permission_proposals_get_materially_deduplicated_phone_notic
     notice = phone.calls[0][2]["message"]
     assert "6100 W for EV and dishwasher" in notice and "4500 W" in notice
     assert "Open Diagnostics" in notice and "+00:00" not in notice and "appliance/run" not in notice
+    store.close()
+
+
+async def test_moving_meter_limits_review_to_one_follow_up(tmp_path, monkeypatch):
+    s = tiny()
+    store = Store(tmp_path / "synthetic.sqlite")
+    app = Application(store, snapshot=s, policy=s.policy)
+    app.now = lambda: app.observation.at
+    app.build_snapshot = lambda: replace(s, observation=app.observation)
+    attempts = []
+
+    async def calculate(snapshot, request_id, deadline):
+        attempts.append(request_id)
+        assert len(attempts) <= 2
+        app.observation = replace(snapshot.observation, quarter_import_kwh=len(attempts) * .001)
+        offer = dict(id=request_id, members=["ev"], state="review", limit_kw=4.5,
+                     expiry=s.intervals[-1].end.isoformat())
+        return dict(id=request_id, request_id=request_id, valid=False, status="review", proposal=offer)
+
+    async def recorded(*args):
+        return True
+
+    async def after_publication():
+        assert not app.current_choices(app.now())
+        assert app.visible_choices(app.now())[0]["state"] == "rechecking"
+        if len(attempts) == 2:
+            app.shutdown = True
+
+    monkeypatch.setattr(app, "calculate_plan", calculate)
+    monkeypatch.setattr(app, "record_decision", recorded)
+    monkeypatch.setattr(app, "notify_permission_issues", after_publication)
+    app.request_plan("periodic")
+    await asyncio.wait_for(app.planning_loop(), 3)
+    assert len(set(attempts)) == 2 and not app.requested.is_set()
+    assert not store.get("v6.answer") and not app.accepted
     store.close()
 
 

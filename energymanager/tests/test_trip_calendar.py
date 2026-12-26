@@ -49,6 +49,30 @@ def app(tmp_path):
     store.close()
 
 
+def test_connected_projection_persists_only_new_return_timestamp(app, monkeypatch):
+    from energymanager.trip_calendar import TripCalendar
+
+    old = (app.now() - timedelta(hours=2)).isoformat()
+    app.trips.data.update(enabled=True, returned_through=old)
+    app.trips.save()
+    app.trips = TripCalendar(app)
+    assert app.trips.returned_through == old
+    writes = []
+    put = app.store.put
+
+    def record(key, value):
+        writes.append(key)
+        put(key, value)
+
+    monkeypatch.setattr(app.store, "put", record)
+    app.observation = replace(app.observation, at=app.now(), ev_state_known=True, connected=True, quality="measured")
+    app.trips.project()
+    app.trips.project()
+    assert writes.count("trip_returned_through") == 1
+    assert "trip_calendar_v1" not in writes
+    assert TripCalendar(app).returned_through == app.now().isoformat()
+
+
 def drive(**changes):
     return {
         "mode": "routed",

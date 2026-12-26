@@ -12,7 +12,7 @@ import asyncio
 from .domain import Capabilities, Observation, Policy, instant
 from .live_peak import DirectPeak, LivePeak
 from .v6.handover import possible_ev
-from .ev_timing import CURRENT_STEP_SECONDS, RESTART_SETTLE_SECONDS
+from .ev_timing import CURRENT_STEP_SECONDS
 from .goe import GoEReadings, GoEControl
 from .execution import requested_mode
 from .ess_delivery import EssDelivery
@@ -576,16 +576,10 @@ class GuardedActuator:
         self.ess_sent_at: datetime | None = None
         self.ess_requested_kw = 0.
         self.ev_sent_at: datetime | None = None
-        self.phase: int | None = None
         self.target_phase: int | None = None
         self.awaiting_phase: int | None = None
-        self.stopped_at: datetime | None = None
         self.zero_since: datetime | None = None
-        self.switched_at: datetime | None = None
         self.resume_after: datetime | None = None
-        self.failures = 0
-        self.fault_until: datetime | None = None
-        self.last: tuple[int, int, int] | None = None
         self.charging_since: datetime | None = None
         self.delivery_fault = False
         self.delivery_fault_at: datetime | None = None
@@ -593,29 +587,6 @@ class GuardedActuator:
         self.charger = charger
         self.goe_control = GoEControl(self, charger) if charger else None
         self.delivery_reason = "Requested charging but EV power remained below 100 W for 90 seconds"
-        self.delivery_reboot_allowed = charger is None  # Legacy synthetic adapter; configured mode always has supervision.
-
-    async def reboot_ev(self, entity: str, permitted: Callable[[], bool], before_press: Callable[[], None]) -> None:
-        """Stop first; persist the single attempt before a generation-guarded button press."""
-        epoch = self.ev_epoch
-        async with self.lock:
-            generation = self.generation() if self.generation else self.command_generation
-            if not self.enabled or not self.ev_enabled or epoch != self.ev_epoch or not permitted():
-                raise StaleDispatch("EV recovery was revoked")
-            await self.client.service("select", "select_option", {"entity_id": self.entities["force"], "option": "1"})
-            if self.on_write:
-                self.on_write({"generation": generation, "domain": "select", "service": "select_option",
-                               "entity_id": self.entities["force"], "option": "1", "reason": "EV recovery stop before reboot"})
-            if (not self.enabled or not self.ev_enabled or epoch != self.ev_epoch or not permitted()
-                    or self.generation and self.generation() != generation):
-                raise StaleDispatch("EV recovery was revoked after stop")
-            before_press()
-            await self.client.service("button", "press", {"entity_id": entity})
-            if self.on_write:
-                self.on_write({"generation": generation, "domain": "button", "service": "press",
-                               "entity_id": entity, "reason": "Single EV delivery recovery reboot"})
-            self.last = None
-
     async def write(self, domain: str, service: str, key: str, value_key: str, value: Any) -> None:
         self.write_dispatched = False
         ordinary_ev = key != "ess_setpoint" and not (key == "force" and str(value) == "1")
@@ -669,14 +640,10 @@ class GuardedActuator:
                 control = self.goe_control if key == "force" else None
                 if control:
                     sent = self.clock() if self.clock else at or datetime.now(UTC)
-                    changes = control.stop_transitions(sent)
-                    control.stop_changes = None
                     control.pending["force"] = 1, sent
                     control.start_requested_at = None
                     control.lose_evidence()
                 await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
-                if control:
-                    control.stop_changes = changes
                 if self.on_write:
                     self.on_write({"generation": generation, "reason": "Hardware control disabled",
                                    "entity_id": self.entities[key], value_key: value})
@@ -687,9 +654,8 @@ class GuardedActuator:
             return_exceptions=True,
         )
         self.ess_ack = None
-        self.last = None
         self.target_phase = self.awaiting_phase = None
-        self.stopped_at = self.zero_since = None
+        self.zero_since = None
         self.resume_after = None
         errors = [str(result) for result in results if isinstance(result, (OSError, RuntimeError, KeyError))]
         if errors:
@@ -766,106 +732,12 @@ class GuardedActuator:
             return
         if not all(self.entities.get(name) for name in ("force", "phase", "current")):
             raise ValueError("Incomplete EV actuator mapping")
-        if not observation.ev_phase_known:
-            self.phase = None
-        elif self.phase is None:
-            self.phase = observation.ev_phases
+        if self.goe_control is None:
+            raise ValueError("EV control requires go-e feedback")
         try:
-            if not self.ev_enabled or self.dispatch_ev_epoch != self.ev_epoch:
-                return
-            if self.fault_until and command.at < self.fault_until and (command.current_a or command.prepare_phase):
-                return  # EV backoff must not suspend independent ESS dispatch.
-            if self.goe_control:
-                await self.goe_control.apply(command, observation)
-                return
-            if self.awaiting_phase is not None:
-                if (observation.ev_phase_known and observation.ev_phases == self.awaiting_phase
-                        and self.switched_at is not None and observation.at > self.switched_at):
-                    self.phase = self.awaiting_phase
-                    self.awaiting_phase = None
-                    self.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
-                else:
-                    await self.write("select", "select_option", "force", "option", "1")
-                    return
-            if (observation.ev_phase_known and observation.ev_phase_source == "goe_selector"
-                    and observation.ev_phases != self.phase):
-                self.phase = observation.ev_phases
-                self.last = None
-            if (
-                command.ev_kw > 0.1
-                and observation.connected
-                and observation.ev_power_kw < 0.1
-                and command.phases == self.phase
-                and self.target_phase is None
-                and self.resume_after is None and self.last is not None and self.last[0] > 0
-            ):
-                self.charging_since = self.charging_since or command.at
-                if (command.at - self.charging_since).total_seconds() >= 90:
-                    self.delivery_fault = True
-                    self.delivery_fault_at = self.delivery_fault_at or command.at
-            else:
-                self.charging_since = None
-            if self.delivery_fault:
-                try:
-                    if self.on_delivery_fault:
-                        self.on_delivery_fault(command, observation, self.charging_since or command.at)
-                finally:
-                    await self.write("select", "select_option", "force", "option", "1")
-                return
-            if command.phases != self.phase:
-                if self.target_phase != command.phases:
-                    self.target_phase = command.phases
-                    self.stopped_at = self.zero_since = None
-                self.last = None
-                await self.write("select", "select_option", "force", "option", "1")
-                self.stopped_at = self.stopped_at or command.at
-                if observation.ev_power_kw < 0.1:
-                    self.zero_since = self.zero_since or command.at
-                else:
-                    self.zero_since = None
-                ready = (
-                    (command.at - self.stopped_at).total_seconds() >= 10
-                    and self.zero_since
-                    and (command.at - self.zero_since).total_seconds() >= 3
-                )
-                if ready:
-                    await self.write(
-                        "select", "select_option", "phase", "option", "2" if command.phases == 3 else "1"
-                    )
-                    self.switched_at = command.at
-                    self.awaiting_phase = command.phases
-                    self.stopped_at = self.zero_since = None
-                    self.target_phase = None
-                    self.last = None
-                return
-            self.target_phase = None
-            self.stopped_at = self.zero_since = None
-            target = (command.current_a, command.phases, 0)
-            if target == self.last:
-                return
-            if command.current_a and observation.connected:
-                if self.resume_after is None and observation.ev_power_kw < .1 and (self.last is None or not self.last[0]):
-                    await self.write("select", "select_option", "force", "option", "1")
-                    self.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
-                if self.resume_after is not None and command.at < self.resume_after:
-                    self.charging_since = None
-                    return
-                await self.write("number", "set_value", "current", "value", command.current_a)
-                await self.write("select", "select_option", "force", "option", "2")
-                self.resume_after = None
-            else:
-                await self.write("select", "select_option", "force", "option", "1")
-                if self.resume_after is None or observation.ev_power_kw >= .1:
-                    self.resume_after = command.at + timedelta(seconds=RESTART_SETTLE_SECONDS)
-            self.last, self.failures = target, 0
+            await self.goe_control.apply(command, observation)
         except StaleDispatch:
-            self.last = None
             return
-        except (OSError, RuntimeError):
-            self.failures += 1
-            if self.failures >= 3:
-                self.fault_until = command.at + timedelta(seconds=10)
-            raise
 
 
 class StaleDispatch(RuntimeError):

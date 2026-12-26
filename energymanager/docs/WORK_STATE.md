@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 26 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.0** · [cae01c0](https://github.com/Nxt-1/EnergyManager/commit/cae01c067ef4e016f7376e765fbf9002a690430b) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51875172987/job/160385943433). |
-| Last independently verified image | **6.2.0** · cae01c0 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:78fe237999bcf7b7c3f4d82f5fcf4f0abc88373a19f5106759073a8038128c38`. |
+| Last confirmed publication | **6.2.1** · [4754ad5](https://github.com/Nxt-1/EnergyManager/commit/4754ad52a693ac001d462c959ff83c31d1900080) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51925567424/job/160545262263). |
+| Last independently verified image | **6.2.1** · 4754ad5 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:345050fe03a92e611a6658bf5f21855ed1ab2f490dbba579f1c0e646c286e83b`. |
 | Last operator-reported installation | **6.1.21** | Operator reported using 6.1.21 on 24 December. |
 
 ## Active implementations
 
-**[EV charger feedback](specifications/EV.md#charging-supervision-and-incident-recovery) · 6.2.1.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements directly to main on `codex/ev-feedback-621` from cae01c0. Reproduce the December 25 false stop timeout offline. Verify matching feedback, real discrepancies and dependent transitions before release. No broader audit or installation.
+**Control review.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, branch `codex/control-review` from 4754ad5. A–L addressed locally. The charger uses fresh matching device feedback. Peak questions stay visible with actions disabled during rechecks. ESS history review closed without changes. The Windows process-detection test remains blocked by local tasklist access, reproduced on unchanged 6.2.1. User authorized direct release as 6.2.2. Verify the integrated revision in CI and confirm publication and registry provenance separately. No installation. The reported EV energy allowance issue is under separate investigation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

@@ -376,7 +376,6 @@ async def test_current_must_confirm_before_start_and_silent_failure_escalates():
     f.refresh(15)
     await f.tick(amps=8)
     assert f.actuator.delivery_fault and "current" in f.incidents[0]
-    assert not f.actuator.delivery_reboot_allowed
     assert f.rows[f.actuators["force"]]["state"] == "1"
 
 
@@ -427,7 +426,6 @@ async def test_waiting_has_bounded_escalation_without_reboot(car, status, reason
     await f.tick()
     assert f.actuator.delivery_fault and reason in f.incidents[0]
     assert "2 minutes" in f.incidents[0]
-    assert not f.actuator.delivery_reboot_allowed
 
 
 @pytest.mark.parametrize("code", [1, 2, 3, 4, 5, 8, 9, 10, 13, 14, 16, 255])
@@ -437,22 +435,16 @@ async def test_reported_errors_stop_and_can_never_be_rebooted(code):
     f.refresh()
     await f.tick()
     assert f.actuator.delivery_fault and str(code) in f.incidents[0]
-    assert not f.actuator.delivery_reboot_allowed
-    assert f.readings.reboot_issue(f.at)
 
 
-async def test_only_confirmed_healthy_non_delivery_is_reboot_eligible():
+async def test_confirmed_healthy_non_delivery_stops_without_a_reboot():
     f = ChargerFixture()
     await f.start()
     f.refresh(90)
     await f.tick()
-    assert f.actuator.delivery_fault and f.actuator.delivery_reboot_allowed
-    f.set("ev_status", 3)  # Normal car response after EnergyManager requests stop.
-    f.refresh()
-    assert f.readings.reboot_issue(f.at) is None
-    f.set("charger_error", 13)
-    f.refresh()
-    assert "not permitted" in f.readings.reboot_issue(f.at)
+    assert f.actuator.delivery_fault
+    assert f.rows[f.actuators["force"]]["state"] == "1"
+    assert not any(call[0] == "button" for call in f.calls)
 
 
 async def test_phase_write_timeout_alerts_and_ess_keeps_receiving_commands():
@@ -496,7 +488,7 @@ async def test_unchanged_device_heartbeat_expires_even_with_successful_ha_reads(
     assert f.rows[f.actuators["force"]]["state"] == "1"
     f.refresh(30, heartbeat=False)
     await f.tick()
-    assert f.actuator.delivery_fault and not f.actuator.delivery_reboot_allowed
+    assert f.actuator.delivery_fault
 
 
 @pytest.mark.parametrize("key,value", [("ev_status", "Charging"), ("charger_status", "unavailable"),
@@ -534,7 +526,7 @@ def test_coarse_uptime_is_rejected_and_new_samples_are_needed_after_missing_data
     assert f.readings.issue(f.at) is None
 
 
-async def test_fault_manager_checks_current_error_again_before_reboot(tmp_path):
+async def test_fault_manager_checks_current_error_before_acknowledgement(tmp_path):
     from test_ev_faults import installation, detect
 
     app, ha, manager, clock = installation(tmp_path)
@@ -596,7 +588,6 @@ async def test_power_continuing_after_stop_notifies_without_reboot():
     f.refresh(30)
     await f.tick(amps=0, power=1.38)
     assert f.actuator.delivery_fault and "power did not stop" in f.incidents[0]
-    assert not f.actuator.delivery_reboot_allowed
 
 
 async def test_silently_failed_disabled_stop_is_escalated_without_reenabling_hardware(tmp_path):
@@ -610,54 +601,34 @@ async def test_silently_failed_disabled_stop_is_escalated_without_reenabling_har
     app.actuator.goe_control.disabled_stop_at = clock[0]
     clock[0] += timedelta(seconds=30)
     await manager.step()
-    assert manager.current["status"] == "unresolved" and not manager.current["reboot_allowed"]
+    assert manager.current["status"] == "unresolved"
     assert not app.actuator.enabled
     assert "disabling hardware" in manager.current["reason"]
     app.store.close()
 
 
-async def test_configured_recovery_verifies_new_frames_and_never_repeats_the_reboot(tmp_path):
+@pytest.mark.parametrize("connected,car,power,expected", [
+    (False, 1, 0, False), (True, 3, 0, False), (True, 1, 0, True), (False, 1, 1.3, True),
+])
+async def test_disabled_stop_uses_physical_evidence(tmp_path, connected, car, power, expected):
     from test_ev_faults import installation
-    from energymanager.ev_faults import EVFaults
-
-    app, _, _, clock = installation(tmp_path)
+    app, _, manager, clock = installation(tmp_path)
     f = ChargerFixture()
-    app.actuator = f.actuator
-    manager = EVFaults(app, "button.synthetic_reboot")
-
-    async def tick(seconds=5, power=0):
-        f.refresh(seconds)
-        command, observation = await f.tick(power=power)
+    app.actuator.charger = f.readings
+    control = app.actuator.goe_control = GoEControl(app.actuator, f.readings)
+    f.set("ev_status", car)
+    f.refresh()
+    app.actuator.enabled = False
+    await app.actuator.stop(app.revision, at=f.at)
+    for _ in range(6):
+        f.refresh()
         clock[0] = f.at
-        app.observation, app.current_command = observation, command
-
-    await tick()
-    await tick(30)
-    await tick()
-    await tick(90)
-    assert manager.current["reboot_allowed"]
-    await tick()  # Stop readback and advancing device frame before recovery.
-    await manager.step()
-    assert manager.current["status"] == "rebooting"
-    assert len([c for c in f.calls if c[0] == "button"]) == 1
-    f.refresh(60)
-    clock[0] = f.at
-    app.observation = replace(app.observation, at=f.at)
-    await manager.step()
-    assert manager.current["status"] == "verifying"
-    await tick()
-    await tick(30)
-    await manager.step()
-    await tick(power=1.38)
-    await manager.step()
-    await tick(power=1.38)
-    await manager.step()
-    await tick(10, power=1.38)
-    await manager.step()
-    assert manager.current["status"] == "recovered"
-    assert len([c for c in f.calls if c[0] == "button"]) == 1
-    assert not f.actuator.delivery_fault
+        app.observation = replace(app.observation, at=f.at, connected=connected, ev_power_kw=power)
+        await manager.step()
+    assert app.actuator.delivery_fault is expected
+    assert control.stopped_since is None and control.disabled_stop_at is None
     app.store.close()
+
 
 
 async def test_stop_supersedes_an_unconfirmed_start_even_if_old_frame_shows_stopped():
@@ -852,7 +823,7 @@ async def test_successful_disable_while_stopped_can_reconcile_after_reenable():
     assert control.stopped_since == f.at
 
 
-async def test_lost_stop_response_still_requires_independent_confirmation():
+async def test_lost_stop_response_needs_new_device_frame_and_matching_permission():
     f = ChargerFixture()
     control = f.actuator.goe_control
     f.actuator.delivery_fault = True
@@ -870,17 +841,22 @@ async def test_lost_stop_response_still_requires_independent_confirmation():
     with pytest.raises(RuntimeError, match="response lost"):
         await f.tick(amps=0, power=.3)
     f.service = original
+    f.set("charge_allowed", "on")
     f.refresh(5)
     await f.tick(amps=0)
     assert "force" in control.pending
+    f.set("charge_allowed", "off")
+    f.refresh(1)
+    await f.tick(amps=0)
+    assert "force" not in control.pending
     f.actuator.delivery_fault = False
     control.reset()
     f.refresh(26)
     await f.tick(amps=0)
-    assert f.incidents == ["go-e force command was not confirmed within 30 seconds"]
+    assert not f.incidents
 
 
-async def test_live_increase_uses_matching_frame_but_a_reduction_requires_explicit_readback():
+async def test_live_steps_accept_new_charger_frames_without_new_entity_timestamps():
     f = ChargerFixture()
     await f.start()
     control = f.actuator.goe_control
@@ -890,14 +866,16 @@ async def test_live_increase_uses_matching_frame_but_a_reduction_requires_explic
     await f.tick(amps=10, power=2.3)
     assert "current" not in control.pending
     await f.tick(amps=6, power=2.3)
-    f.refresh(6)
+    f.refresh(1, heartbeat=False)
     await f.tick(amps=6, power=2.07)
     assert control.pending["current"][0] == 9
-    assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [10, 9]
-    f.rows[f.actuators["current"]].update(last_updated=f.at, state_received_at=f.at)
-    f.refresh(1)
+    f.refresh(5)
     await f.tick(amps=6, power=2.07)
     assert control.pending["current"][0] == 8
+    assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [10, 9, 8]
+    f.refresh(1)
+    await f.tick(amps=6, power=1.84)
+    assert "current" not in control.pending
 
 
 async def test_fault_stop_after_unplug_reacts_to_neutral_then_leaves_confirmed_stop_alone():
@@ -963,22 +941,22 @@ async def test_fault_stop_accepts_delayed_confirmation_without_moving_first_requ
 
 
 @pytest.mark.parametrize("old", ["force", "charge_allowed"])
-async def test_fault_reset_preserves_genuine_stop_with_missing_confirmation(old):
+async def test_fault_reset_accepts_matching_device_frame_with_unchanged_field_timestamp(old):
     f = ChargerFixture()
     await f.start()
     f.actuator.delivery_fault = True
     f.rows[(f.actuators | f.diagnostics)[old]]["last_updated"] = f.at
     await f.tick(amps=0, power=1.38)
     control = f.actuator.goe_control
-    pending = control.pending["force"]
+    assert "force" in control.pending
     f.refresh(11)
     await f.tick(amps=0)
     f.actuator.delivery_fault = False
     control.reset()
-    assert control.pending["force"] == pending
+    assert "force" not in control.pending
     f.refresh(19)
     await f.tick(amps=0)
-    assert f.incidents == ["go-e force command was not confirmed within 30 seconds"]
+    assert not f.incidents
 
 
 async def test_incident_storage_failure_cannot_prevent_fault_stop():
@@ -1055,6 +1033,8 @@ async def test_short_stop_waits_remaining_time_but_a_long_stop_does_not_add_anot
 @pytest.mark.parametrize("initial,target", [(1, 3), (3, 1)])
 async def test_each_phase_direction_stops_sixty_seconds_before_selector_and_restarts_at_six(initial, target):
     f = ChargerFixture()
+    for key in ("phase", "force", "current", "charge_allowed"):
+        f.rows[(f.actuators | f.diagnostics)[key]].update(last_updated=f.at, state_received_at=f.at)
     f.actuator.c = replace(f.actuator.c, phase_dwell_seconds=900)
     f.set("phase", 2 if initial == 3 else 1)
     f.set("force", 2)
@@ -1337,18 +1317,20 @@ async def test_fresh_goal_completion_or_disconnect_during_await_blocks_old_start
     assert not any(c[2].get("option") == "2" and c[2]["entity_id"] == f.actuators["force"] for c in f.calls)
 
 
-async def test_ev_io_backoff_does_not_suspend_ess_dispatch():
+async def test_ev_transport_errors_never_delay_the_next_valid_command_or_ess():
     f = ChargerFixture()
+    await f.start()
+    apply = f.actuator.goe_control.apply
 
     async def unavailable(*_):
         raise OSError("SYNTHETIC EV transport failure")
 
     f.actuator.goe_control.apply = unavailable
+    f.calls.clear()
     for _ in range(3):
         with pytest.raises(OSError, match="EV transport"):
             await f.tick(amps=8)
-    assert f.actuator.fault_until > f.at
-    before = len(f.calls)
+    assert [c[2]["entity_id"] for c in f.calls] == [f.actuators["ess_setpoint"]] * 3
+    f.actuator.goe_control.apply = apply
     await f.tick(amps=8)
-    assert len(f.calls) == before + 1
-    assert f.calls[-1][2]["entity_id"] == f.actuators["ess_setpoint"]
+    assert f.calls[-1][2] == {"entity_id": f.actuators["current"], "value": 8}

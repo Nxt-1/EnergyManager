@@ -10,6 +10,8 @@ Demo mode cannot actuate. The shared dashboard master switch defaults off and pe
 
 Master off revokes ordinary authority immediately and independently requests permitted EV stop and ESS clearing. The EV hands-off veto defined in [EV](EV.md#ev-specific-hands-off-control) applies to master-off and shutdown as well. A failed write does not establish a physical stop. Persistence failure must be reported and never re-enable runtime authority. User device state and acknowledgement of storage are separate facts.
 
+The control update retires EV permission when fresh progress establishes completion. Eligibility checks exclude completed work immediately. Reading the dashboard or diagnostics cannot permanently retire a grant. A subsequent drop in stock cannot restore retired permission.
+
 ## Independent dispatch
 
 Fast control responds to relevant state updates, accepted plans and timers, including protocol, rollover and health deadlines. EV and ESS have independent serialized writers. Replace stale queued targets with the latest applicable intent. Recheck generation/expiry, device availability, current permissions and safety around each asynchronous write. Slow or pending EV commands cannot block eligible ESS dispatch. Actual acknowledgements and measured response can arrive later and have separate meaning.

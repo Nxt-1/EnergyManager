@@ -37,15 +37,6 @@ class VehicleCharging:
             return "Vehicle reports charging FAULT; inspect the car before restarting"
         return None
 
-    def reboot_issue(self, at: datetime) -> str | None:
-        if not self.entity:
-            return None
-        if issue := self.issue(at):
-            return issue + "; automatic charger reboot is not permitted"
-        if self.state != "IN_PROGRESS":
-            return f"Vehicle reports {self.state}; automatic charger reboot is not permitted"
-        return None
-
     def view(self, at: datetime) -> dict[str, Any]:
         attributes = self.row.get("attributes", {})
         attributes = attributes if isinstance(attributes, dict) else {}

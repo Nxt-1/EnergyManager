@@ -90,8 +90,6 @@ def setting_fields() -> tuple[SettingField, ...]:
         units = ("A",) if key == "current" else ("W",) if key == "ess_setpoint" else ()
         result.append(SettingField(f"actuators.{key}", label, "Actuators", "entity",
                                    domains=(domain,), units=units))
-    result.append(SettingField("actuators.ev_reboot", "Automatic charger reboot button (optional)",
-                               "EV fault recovery", "entity", domains=("button",), required=False))
     for key, label in (("ev_status", "Car state [CODE] · required for EV"),
                        ("charger_status", "Status [CODE] · required for EV"),
                        ("charger_error", "Error [CODE] · required for EV"),

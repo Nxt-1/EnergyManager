@@ -149,6 +149,7 @@ async def test_default_v6_bosch_start_reaches_the_fake_home_connect_service(mana
         app.pending_decision={}
         app.observation_times=lambda:None
         app.start_permitted=Application.start_permitted.__get__(app)
+        app.ev_progress_current=Application.ev_progress_current.__get__(app)
         app.applicable_grants=Application.applicable_grants.__get__(app)
         app.control_permissions=Application.control_permissions.__get__(app)
         assert not app.start_permitted(manager.run,planned_start)
@@ -405,12 +406,40 @@ async def test_first_seen_running_never_fabricates_elapsed_profile_phase(managed
     app.ha.set("operation", "run")
     await bosch.poll()
     assert managed.manual["timing_known"] is False
-    with pytest.raises(ValueError, match="Start time unknown"):
-        managed.context()
+    assert managed.context()["unprofiled_program"] == ECO
+    assert managed.context()["points"] == [] and managed.correction_run() is managed.manual
+    assert managed.view()["unprofiled_running"]
     assert app.ha.calls == []
     app.ha.set("operation", "finished")
     await bosch.poll()
     assert managed.context()["points"] == []
+
+
+async def test_exhausted_managed_profile_hides_old_finish(managed):
+    await ready(managed)
+    accept(managed)
+    await tick(managed.app.appliance_profiles.bosch, 35, program=ECO)
+    run = managed.run
+    assert run["estimated_finish"] and managed.context()["points"]
+    seconds = run["profile"]["summary"]["duration_seconds"]
+    run["started_at"] = (managed.app.now() - timedelta(seconds=seconds)).isoformat()
+    assert managed.view()["run"]["estimated_finish"] is None
+    assert managed.view()["unprofiled_running"] and managed.context()["points"] == []
+
+
+async def test_exhausted_dishwasher_curve_uses_household_load_without_new_start(managed):
+    bosch = managed.app.appliance_profiles.bosch
+    await tick(bosch, 35, program=ECO)
+    run = managed.manual
+    assert run["timing_known"] and managed.context()["points"]
+    seconds = run["profile"]["summary"]["duration_seconds"]
+    run["started_at"] = (managed.app.now() - timedelta(seconds=seconds)).isoformat()
+    assert managed.context()["unprofiled_program"] == ECO
+    assert managed.correction_run() is run
+    assert managed.context()["id"] is None and not managed.app.ha.calls
+    bosch.readings["active_program"]["state"] = None
+    with pytest.raises(ValueError, match="unknown"):
+        managed.context()
 
 
 async def test_ready_rechecks_revision_after_fresh_ha_reads(managed):

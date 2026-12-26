@@ -2,7 +2,6 @@ from dataclasses import replace
 from datetime import timedelta
 
 
-from energymanager.control import Command, GuardedActuator
 from energymanager.service import Application
 from energymanager.store import Store
 from test_first_slice import tiny
@@ -25,37 +24,31 @@ def ess_permission_case():
 
 
 async def test_revocation_between_service_writes_blocks_force_start_and_phase_cancel_recovers():
-    s = tiny()
+    from test_goe import ChargerFixture
+
+    f = ChargerFixture()
     generation = 1
+    f.actuator.generation = lambda: generation
+    send = f.service
 
-    class Client:
-        def __init__(self):
-            self.calls = []
+    async def revoke(domain, service, data):
+        nonlocal generation
+        await send(domain, service, data)
+        if data["entity_id"] == f.actuators["current"]:
+            generation = 2
 
-        async def service(self, domain, service, data):
-            nonlocal generation
-            self.calls.append(data)
-            if data["entity_id"] == "current":
-                generation = 2
-
-    client = Client()
-    actuator = GuardedActuator(
-        client,
-        {k: k for k in ("force", "phase", "current", "ess_setpoint")},
-        s.capabilities,
-        True,
-        generation=lambda: generation,
-    )
-    command = Command(1, "plan", s.observation.at, 1.38, 0, 1, 6, 4, "test")
-    await actuator.apply(command, 1, s.observation)
-    assert not any(c.get("option") == "2" for c in client.calls)
+    f.service = revoke
+    await f.tick(amps=8)
+    assert generation == 2
+    assert not any(c.get("option") == "2" for _, _, c in f.calls)
     generation = 3
-    stopped = replace(command, generation=3, phases=3, current_a=0, ev_kw=0)
-    await actuator.apply(stopped, 3, s.observation)
-    assert actuator.target_phase == 3
-    await actuator.apply(replace(command, generation=3), 3, s.observation)
-    assert actuator.target_phase is None
-    assert actuator.phase == 1
+    f.refresh()
+    await f.tick(amps=0, phases=3, prepare=True, generation=3)
+    assert f.actuator.target_phase == 3
+    f.refresh()
+    await f.tick(amps=0, generation=3)
+    assert f.actuator.target_phase is None
+    assert f.readings.code("phase") == 1
 
 
 async def test_rejecting_a_proposed_extension_preserves_an_existing_grant(tmp_path):

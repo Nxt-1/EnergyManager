@@ -91,9 +91,8 @@ export function notificationStatus(value) {
 export function evFaultText(incident, timezone) {
   if (!incident || ['recovered', 'acknowledged'].includes(incident.status)) return '';
   const at = evIncidentTime(incident.detected_at, timezone);
-  const status = {pending: 'EV charging stopped', rebooting: 'Waiting for the charger to restart',
-    verifying: 'Checking whether charging resumed', unresolved: 'EV charging stopped · check the charger'}[incident.status];
-  return `${status || 'EV incident'} · ${at} · ${userMessage(incident.reason, 'Check the charger.')}`;
+  const status = 'EV charging stopped · check the charger';
+  return `${status} · ${at} · ${userMessage(incident.reason, 'Check the charger.')}`;
 }
 
 export function entityState(entity) {
