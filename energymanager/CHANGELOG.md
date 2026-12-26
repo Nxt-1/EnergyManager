@@ -1,3 +1,9 @@
+## 6.2.7 - Compare battery targets with Home Assistant
+
+- On each control pass, EnergyManager skips the battery command if Home Assistant already shows the requested AC setpoint. If the setting changes or resets, EnergyManager can restore the target even when the plan has stayed the same.
+- A delayed or unavailable setpoint can lead to repeated writes. A delayed value that matches can suppress a write. Battery output and P1 measurements continue to determine available power.
+- No settings changes are required.
+
 ## 6.2.6 - Keep planning when dishwasher feedback drops out
 
 - A missing or invalid Bosch status no longer interrupts a known wash cycle. EnergyManager keeps its original start time and remaining power profile, including when you started the cycle at the dishwasher.

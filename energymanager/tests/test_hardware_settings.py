@@ -71,6 +71,128 @@ async def installation(tmp_path):
             store.close()
 
 
+@pytest.fixture
+def ess_dispatch(installation):
+    app, _, _, _, calls = installation
+    app.ha.subscribed = True
+    app.configure_input_entities()
+    ha = app.ha.subscription
+    ha.ready, ha.epoch = True, 1
+    entity = "number.ess_setpoint"
+    assert entity in ha.entities
+    app.actuator.enabled = True
+    target = Command(app.revision, "SYNTHETIC", app.now(), 0, 1., 1, 0, 4., "Synthetic ESS target")
+
+    def report(value, unit="W"):
+        row = {"s": value, "a": {"unit_of_measurement": unit}}
+        ha.update(ha.epoch, {"a": {entity: row}}, app.now())
+
+    async def dispatch(kw=1.):
+        await app.actuator.apply_ess(replace(target, ess_kw=kw), app.revision)
+
+    return app, report, dispatch, calls
+
+
+@pytest.mark.parametrize("kw,setting", [(1.009, "-1000.0"), (-1.019, "1010"), (.009, "0")])
+async def test_ess_matches_the_signed_watt_target_even_on_first_dispatch(ess_dispatch, kw, setting):
+    app, report, dispatch, calls = ess_dispatch
+    report(setting)
+    await dispatch(kw)
+    assert not calls and app.actuator.ess_sent_at is None
+    assert not any(e["kind"] == "actuator_service" for e in app.store.events())
+
+
+async def test_ess_corrects_a_reset_within_the_same_ha_connection(ess_dispatch):
+    app, report, dispatch, calls = ess_dispatch
+    report("0")
+    await dispatch()
+    report("-1000")
+    await dispatch()
+    assert len(calls) == 1
+    report("unavailable")
+    report("0")
+    app.observation = replace(app.observation, ess_power_kw=1.)
+    await dispatch()
+    await dispatch()
+    report("-1000")
+    await dispatch()
+    assert calls == [{"service": "set_value", "entity_id": "number.ess_setpoint", "value": -1000}] * 3
+    assert len([e for e in app.store.events() if e["kind"] == "actuator_service"]) == len(calls)
+
+
+async def test_ess_lag_suppresses_only_a_current_match(ess_dispatch):
+    app, report, dispatch, calls = ess_dispatch
+    # Test 5 left the HA setting at -2100 W while the inverter supplied 300 W.
+    report("-2100")
+    await dispatch(.3)
+    sent = app.actuator.ess_sent_at
+    assert sent is not None
+    app.actuator.clock = lambda: sent + timedelta(seconds=10)
+    await dispatch(.3)
+    await dispatch(.3)
+    assert [r["value"] for r in calls] == [-300] * 3
+    assert app.actuator.ess_sent_at == sent
+    await dispatch(2.1)
+    assert len(calls) == 3
+    assert app.actuator.ess_setpoint_kw() is None  # The old 300 W hold must not restore itself.
+    report("-300")
+    await dispatch(2.1)
+    assert [r["value"] for r in calls] == [-300, -300, -300, -2100]
+    assert app.actuator.ess_sent_at == sent + timedelta(seconds=10)
+
+
+async def test_only_a_valid_watt_reading_can_suppress_a_permitted_zero(ess_dispatch):
+    app, report, dispatch, calls = ess_dispatch
+    for value, unit in [("unavailable", "W"), ("nan", "W"), ("0", "kW"), ("0", "W")]:
+        report(value, unit)
+        await dispatch(0.)
+    assert [call["value"] for call in calls] == [0, 0, 0]
+    app.ha.subscription.update(1, {"r": ["number.ess_setpoint"]}, app.now())
+    await dispatch(0.)
+    assert len(calls) == 4
+
+
+async def test_no_ess_write_across_disconnect_or_revocation(ess_dispatch):
+    app, report, dispatch, calls = ess_dispatch
+    ha = app.ha.subscription
+    report("0")
+    ha.ready = False
+    await dispatch()
+    ha.ready = True
+    async with app.actuator.ess_lock:
+        task = asyncio.create_task(dispatch())
+        await asyncio.sleep(0)
+        ha.epoch += 1
+        report("0")
+    await task
+    assert not calls
+    assert not ha.update(ha.epoch - 1, {"r": ["number.ess_setpoint"]}, app.now())
+    await dispatch()
+    report("-1000")
+    await dispatch()
+    report("0")
+    app.revision += 1
+    await dispatch()
+    assert [r["value"] for r in calls] == [-1000]
+
+
+async def test_ess_rechecks_the_current_setting_inside_the_writer_lock(ess_dispatch):
+    app, report, dispatch, calls = ess_dispatch
+    report("0")
+    async with app.actuator.ess_lock:
+        task = asyncio.create_task(dispatch())
+        await asyncio.sleep(0)
+        report("-1000")
+    await task
+    assert not calls
+    async with app.actuator.ess_lock:
+        task = asyncio.create_task(dispatch())
+        await asyncio.sleep(0)
+        report("0")
+    await task
+    assert [r["value"] for r in calls] == [-1000]
+
+
 @pytest.mark.parametrize("entity", ["number.current", "select.phase", "select.force"])
 async def test_hands_off_does_not_require_live_charger_writes(installation, entity):
     app, _, control, rows, calls = installation

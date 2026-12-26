@@ -238,6 +238,16 @@ class HomeAssistantAdapter:
             return response.reported_at < meter.reported_at <= at
         return meter.received_at > response.received_at
 
+    def ess_setting_w(self, entity: str) -> float | None:
+        """Read the signed AC target from the current subscription, including unchanged values."""
+        if not self.subscription.ready:
+            return None
+        row = self.subscription.rows.get(entity)
+        if not row or row.get("entity_id") != entity:
+            return None
+        reading = Reading.parse(entity, row, self.subscription.clock(), "W", None)
+        return reading.value if isinstance(reading.value, float) else None
+
     async def current_state(self, entity: str) -> dict[str, Any]:
         """Read a live consumer's state from the shared cache."""
         if self.subscribed:

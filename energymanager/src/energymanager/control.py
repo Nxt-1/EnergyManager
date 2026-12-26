@@ -507,6 +507,10 @@ class ServiceClient(Protocol):
     async def service(self, domain: str, service: str, data: dict[str, Any]) -> None: ...
 
 
+class ActuatorClient(ServiceClient, Protocol):
+    def ess_setting_w(self, entity: str) -> float | None: ...
+
+
 class Actuator(Protocol):
     async def apply(self, command: Command, generation: int, observation: Observation) -> None: ...
 
@@ -525,7 +529,7 @@ class GuardedActuator:
 
     def __init__(
         self,
-        client: ServiceClient,
+        client: ActuatorClient,
         entities: dict[str, str],
         capabilities: Capabilities,
         enabled: bool = False,
@@ -655,7 +659,7 @@ class GuardedActuator:
                 raise result
 
     def ess_setpoint_kw(self) -> float | None:
-        """Last successful request on this connection, independent of delivered power."""
+        """Reference for the brief discharge hold. Never used to suppress a write."""
         epoch = self.connection_epoch() if self.connection_epoch else 0
         if self.enabled and self.ess_ack and self.ess_ack[0] == epoch:
             return -self.ess_ack[1] / 1000
@@ -678,7 +682,11 @@ class GuardedActuator:
             entity = self.entities.get("ess_setpoint")
             if not entity:
                 raise ValueError("Incomplete ESS actuator mapping")
-            if epoch and self.ess_ack == (epoch, value):
+            if epoch and self.client.ess_setting_w(entity) == value:
+                # A different matched setting retires the old discharge hold without
+                # recording a write or claiming an inverter response.
+                if self.ess_ack != (epoch, value):
+                    self.ess_ack = None
                 return
             if value < (self.ess_ack[1] if self.ess_ack else 0):
                 self.ess_sent_at = self.clock() if self.clock else datetime.now(UTC)

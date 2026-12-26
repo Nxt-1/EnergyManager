@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.7
+
+[ESS setpoint checks](../tests/test_hardware_settings.py)
+
 ## 6.2.6
 
 [Dishwasher feedback gaps](../tests/test_appliance_runs.py)
@@ -16,11 +20,11 @@
 
 ## 6.2.3 EV meter timing
 
-December 26 offline replay restored 6 A at 43% SoC. See `test_ev_start_coverage.py` and `test_v6_application.py` for charge limits and handover.
+December 26 offline replay restored 6 A at 43%. See `test_ev_start_coverage.py` and `test_v6_application.py`.
 
 ## 6.2.0 EV and ESS feedback
 
-Both December 24 stops held 8 A in offline replay. See `checkpoints/ess-control-620.md` for assumptions, comparisons and exceptions.
+Offline replay held 8 A across December 24 stops. See `checkpoints/ess-control-620.md`.
 
 ## Washer forecast and quarter reserve
 

@@ -1,7 +1,7 @@
 """Synthetic 8 A session and pulsed household demand. No hardware connections."""
 from dataclasses import replace
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -53,6 +53,12 @@ def test_issued_ev_keeps_actual_supply_loss_and_outstanding_ev_draw():
 async def test_filter_holds_last_successful_write_then_uses_latest_demand():
     ctl, o, plan, meter = fixture()
     client = AsyncMock()
+    client.ess_setting_w = Mock(return_value=0.)
+
+    async def report_setting(domain, service, body):
+        client.ess_setting_w.return_value = body["value"]
+
+    client.service.side_effect = report_setting
     epoch = 1
     actuator = GuardedActuator(client, {"ess_setpoint": "number.synthetic"}, ctl.c,
                                enabled=True, connection_epoch=lambda: epoch, clock=lambda: o.at)

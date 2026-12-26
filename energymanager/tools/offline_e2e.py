@@ -56,6 +56,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
     calls = []
     weather_queries = []
     active_fault: str | None = None
+    # Start with a different setting so enabling control exercises a real correction.
+    initial_setpoint_w = -1000
     values = {
         "ev_soc": (45, "%"),
         "ev_total_kwh": (100000, "Wh"),
@@ -72,7 +74,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         "quarter_import_kwh": (0, "kW"),
         "monthly_peak_kw": (2.5, "kW"),
         "phase": (1, None),
-        "force": (1, None), "current": (6, "A"), "ess_setpoint": (0, "W"),
+        "force": (1, None), "current": (6, "A"), "ess_setpoint": (initial_setpoint_w, "W"),
         "ev_status": (3, None), "charger_status": (4, None), "charger_error": (0, None),
         "heartbeat": (0, "s"), "charge_allowed": ("off", None),
         "vehicle_charging": ("IN_PROGRESS", None),
@@ -243,6 +245,8 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
             values["charge_allowed"] = ("off" if str(body["option"]) == "1" else "on", None)
         if body.get("entity_id") == "number.current":
             values["current"] = (int(body["value"]), "A")
+        if body.get("entity_id") == "number.ess_setpoint":
+            values["ess_setpoint"] = (int(body["value"]), "W")
         calls.append(
             {
                 "domain": request.match_info["domain"],
@@ -459,7 +463,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 assert response.status == 200, await response.text()
                 await asyncio.sleep(0.05)
                 assert application.actuator.enabled
-                assert calls and any(call.get("entity_id") == "number.ess_setpoint" for call in calls)
+                ess_calls = [call for call in calls if call.get("entity_id") == "number.ess_setpoint"]
+                assert ess_calls and ess_calls[0]["value"] != initial_setpoint_w
+                assert values["ess_setpoint"] == (ess_calls[-1]["value"], "W")
                 response = await client.post("/api/control", json={"enabled": False}, headers=headers)
                 assert response.status == 200
                 assert not application.actuator.enabled

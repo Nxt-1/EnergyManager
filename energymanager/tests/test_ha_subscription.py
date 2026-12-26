@@ -306,7 +306,7 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
 
 @pytest.mark.parametrize("tight", [False, True])
 async def test_ev_headroom_requires_post_ess_response_p1(installation, tight):
-    app, ha, _, sockets, events, _, _, push = installation
+    app, ha, _, sockets, events, calls, _, push = installation
     events["release"].set()
     await eventual(lambda: ha.subscription.ready)
     app.control_task.cancel()
@@ -354,6 +354,17 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation, tight):
     wanted = Command(app.revision, plan["id"], at, 0, 1., 1, 0, 4., "Synthetic ESS discharge")
     await app.actuator.apply_ess(wanted, app.revision)
     assert app.actuator.ess_ack[1] == -1000
+    check_pending()
+
+    # HA's number can match before the inverter responds. Skip the duplicate
+    # without using the setting as evidence of extra headroom.
+    await sockets[-1].send_json({"type": "event", "id": 1, "event": {"a": {
+        "number.ess": {"s": "-1000", "a": {"unit_of_measurement": "W"}},
+    }}})
+    await eventual(lambda: ha.ess_setting_w("number.ess") == -1000)
+    count = len(calls)
+    await app.actuator.apply_ess(wanted, app.revision)
+    assert len(calls) == count
     check_pending()
 
     # A P1 update after successful acknowledgement but before the inverter readback still lacks response evidence.
