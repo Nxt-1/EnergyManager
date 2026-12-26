@@ -1,3 +1,9 @@
+## 6.2.1 - Avoid repeat EV faults when the charger is already stopped
+
+- Acknowledging a fault could immediately trigger another one while the go-e was stopped and drawing no power. EnergyManager now accepts fresh confirmation of that state even when unchanged Home Assistant settings keep their old timestamps.
+- A routine current increase can also be confirmed by a later matching charger reading. Phase changes, stepped reductions and charging power remain supervised.
+- No settings changes are required.
+
 ## 6.2.0 - Keep EV charging through brief changes in household demand
 
 - Once a start has been sent to the charger, EnergyManager uses measured P1 import while battery output adjusts. A new charging session still needs the existing headroom check.

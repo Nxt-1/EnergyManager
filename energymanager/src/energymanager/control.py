@@ -666,12 +666,17 @@ class GuardedActuator:
             async with lock:
                 if key != "ess_setpoint" and (not self.ev_enabled or epoch != self.ev_epoch):
                     return
-                if key == "force" and self.goe_control:
+                control = self.goe_control if key == "force" else None
+                if control:
                     sent = self.clock() if self.clock else at or datetime.now(UTC)
-                    self.goe_control.pending["force"] = 1, sent
-                    self.goe_control.start_requested_at = None
-                    self.goe_control.lose_evidence()
+                    changes = control.stop_transitions(sent)
+                    control.stop_changes = None
+                    control.pending["force"] = 1, sent
+                    control.start_requested_at = None
+                    control.lose_evidence()
                 await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+                if control:
+                    control.stop_changes = changes
                 if self.on_write:
                     self.on_write({"generation": generation, "reason": "Hardware control disabled",
                                    "entity_id": self.entities[key], value_key: value})

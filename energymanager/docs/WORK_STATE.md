@@ -4,15 +4,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Published baseline
 
-| Evidence as of 24 December 2026 | Version | Source |
+| Evidence as of 26 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.1.23** · [07d8750](https://github.com/Nxt-1/EnergyManager/commit/07d87500a9b354aa7c6cda6dda91dc849d66dc76) | [All six jobs passed on publication retry](https://github.com/Nxt-1/EnergyManager/actions/runs/51604882005/job/159508455202). |
-| Last independently verified image | **6.1.23** · [07d8750](https://github.com/Nxt-1/EnergyManager/commit/07d87500a9b354aa7c6cda6dda91dc849d66dc76) | GHCR version and linux/amd64 provenance in `runs/ev-independent-start/registry-6123/verified.json`. See `checkpoints/ev-independent-start.md`. |
+| Last confirmed publication | **6.2.0** · [cae01c0](https://github.com/Nxt-1/EnergyManager/commit/cae01c067ef4e016f7376e765fbf9002a690430b) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51875172987/job/160385943433). |
+| Last independently verified image | **6.2.0** · cae01c0 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:78fe237999bcf7b7c3f4d82f5fcf4f0abc88373a19f5106759073a8038128c38`. |
 | Last operator-reported installation | **6.1.21** | Operator reported using 6.1.21 on 24 December. |
 
 ## Active implementations
 
-**[ESS response and EV peak control](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.0.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements the reviewed control strategy directly to main on `codex/ess-control-620` from 24984c7. Verify issued EV sessions, fresh starts and ordinary ESS discharge timing against the December 24 incident and synthetic comparisons before release. The operator considers an already unresponsive battery followed by a surprise sustained load possible but too unlikely to design around. Preserve `research/ess-peak-control/`, `evidence/ess-response-20261226/` and `checkpoints/ess-control-620.md`. No solver or installation changes.
+**[EV charger feedback](specifications/EV.md#charging-supervision-and-incident-recovery) · 6.2.1.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` implements directly to main on `codex/ev-feedback-621` from cae01c0. Reproduce the December 25 false stop timeout offline. Verify matching feedback, real discrepancies and dependent transitions before release. No broader audit or installation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

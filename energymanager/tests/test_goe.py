@@ -777,6 +777,129 @@ async def test_acknowledgement_after_stationary_fault_does_not_create_another_in
     app.store.close()
 
 
+@pytest.mark.parametrize("updated", [(), ("force",), ("charge_allowed",), ("force", "charge_allowed")])
+async def test_redundant_stop_during_fault_needs_no_change_to_unchanged_entities(tmp_path, updated):
+    from test_ev_faults import installation
+
+    app, ha, manager, clock = installation(tmp_path)
+    f = ChargerFixture()
+    app.actuator.charger = f.readings
+    control = app.actuator.goe_control = GoEControl(app.actuator, f.readings)
+    entities = f.actuators | f.diagnostics
+    for key in ("force", "charge_allowed"):
+        f.rows[entities[key]].update(last_updated=f.at, state_received_at=f.at)
+
+    async def sample(seconds, quality="measured", dispatch=True):
+        f.refresh(seconds)
+        clock[0] = f.at
+        app.observation = replace(app.observation, at=f.at, quality=quality)
+        command = Command(app.revision, None, f.at, 0, 0, 1, 0, 0, "SYNTHETIC", required_stop=True)
+        if dispatch:
+            await app.actuator.apply_ev(command, app.revision, app.observation)
+        return command
+
+    original = await sample(1, dispatch=False)
+    control.fault(original, app.observation, "SYNTHETIC earlier vehicle fault")
+    await manager.step()
+    identity = manager.current["id"]
+    await sample(1, "unknown")
+    assert control.pending["force"] == (1, f.at)
+    for key in updated:
+        stamp = f.at + timedelta(seconds=.5)
+        f.rows[entities[key]].update(last_updated=stamp, state_received_at=stamp)
+    await sample(1)
+    assert "force" not in control.pending and control.stopped_since is None
+    for _ in range(4):
+        await sample(11)
+    manager.acknowledge(identity)
+    await asyncio.gather(*app.protective_tasks)
+    await sample(.026)
+    assert manager.current["id"] == identity and manager.current["status"] == "acknowledged"
+    assert not app.actuator.delivery_fault
+    assert [data["option"] for domain, _, data in ha.calls if domain == "select"] == ["1"]
+    app.store.close()
+
+
+async def test_unchanged_permission_does_not_block_a_force_change_or_skip_restart_hold():
+    f = ChargerFixture()
+    f.set("force", 0)
+    f.rows[f.diagnostics["charge_allowed"]].update(last_updated=f.at, state_received_at=f.at)
+    f.refresh(1)
+    await f.tick(amps=0)
+    f.refresh(1)
+    await f.tick()
+    assert "force" not in f.actuator.goe_control.pending
+    assert [d["option"] for domain, _, d in f.calls if domain == "select"] == ["1"]
+    f.refresh(2)
+    await f.tick()
+    assert [d["option"] for domain, _, d in f.calls if domain == "select"] == ["1", "2"]
+
+
+async def test_successful_disable_while_stopped_can_reconcile_after_reenable():
+    f = ChargerFixture()
+    for key in ("force", "charge_allowed"):
+        f.rows[(f.actuators | f.diagnostics)[key]].update(last_updated=f.at, state_received_at=f.at)
+    f.refresh(1)
+    await f.actuator.stop(1, at=f.at)
+    control = f.actuator.goe_control
+    control.reset()
+    f.actuator.enabled = True
+    await f.tick(amps=0)
+    assert "force" in control.pending  # The pre-write frame cannot resolve the operation.
+    f.refresh(35)
+    await f.tick(amps=0)
+    assert "force" not in control.pending and not f.incidents
+    assert control.stopped_since == f.at
+
+
+async def test_lost_stop_response_still_requires_independent_confirmation():
+    f = ChargerFixture()
+    control = f.actuator.goe_control
+    f.actuator.delivery_fault = True
+    for key in ("force", "charge_allowed"):
+        f.rows[(f.actuators | f.diagnostics)[key]].update(last_updated=f.at, state_received_at=f.at)
+    f.refresh(1)
+    original = f.service
+
+    async def lost(domain, service, data):
+        if domain == "select":
+            raise RuntimeError("SYNTHETIC response lost")
+        await original(domain, service, data)
+
+    f.service = lost
+    with pytest.raises(RuntimeError, match="response lost"):
+        await f.tick(amps=0, power=.3)
+    f.service = original
+    f.refresh(5)
+    await f.tick(amps=0)
+    assert "force" in control.pending
+    f.actuator.delivery_fault = False
+    control.reset()
+    f.refresh(26)
+    await f.tick(amps=0)
+    assert f.incidents == ["go-e force command was not confirmed within 30 seconds"]
+
+
+async def test_live_increase_uses_matching_frame_but_a_reduction_requires_explicit_readback():
+    f = ChargerFixture()
+    await f.start()
+    control = f.actuator.goe_control
+    f.rows[f.actuators["current"]].update(last_updated=f.at, state_received_at=f.at)
+    await f.tick(amps=10, power=1.38)
+    f.refresh(1)
+    await f.tick(amps=10, power=2.3)
+    assert "current" not in control.pending
+    await f.tick(amps=6, power=2.3)
+    f.refresh(6)
+    await f.tick(amps=6, power=2.07)
+    assert control.pending["current"][0] == 9
+    assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [10, 9]
+    f.rows[f.actuators["current"]].update(last_updated=f.at, state_received_at=f.at)
+    f.refresh(1)
+    await f.tick(amps=6, power=2.07)
+    assert control.pending["current"][0] == 8
+
+
 async def test_fault_stop_after_unplug_reacts_to_neutral_then_leaves_confirmed_stop_alone():
     f = ChargerFixture()
     f.actuator.delivery_fault = True
