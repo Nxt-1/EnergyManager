@@ -20,6 +20,10 @@ from .live_inputs import LiveInputs, Reading
 from .live_peak import DirectPeak
 
 
+class TemporaryServiceRejection(RuntimeError):
+    """Home Assistant explicitly returned an HTTP status that permits another OFF attempt."""
+
+
 def checked_url(url: str, allow_remote: bool = False) -> str:
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or parsed.username or parsed.password or not parsed.hostname:
@@ -107,7 +111,12 @@ class HomeAssistantAdapter:
                 json=data,
                 allow_redirects=False,
             ) as response:
+                if domain == "notify" and 300 <= response.status < 400:
+                    raise RuntimeError(f"HA notification redirected: HTTP {response.status}")
                 response.raise_for_status()
+        except aiohttp.ClientResponseError as exc:
+            failure = TemporaryServiceRejection if exc.status in (408, 429) or 500 <= exc.status < 600 else RuntimeError
+            raise failure(f"HA service failed: HTTP {exc.status}") from exc
         except (aiohttp.ClientError, TimeoutError) as exc:
             raise RuntimeError(f"HA service failed: {type(exc).__name__}") from exc
 

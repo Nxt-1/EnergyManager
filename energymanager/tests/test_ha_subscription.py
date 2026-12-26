@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestServer
 import pytest
 
 from energymanager.adapters import HomeAssistantAdapter
+from energymanager.notifications import NotificationTarget
 from energymanager.control import Command, FastControl, GuardedActuator
 from energymanager.domain import Interval, Policy, Snapshot, instant
 from energymanager.measurements import MeasurementOptions
@@ -52,6 +53,7 @@ async def installation(tmp_path, unused_tcp_port):
     sockets = []
     events = {key: asyncio.Event() for key in (
         "forecast", "solver", "history", "ev", "release", "ev_error", "ess_error",
+        "phone_error",
     )}
     calls = []
     ignore_ping = asyncio.Event()
@@ -78,6 +80,8 @@ async def installation(tmp_path, unused_tcp_port):
     async def service(request):
         body = await request.json()
         calls.append((now(), body))
+        if request.match_info["domain"] == "notify":
+            return web.Response(status=503 if events["phone_error"].is_set() else 200)
         if body["entity_id"] == "select.force":
             events["ev"].set()
             await events["release"].wait()
@@ -268,12 +272,14 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         sent = []
         responses = []
         await push("quarter_import_kwh", .625)
+        previous_watts = 0
         for power in (.2, .3, .4, .5, .6):
             previous_calls = len(calls)
             await push("grid_import_kw", power)
             dispatched, body = await eventual(lambda: next(((at, body) for at, body in calls[previous_calls:]
                                                               if body["entity_id"] == "number.ess"
-                                                              and body["value"] < 0), None), 1)
+                                                              and body["value"] < previous_watts), None), 1)
+            previous_watts = body["value"]  # An earlier target can repeat before its readback arrives.
             meter = ha.inputs.readings["grid_import_kw"]
             sent.append((dispatched - meter.received_at).total_seconds() * 1000)
             response_at = app.now() + timedelta(milliseconds=40)
@@ -292,6 +298,7 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         events["release"].set()
         await eventual(lambda: any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ev"
                                     for e in app.store.events()))
+        assert "EV actuator unavailable" in app.state()["error"]
         await push("ess_kw", 0)
         await push("grid_import_kw", 0)
         await eventual(lambda: app.actuator.ess_ack and app.actuator.ess_ack[1] == 0)
@@ -299,6 +306,7 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         await push("grid_import_kw", .7)
         await eventual(lambda: any(body["entity_id"] == "number.ess" and body.get("value", 0) < 0
                                    for _, body in calls[offset:]))
+        assert "EV actuator unavailable" in app.state()["error"]
     finally:
         history.cancel()
         await asyncio.gather(history, return_exceptions=True)
@@ -459,11 +467,24 @@ async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     await eventual(lambda: app.observation.quality == "unknown")
     await eventual(lambda: calls[-1][1].get("value") == 0)
     assert ha.direct_peak(app.snapshot.capabilities, app.now()) is None
+    assert not app.ha_lost_at
+    app.notifications.client = ha
+    app.notifications.target = NotificationTarget("notify.synthetic", "action")
+    events["phone_error"].set()
     ignore_ping.set()
     await eventual(lambda: not ha.subscription.ready)
+    await eventual(lambda: any(e["kind"] == "notification_failed" and
+                               e["body"]["key"].startswith("ha-connection:") for e in app.store.events()))
+    assert app.ha_lost_at and not app.ev_valid and not app.ess_valid
+    events["phone_error"].clear()
     ignore_ping.clear()
     assert not ha.subscription.update(initial_epoch, {"a": {"sensor.ess_soc": {"s": "99"}}}, app.now())
     await eventual(lambda: ha.subscription.ready and ha.subscription.epoch != initial_epoch)
+    await eventual(lambda: any("restored" in data.get("message", "") for _, data in calls))
+    connection_messages = [data["message"] for _, data in calls if "Home Assistant connection" in data.get("message", "")]
+    assert len(connection_messages) == 2 and "restored" not in connection_messages[0]
+    assert "restored" in connection_messages[1] and "Duration" in connection_messages[1]
+    assert not app.ha_lost_at and not any(k.startswith("ha-connection:") for k in app.notifications.pending)
     assert app.observation.quality == "unknown"
     assert ha.inputs.readings["ess_soc"].error
     assert ha.subscription.rows.get("sensor.ess_soc") is None
@@ -474,6 +495,37 @@ async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     await eventual(lambda: app.observation.quality == "measured")
 
 
+async def test_remapping_an_established_subscription_is_not_a_connection_loss(installation):
+    app, ha, _, _, events, _, _, _ = installation
+    await eventual(lambda: ha.subscription.ready)
+    initial_epoch = ha.subscription.epoch
+    events["release"].set()
+    ha.subscription.configure({*ha.subscription.entities, "sensor.synthetic_extra"})
+    await eventual(lambda: ha.subscription.ready and ha.subscription.epoch != initial_epoch)
+    assert not app.ha_lost_at
+    assert not any(e["kind"].startswith("ha_connection_") for e in app.store.events())
+
+
+@pytest.mark.parametrize("status,temporary", [(400, False), (401, False), (408, True), (429, True), (503, True)])
+async def test_ha_stop_rejections_distinguish_temporary_responses(status, temporary):
+    from energymanager.adapters import TemporaryServiceRejection
+
+    async def reject(request):
+        return web.Response(status=status)
+
+    http = web.Application()
+    http.router.add_post("/services/select/select_option", reject)
+    async with TestServer(http, host="127.0.0.1") as server:
+        ha = HomeAssistantAdapter(str(server.make_url("")), {})
+        await ha.__aenter__()
+        try:
+            with pytest.raises(RuntimeError, match=str(status)) as failure:
+                await ha.service("select", "select_option", {"option": "1", "entity_id": "select.force"})
+            assert isinstance(failure.value, TemporaryServiceRejection) == temporary
+        finally:
+            await ha.__aexit__()
+
+
 async def test_ess_service_error_and_ev_only_input_loss(installation):
     app, ha, _, _, events, calls, _, push = installation
     await asyncio.wait_for(events["ev"].wait(), 1)
@@ -481,6 +533,7 @@ async def test_ess_service_error_and_ev_only_input_loss(installation):
     await push("grid_import_kw", 8)
     await eventual(lambda: any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ess"
                                 for e in app.store.events()))
+    assert "ESS actuator unavailable" in app.state()["error"]
     events["release"].set()
     await eventual(lambda: "ev" not in app.dispatch_active)
     assert not any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ev" for e in app.store.events())
@@ -489,6 +542,9 @@ async def test_ess_service_error_and_ev_only_input_loss(installation):
     offset = len(calls)
     await push("connected", "unavailable")
     await eventual(lambda: any(body.get("value", 0) < 0 for _, body in calls[offset:]))
+    await eventual(lambda: "ess" not in app.actuator.errors)
+    assert "ESS actuator unavailable" not in (app.state()["error"] or "")
+    assert any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ess" for e in app.store.events())
     assert not app.observation.ev_state_known and app.observation.quality == "measured"
     assert ha.direct_peak(app.snapshot.capabilities, app.now()).import_kw == 8
     app.requested.clear()

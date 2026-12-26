@@ -22,7 +22,7 @@ async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
 
     async def read(minutes, peak):
         peaks.observe(at + timedelta(minutes=minutes), peak)
-        await peaks.deliver()
+        await app.notifications.send_pending(app)
 
     await read(0, 1.2)  # First installation read initializes, without a retrospective alert.
     await read(1, 2.4)
@@ -31,7 +31,7 @@ async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
     phone.fail = True
     await read(3, 2.6)
     await read(4, 2.7)
-    assert len(store.get("measured_peak")["pending"]) == 1
+    assert len(store.get("notification_queue")) == 1
     store.close()
 
     store = Store(path)
@@ -39,7 +39,7 @@ async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
     peaks = app.measured_peaks
     phone.fail = False
-    await peaks.deliver()
+    await app.notifications.send_pending(app)
     assert len(phone.calls) == 1 and "2.600" in phone.calls[0][2]["message"]
     await read(5, 2.8)
     await read(19, 2.9)  # Fourteen minutes after the preceding increase remains silent.
@@ -54,7 +54,7 @@ async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
     await read(123, 2.7)
     assert len(phone.calls) == 3
     assert store.get("measured_peak")["month"] == "2026-11"
-    await peaks.deliver()
+    await app.notifications.send_pending(app)
     assert len(phone.calls) == 3
     store.close()
 
@@ -66,12 +66,12 @@ async def test_restored_baseline_detects_offline_rise_and_first_high_read_only_i
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
     at = datetime(2026, 11, 7, tzinfo=UTC)
     app.measured_peaks.observe(at, 4)
-    await app.measured_peaks.deliver()
+    await app.notifications.send_pending(app)
     assert not phone.calls
     restarted = Application(store, snapshot=tiny(), demo=False)
     restarted.notifications = app.notifications
     restarted.measured_peaks.observe(at + timedelta(hours=1), 4.1)
-    await restarted.measured_peaks.deliver()
+    await restarted.notifications.send_pending(restarted)
     assert len(phone.calls) == 1
     store.close()
 
@@ -89,7 +89,7 @@ async def test_independent_peak_read_survives_other_input_failure_and_does_not_w
         app.ha.inputs.readings["monthly_peak_kw"] = Reading.parse("sensor.synthetic_peak", {
             "state": value, "attributes": {"unit_of_measurement": "kW"}}, read_at, "kW", 30)
         app.measured_peaks.sample()
-        await app.measured_peaks.deliver()
+        await app.notifications.send_pending(app)
     assert len(phone.calls) == 1
     measurements = [row["body"] for row in store.events() if row["kind"] == "measurement"]
     assert len(measurements) == 3

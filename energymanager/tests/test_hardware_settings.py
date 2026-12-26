@@ -291,24 +291,31 @@ async def test_disable_revokes_inflight_commands_before_the_next_hardware_write(
     assert calls[-1] == {"service": "set_value", "entity_id": "number.ess_setpoint", "value": 0}
 
 
-async def test_disable_surfaces_stop_failure_and_still_clears_ess(installation):
+@pytest.mark.parametrize("failed", ["select.force", "number.ess_setpoint"])
+async def test_disable_reports_either_failure_and_still_clears_the_other_device(installation, failed):
     app, _, control, _, calls = installation
     await control.set_requested(True)
     await asyncio.gather(*app.protective_tasks)
     calls.clear()
     original = app.ha.service
 
-    async def fail_ev(domain, service, body):
-        if body.get("entity_id") == "select.force":
+    async def fail_one(domain, service, body):
+        if body.get("entity_id") == failed:
             raise RuntimeError("Verification stop failure")
         await original(domain, service, body)
 
-    app.ha.service = fail_ev
+    app.ha.service = fail_one
     with pytest.raises(RuntimeError, match="stop command failed"):
         await control.set_requested(False)
     assert not app.actuator.enabled and app.store.get("hardware_control_enabled") is False
-    assert calls[-1]["entity_id"] == "number.ess_setpoint" and calls[-1]["value"] == 0
+    if failed == "select.force":
+        assert calls[-1]["entity_id"] == "number.ess_setpoint" and calls[-1]["value"] == 0
+    else:
+        assert calls[-1]["entity_id"] == "select.force" and calls[-1]["option"] == "1"
     assert "stop command failed" in control.state()["reason"]
+    before = len(calls)
+    await control.set_requested(False)
+    assert len(calls) == before and "stop command failed" in control.state()["reason"]
 
 
 async def test_off_cancels_an_enable_waiting_for_discovery(installation):
@@ -478,8 +485,9 @@ async def test_phone_picker_discovers_actions_and_delivery_uses_selected_ha_targ
     for kind, identifier in (("entity", "notify.phone_entity"), ("action", "notify.mobile_app_phone")):
         target = NotificationTarget(identifier, kind)
         app.notifications = Notifications(app.store, app.ha, target)
-        await app.notifications.inform("peak", body)
-        await app.notifications.inform("peak", body)
+        for _ in range(2):
+            app.notifications.enqueue("peak", body)
+            await app.notifications.send_pending(app)
     assert len(calls) == 2
     assert calls[0]["service"] == "send_message" and calls[0]["entity_id"] == "notify.phone_entity"
     assert calls[1]["service"] == "mobile_app_phone" and "entity_id" not in calls[1]

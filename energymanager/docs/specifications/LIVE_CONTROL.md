@@ -8,7 +8,9 @@ This specification owns cross-device authority and protection. Refer to [Inputs]
 
 Demo mode cannot actuate. The shared dashboard master switch defaults off and persists its requested state in the selected store. Enabling requires configured mode, compatible loaded/saved settings, required mapped entities and usable current evidence. Saved-on restart waits for the same runtime checks. Legacy JSON flags, an available UI toggle or an old accepted plan cannot confer authority. Saving ordinary Settings requires an explicit restart. Treat device-specific readiness independently where shared critical inputs still support some actions.
 
-Master off revokes ordinary authority immediately and independently requests permitted EV stop and ESS clearing. The EV hands-off veto defined in [EV](EV.md#ev-specific-hands-off-control) applies to master-off and shutdown as well. A failed write does not establish a physical stop. Persistence failure must be reported and never re-enable runtime authority. User device state and acknowledgement of storage are separate facts.
+Master off immediately revokes authority. Once for that transition, independently request an EV stop where permitted and an ESS target of 0 W. The [EV hands-off veto](EV.md#ev-specific-hands-off-control) applies to master off and shutdown. Report direct failures and retain them across repeated off requests. Release control without further checks, retries or new delivery faults. Neither issuing a command nor receiving a service response proves physical cessation. A persistence failure must leave runtime authority off.
+
+During control, show EV and ESS command failures independently. A later successful write clears only its device’s current error. Preserve historical failures across recovery and keep unrelated errors visible.
 
 The control update retires EV permission when fresh progress establishes completion. Eligibility checks exclude completed work immediately. Reading the dashboard or diagnostics cannot permanently retire a grant. A subsequent drop in stock cannot restore retired permission.
 

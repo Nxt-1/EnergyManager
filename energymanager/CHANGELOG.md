@@ -1,3 +1,11 @@
+## 6.2.8 - One-time shutdown and reliable alerts
+
+- Turning off hardware control requests one EV stop and one battery reset to 0 W. EV hands-off still takes precedence. A missing charger update after shutdown can no longer create an EV incident.
+- During automatic control, an accepted EV stop is sent once. A temporary rejection from Home Assistant allows another attempt after ten seconds if needed. EnergyManager still checks for continuing power draw.
+- A lost Home Assistant connection pauses EV delivery checks. After reconnecting, the checks start again with live readings. A successful device command clears that device’s current error while retaining its history.
+- All EnergyManager phone alerts share a persistent queue. Failed alerts retry independently of planning and control. Recovery replaces an unsent warning, and expired approval requests are discarded. Connection recovery reports the duration of the interruption.
+- No settings changes are required.
+
 ## 6.2.7 - Compare battery targets with Home Assistant
 
 - On each control pass, EnergyManager skips the battery command if Home Assistant already shows the requested AC setpoint. If the setting changes or resets, EnergyManager can restore the target even when the plan has stayed the same.

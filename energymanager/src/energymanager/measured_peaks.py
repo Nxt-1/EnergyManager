@@ -19,6 +19,11 @@ class MeasuredPeaks:
         self.app = app
         self.task: asyncio.Task[None] | None = None
         self.last_read: datetime | None = None
+        state = app.store.get("measured_peak", {})
+        if "pending" in state:
+            for key, body in state.pop("pending").items():
+                app.notifications.enqueue(key, body)
+            app.store.put("measured_peak", state)
 
     def start(self) -> None:
         if not self.app.demo:
@@ -39,12 +44,12 @@ class MeasuredPeaks:
         month = at.astimezone(ZoneInfo(self.app.policy.timezone)).strftime("%Y-%m")
         same_month = state.get("month") == month
         baseline = max(self.app.policy.billing_floor_kw, state["peak_kw"] if same_month else 0)
-        pending = state.get("pending", {})
+        notice = None
         last_increase = state.get("last_increase") if same_month else None
         if state and peak_kw > baseline:
             if last_increase is None or at - instant(last_increase) >= timedelta(minutes=15):
                 key = f"measured-peak:{month}:{at.isoformat()}"
-                pending[key] = {
+                notice = {
                     "kind": "measured_peak", "at": at.isoformat(), "peak_kw": peak_kw,
                     "previous_billable_kw": baseline,
                     "message": f"Measured monthly grid-import peak increased from {baseline:.3f} to "
@@ -52,9 +57,13 @@ class MeasuredPeaks:
                 }
             last_increase = at.isoformat()
         # Within a month, a lower transient reading cannot create duplicate rises.
-        store.put("measured_peak", {"month": month, "at": at.isoformat(),
-                  "peak_kw": max(peak_kw, state["peak_kw"]) if same_month else peak_kw,
-                  "last_increase": last_increase, "pending": pending})
+        updated = {"month": month, "at": at.isoformat(),
+                   "peak_kw": max(peak_kw, state["peak_kw"]) if same_month else peak_kw,
+                   "last_increase": last_increase}
+        if notice:
+            self.app.notifications.enqueue(key, notice, states={"measured_peak": updated})
+        else:
+            store.put("measured_peak", updated)
 
     def sample(self) -> None:
         app = self.app
@@ -71,17 +80,7 @@ class MeasuredPeaks:
         if valid and isinstance(value, (float, int)):
             self.observe(reading.received_at, float(value))
 
-    async def deliver(self) -> None:
-        state = self.app.store.get("measured_peak", {})
-        for key, body in list(state.get("pending", {}).items()):
-            if await self.app.notifications.inform(key, body):
-                # Reads can arrive while mobile delivery awaits I/O.
-                current = self.app.store.get("measured_peak", {})
-                current.get("pending", {}).pop(key, None)
-                self.app.store.put("measured_peak", current)
-
     async def loop(self) -> None:
         while True:
             self.sample()
-            await self.deliver()
             await asyncio.sleep(1)

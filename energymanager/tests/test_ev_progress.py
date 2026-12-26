@@ -408,9 +408,9 @@ def test_synthetic_ford_return_and_persisted_post_trip_recover_without_a_new_sam
     assert repeat.ev_progress["baseline_revision"] == 1
     assert repeat.ev_progress["credited_kwh"] == 0
     assert not store.get("ev_feedback").get("incident")
-    notices = store.get("ev_feedback").get("notices", {})
-    assert not any(key.startswith("ev-feedback:") for key in notices)
-    assert len(notices) == int(upgrade)
+    notices = store.get("notification_queue", {})
+    assert not store.get("ev_feedback").get("notices")
+    assert [body["kind"] for body in notices.values()] == (["ev_feedback_recovered"] if upgrade else [])
     store.close()
 
 

@@ -47,7 +47,7 @@ def test_three_points_then_fifteen_minutes_survives_pauses_polls_and_restart(tmp
     issue_id = warned.ev_progress["feedback_incident"]["id"]
     for t in (crossing + 901, crossing + 3600):
         assert update(progress, t, 101.56).ev_progress["feedback_incident"]["id"] == issue_id
-    assert len(progress.feedback.state["notices"]) == 1
+    assert list(progress.feedback.notifications.pending) == ["ev-feedback:" + issue_id]
     store.close()
 
 
@@ -148,7 +148,7 @@ def test_same_value_after_outage_never_suspends_or_reanchors_measured_charging(t
     assert back.ev_state_known and back.ev_kwh == pytest.approx(initial + .18)
     assert back.ev_progress["baseline_revision"] == 0
     assert progress_warning(back, back.at, ()) is None
-    assert not any(key.startswith("ev-feedback:") for key in progress.feedback.state["notices"])
+    assert [v["kind"] for v in progress.feedback.notifications.pending.values()] == ["ev_feedback_recovered"]
     assert update(progress, 15, 100.2, soc=initial).ev_kwh == back.ev_kwh
     store.close()
 
@@ -198,14 +198,15 @@ def test_upgrade_discards_override_and_pending_notices_but_keeps_automatic_ledge
     old = store.get("ev_feedback")
     old.update(manual={"enabled": True, "reference_kwh": 2}, automatic_reference_suspended=True,
                refresh={"id": "obsolete"}, counter={"source": "sensor.synthetic_eto", "kwh": 100.1})
-    old["notices"]["ev-manual-refresh:obsolete"] = {"message": "Enter Manual SoC"}
+    old["notices"] = {"ev-manual-refresh:obsolete": {"message": "Enter Manual SoC"}}
     store.put("ev_feedback", old)
     progress = EVProgress(store)
     restored = update(progress, 10, 100.2)
     assert restored.ev_state_known and restored.ev_kwh == pytest.approx(sample().ev_kwh + .18)
     assert "manual" not in restored.ev_progress
     assert not {"manual", "refresh", "automatic_reference_suspended"} & store.get("ev_feedback").keys()
-    assert not any("manual" in key for key in store.get("ev_feedback")["notices"])
+    assert "notices" not in store.get("ev_feedback")
+    assert not any("manual" in key for key in progress.feedback.notifications.pending)
     store.close()
 
 
@@ -221,19 +222,19 @@ async def test_feedback_alert_recovery_notifications_are_durable_and_deduplicate
             calls.append((domain, service, data))
     app = Application(store, snapshot=tiny(), demo=False)
     app.notifications = Notifications(store, FakePhone(), NotificationTarget("notify.synthetic_phone", "action"))
-    await app.notify_ev_feedback()
-    await app.notify_ev_feedback()
+    await app.notifications.send_pending(app)
+    await app.notifications.send_pending(app)
     assert len(calls) == 1
     assert "paused" not in calls[0][2]["message"]
     for t in (906, 1000, 5000):
         evidence = update(app.ev_progress, t, 101.66)
         assert evidence.ev_state_known and evidence.ev_kwh == pytest.approx(22.932 + 1.66 * C.ev_efficiency)
-        await app.notify_ev_feedback()
+        await app.notifications.send_pending(app)
     assert len(calls) == 1
     recovered = update(app.ev_progress, 5005, 101.66, soc=7)
     assert recovered.ev_kwh == 7 and not recovered.ev_progress["feedback_incident"]
-    await app.notify_ev_feedback()
-    await app.notify_ev_feedback()
+    await app.notifications.send_pending(app)
+    await app.notifications.send_pending(app)
     assert len(calls) == 2 and "restored" in calls[-1][2]["message"]
     store.close()
 

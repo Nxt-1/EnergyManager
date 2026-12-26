@@ -163,10 +163,10 @@ class HardwareControl:
             except (OSError, sqlite3.Error, StorageUnavailable) as exc:
                 persistence_error = exc
             async with self.lock:
-                self.error = None
                 try:
                     if was_enabled and isinstance(actuator, GuardedActuator):
-                        await actuator.stop(app.revision, at=app.now())
+                        self.error = None
+                        await actuator.stop(app.revision)
                     if persistence_error:
                         raise RuntimeError("Hardware control is off; its saved state could not be updated")
                 except RuntimeError as exc:

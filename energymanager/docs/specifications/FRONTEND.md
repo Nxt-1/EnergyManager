@@ -101,7 +101,9 @@ The measured monthly peak is a step series from its mapped source, including zer
 
 ## Notifications
 
-Apply ordinary notification configuration on restart. The optional HA destination supports notify entities or phone-specific actions. Deduplicate per notice and destination. Failed delivery remains retryable under its owner policy. Without a destination retain local evidence and mark phone delivery unconfigured. HA service acceptance is distinct from physical receipt.
+Apply notification configuration on restart. The optional HA destination supports notify entities or phone-specific actions. All EnergyManager phone alerts enter the [persistent queue](PERSISTENCE.md#incident-continuity). Attempt delivery immediately in a background task and revisit failed alerts every five seconds independently of planning and control. Without a destination retain local evidence and mark phone delivery unconfigured. Count only HA service acceptance as handoff. Receipt on the phone remains unknown.
+
+Recheck actionable alerts against the current incident, calendar issue or verified choice. Withdraw superseded, dismissed and expired requests. Replace unsent EV feedback and planning warnings with their recovery messages. For a lost HA connection report the local loss and restoration times and duration on recovery. If the warning is still queued, send only the summary. Preserve measured peak episodes even across month boundaries. Google Calendar schedules its own event reminders.
 
 For a [proven conflict](PLANNING.md#conflicts-and-pending-decisions) notify the configured phone and expose the same evidence in the application. Identify the affected requests, deadlines and incompatible conditions. Show verified alternatives, each change, completion or residual shortfall, forecast cost and applicable quarter limits. Keep pending choices current. Show time remaining to act where known, consequences of waiting and any changed or withdrawn options. State when no verified option is available. Label an unresolved search separately. A phone notice, opening a review or dismissing it cannot change authority.
 

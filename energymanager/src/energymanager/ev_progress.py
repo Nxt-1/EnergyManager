@@ -9,6 +9,7 @@ from typing import Any
 from .domain import Capabilities, Goal, Observation, Policy, instant
 from .ev_feedback import EVFeedback
 from .live_inputs import Reading
+from .notifications import Notifications
 from .store import Store
 
 
@@ -28,9 +29,9 @@ def meter_lag_kwh(o: Observation, at: datetime, c: Capabilities, policy: Policy)
 class EVProgress:
     """Credit measured increments once, independently of plan and requirement IDs."""
 
-    def __init__(self, store: Store) -> None:
+    def __init__(self, store: Store, notifications: Notifications | None = None) -> None:
         self.store = store
-        self.feedback = EVFeedback(store)
+        self.feedback = EVFeedback(store, notifications or Notifications(store))
         self.state: dict[str, Any] = store.get("ev_progress", {})
 
     def update(self, observation: Observation, counter: Reading | None, source: str,

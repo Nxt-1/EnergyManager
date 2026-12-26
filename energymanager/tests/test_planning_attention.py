@@ -38,6 +38,8 @@ async def test_rejected_plan_retries_once_then_escalates_without_inventing_permi
     app.requested.clear()
     await app.reject_plan({"id": "candidate-two"}, errors)
     assert not app.requested.is_set()
+    assert not phone.calls and len(app.notifications.pending) == 1
+    await app.notifications.send_pending(app)
     issue = app.state()["issues"][0]
     assert issue["state"] == "attention_required" and issue["notification"] == "delivered"
     assert len(phone.calls) == 1
@@ -46,6 +48,7 @@ async def test_rejected_plan_retries_once_then_escalates_without_inventing_permi
     assert "Decisions needing attention" not in notice and "No higher peak" in notice
     app.revision += 1  # Ordinary measurement progress must not reset the retry budget.
     await app.reject_plan({"id": "candidate-three"}, ["Unapproved EV peak SYNTHETIC changed quarter"])
+    await app.notifications.send_pending(app)
     assert len(phone.calls) == 1  # Changing solver IDs/quarters do not spam this incident.
     assert not app.requested.is_set()
     assert app.state()["issues"][0]["attempts"] == 3
@@ -69,15 +72,18 @@ async def test_failed_phone_delivery_remains_retryable_and_local_only_is_honest(
     assert not app.state()["issues"]
     await app.reject_plan({"id": "first"}, ["SYNTHETIC validation failure"])
     await app.planning_retry_failed("SYNTHETIC retry inputs unavailable")
+    await app.notifications.send_pending(app)
     assert app.state()["issues"][0]["notification"] == "retrying"
     phone.fail = False
-    await app.reject_plan({"id": "later"}, ["SYNTHETIC validation failure"])
+    await app.notifications.send_pending(app)
+    assert app.state()["issues"][0]["attempts"] == 2
     assert app.state()["issues"][0]["notification"] == "delivered"
     assert len(phone.calls) == 1
     app.resolve_planning_issue("recovered")
     app.notifications = Notifications(store)
     for identity in ("local-first", "local-retry"):
         await app.reject_plan({"id": identity}, ["SYNTHETIC local-only failure"])
+    await app.notifications.send_pending(app)
     assert app.state()["issues"][0]["notification"] == "local_only"
     store.close()
 
@@ -92,6 +98,7 @@ async def test_real_permission_proposals_get_materially_deduplicated_phone_notic
         offer = dict(id=str(limit), members=["ev", "appliance/run"], state="review", limit_kw=limit,
                      expiry=app.snapshot.intervals[-1].end.isoformat(), caps=[[app.now().isoformat(), 1.125]])
         await app.publish_choices(app.snapshot,dict(proposal=offer,id=str(limit)))
+        await app.notifications.send_pending(app)
     assert len(phone.calls) == 2
     notice = phone.calls[0][2]["message"]
     assert "6100 W for EV and dishwasher" in notice and "4500 W" in notice

@@ -897,7 +897,27 @@ class TripCalendar:
             self.app.store.put("goals", updated)
             self.app.changed("drive_projection_changed", ev=True)
 
-    async def deliver_notices(self) -> None:
+    def notice_active(self, key: str) -> bool:
+        notice = self.trips.state["notices"].get(key)
+        if not notice or notice.get("dismissed"):
+            return False
+        identity = notice["trip"]
+        route = self.data["resolved"].get(identity, {})
+        return bool(
+            notice["kind"] == "match_changed"
+            or notice["kind"] == "calendar_setup"
+            and self.sync
+            and self.sync.status == "push_unavailable_reconciling"
+            or notice["kind"] == "reauthorization"
+            and self.sync
+            and self.sync.status == "reauthorization_required"
+            or notice["kind"] == "invalid_endpoints"
+            and (route.get("error") or self.sync and identity in self.sync.state["blocked"])
+            or notice["kind"] == "duration"
+            and route.get("warning")
+        )
+
+    def queue_notices(self) -> None:
         messages = {
             "duration": "A drive's calculated travel time exceeds its allotted duration by more than 10 minutes.",
             "invalid_endpoints": "A drive needs correction. Open the EV trip calendar; last valid planning data is retained.",
@@ -906,12 +926,10 @@ class TripCalendar:
             "calendar_setup": "Google Calendar push setup was rejected. Check the webhook URL and reverse proxy; periodic synchronization continues.",
         }
         for key, notice in self.trips.state["notices"].items():
-            if not notice["delivered"]:
-                if await self.app.notifications.inform(
-                    "drive:" + key, {"kind": notice["kind"], "message": messages[notice["kind"]]}
-                ):
-                    notice["delivered"] = True
-                    self.trips.save()
+            if not notice["delivered"] and self.notice_active(key):
+                self.app.notifications.enqueue("drive:" + key, {
+                    "kind": notice["kind"], "message": messages[notice["kind"]]
+                })
 
     async def loop(self) -> None:
         while True:
@@ -967,7 +985,7 @@ class TripCalendar:
                     )
                 ):
                     self.wake.set()
-                await self.deliver_notices()
+                self.queue_notices()
 
     def match_status(self, match: dict[str, Any], goal_ids: set[str]) -> dict[str, Any]:
         result = match.copy()
@@ -997,27 +1015,8 @@ class TripCalendar:
 
     def status(self) -> dict[str, Any]:
         goal_ids = {goal.id for goal in self.app.goals}
-        notices = []
-        for key, notice in self.trips.state["notices"].items():
-            identity = notice["trip"]
-            route = self.data["resolved"].get(identity, {})
-            if notice.get("dismissed"):
-                continue
-            active = (
-                notice["kind"] == "match_changed"
-                or notice["kind"] == "calendar_setup"
-                and self.sync
-                and self.sync.status == "push_unavailable_reconciling"
-                or notice["kind"] == "reauthorization"
-                and self.sync
-                and self.sync.status == "reauthorization_required"
-                or notice["kind"] == "invalid_endpoints"
-                and (route.get("error") or self.sync and identity in self.sync.state["blocked"])
-                or notice["kind"] == "duration"
-                and route.get("warning")
-            )
-            if active:
-                notices.append({"key": key, **notice})
+        notices = [{"key": key, **notice} for key, notice in self.trips.state["notices"].items()
+                   if self.notice_active(key)]
         pending = self.trips.state["pending"]
         export_failures = self.sync.failed_exports if self.sync else {}
         blocked = self.sync.state["blocked"] if self.sync else {}

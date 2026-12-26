@@ -32,7 +32,7 @@ class EVFaults:
         self.pending_save = False
         self.tasks: list[asyncio.Task[None]] = []
         self.sample_changed = asyncio.Event()
-        self.next_notification: datetime | None = None
+        self.notice_queued = False
         actuator = application.actuator
         if not isinstance(actuator, GuardedActuator):
             raise ValueError("EV recovery requires the guarded actuator")
@@ -73,7 +73,7 @@ class EVFaults:
                         "resolved_at": None,
                         "notification": "pending", "command": json_data(command),
                         "observation": json_data(observation)}
-        self.next_notification = None
+        self.notice_queued = False
         self.save()
         self.exclude_from_plan()
 
@@ -108,39 +108,21 @@ class EVFaults:
 
     async def step(self) -> None:
         if not self.actuator.ev_enabled:
+            self.notice_queued = False
             return
-        self.check_disabled_stop()
         incident = self.current
-        if not incident or incident["status"] in CLOSED:
+        if (not incident or incident["status"] != "unresolved"
+                or incident.get("notification") == "delivered" or self.notice_queued):
             return
-        at = self.app.now()
-        if incident["status"] == "unresolved" and (self.next_notification is None or at >= self.next_notification):
-            self.next_notification = at + timedelta(seconds=60)
-            detected = instant(incident["detected_at"]).astimezone(ZoneInfo(self.app.policy.timezone))
-            message = (f"EV charging stopped. Fault detected {detected:%d %b %H:%M:%S}. {incident['reason'].rstrip('.')}. "
-                       "Open the EV tab for the five-minute report.")
-            delivered = await self.app.notifications.inform("ev-delivery:" + incident["id"],
-                {"kind": "ev_delivery_fault", "message": message, "incident_id": incident["id"]})
-            notification = ("delivered" if delivered else "retrying") if self.app.notifications.target else "phone not configured"
-            if incident["notification"] != notification:
-                incident["notification"] = notification
-                self.save()
-
-    def check_disabled_stop(self) -> None:
-        control, charger = self.actuator.goe_control, self.actuator.charger
-        if control is None or charger is None or control.disabled_stop_at is None or self.actuator.enabled:
-            return
-        at, sent = self.app.now(), control.disabled_stop_at
-        # This watchdog verifies physical cessation. It never retires a
-        # submitted stop or supplies restart credit to the sequencer.
-        if (charger.device_at is not None and charger.device_at > sent and self.app.observation.at > sent
-                and control.measured_stop(at, self.app.observation)):
-            control.disabled_stop_at = None
-        elif (at - sent).total_seconds() >= 30:
-            control.disabled_stop_at = None
-            command = Command(self.app.revision, None, at, 0, 0, self.app.observation.ev_phases, 0, 0,
-                              "Hardware control disabled")
-            control.fault(command, self.app.observation, "EV stop after disabling hardware could not be verified")
+        detected = instant(incident["detected_at"]).astimezone(ZoneInfo(self.app.policy.timezone))
+        message = (f"EV charging fault detected {detected:%d %b %H:%M:%S}. {incident['reason'].rstrip('.')}. "
+                   "Open the EV tab for the five-minute report.")
+        self.app.notifications.enqueue("ev-delivery:" + incident["id"],
+            {"kind": "ev_delivery_fault", "message": message, "incident_id": incident["id"]})
+        self.notice_queued = True
+        if incident["notification"] == "pending":
+            incident["notification"] = "retrying"
+            self.save()
 
     def acknowledge(self, identity: str) -> None:
         if not self.current or self.current["id"] != identity or self.current["status"] != "unresolved":
@@ -159,6 +141,8 @@ class EVFaults:
         previous = self.current
         self.current = {**previous, "status": "acknowledged", "resolved_at": self.app.now().isoformat(),
                         "reason": "Acknowledged by user; normal planning and input guards still apply"}
+        if self.current.get("notification") in ("pending", "retrying"):
+            self.current["notification"] = "withdrawn"
         try:
             self.save()
         except StorageUnavailable:

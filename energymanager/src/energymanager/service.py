@@ -83,7 +83,8 @@ class Application:
         self.dispatch_tasks: dict[str, asyncio.Task[None]] = {}
         self.dispatch_pending: dict[str, tuple[Command, Observation]] = {}
         self.dispatch_active: dict[str, tuple[Command, Observation]] = {}
-        self.feedback_notifications: asyncio.Task[None] | None = None
+        self.notification_task: asyncio.Task[None] | None = None
+        self.ha_lost_at: str | None = store.get("ha_lost_at")
         self.policy = policy or Policy()
         self.revision = int(store.get("revision", 1))
         saved_goals = store.get("goals")
@@ -94,7 +95,8 @@ class Application:
         if saved_goals is None:
             self.goals = tuple(g for g in self.snapshot.goals if g.kind != "daily")
         self.observation = self.snapshot.observation
-        self.ev_progress = EVProgress(store)
+        self.notifications = Notifications(store)
+        self.ev_progress = EVProgress(store, self.notifications)
         self.required_work_reference: dict[str, Any] | None = store.get("ev_required_work")
         self.demo_season = "winter" if "winter" in self.snapshot.forecast_id else "mixed"
         self.demo_plant = DemoPlant(self.snapshot)
@@ -145,7 +147,6 @@ class Application:
         self.control_replan_key: tuple[str | None, str] | None = None
         self.replanning = ReplanningEvidence()
         self.run_correction: tuple[tuple[str, str], ReplanningEvidence] | None = None
-        self.notifications = Notifications(store)
         self.measured_peaks = MeasuredPeaks(self)
         self.hardware: HardwareControl | None = None
         self.configuration_error: str | None = None
@@ -180,7 +181,6 @@ class Application:
         if self.hardware:
             self.hardware.start()
         self.control_task = asyncio.create_task(self.control_loop())
-        self.feedback_notifications = asyncio.create_task(self.feedback_notification_loop())
         self.planning = asyncio.create_task(self.planning_loop())
         if isinstance(self.ha, HomeAssistantAdapter):
             await self.ha.__aenter__()
@@ -201,6 +201,11 @@ class Application:
             self.ev_faults.start()
         self.appliance_profiles.start()
         self.measured_peaks.start()
+        if not self.configuration_error:
+            issue = self.store.get("planning_issue")
+            if issue and issue.get("notification") == "retrying":
+                self.queue_planning_notice(issue)
+            self.notification_task = asyncio.create_task(self.notifications.run(self))
 
     async def close(self) -> None:
         self.shutdown = True
@@ -231,7 +236,7 @@ class Application:
             self.ess_history.record(replace(self.current_command, at=at), {}, False, 0)
         if isinstance(self.actuator, GuardedActuator) and self.actuator.enabled and self.live_ha:
             try:
-                await self.actuator.stop(self.revision, at=at)
+                await self.actuator.stop(self.revision)
             except (OSError, RuntimeError) as exc:
                 self.store.event("shutdown_dispatch_error", {"reason": str(exc)})
         else:
@@ -240,11 +245,11 @@ class Application:
                         self.policy.billing_floor_kw, "Application shutdown"),
                 self.revision, self.observation,
             )
-        for task in (self.planning, self.feedback_notifications, *self.protective_tasks):
+        for task in (self.planning, self.notification_task, *self.protective_tasks):
             if task:
                 task.cancel()
         await asyncio.gather(
-            *(t for t in (self.planning, self.feedback_notifications, *self.protective_tasks) if t),
+            *(t for t in (self.planning, self.notification_task, *self.protective_tasks) if t),
             return_exceptions=True,
         )
         if self.forecast:
@@ -509,7 +514,7 @@ class Application:
                 self.actuator.ess_ack = None
                 self.actuator.ess_sent_at = self.actuator.ev_sent_at = None
                 if self.actuator.goe_control:
-                    self.actuator.goe_control.lose_evidence()
+                    self.actuator.goe_control.interrupt_observation()
                 if self.actuator.charger:
                     self.actuator.charger.update({}, received_at, {})
         if entities.intersection(self.ha.entities.get(key, "") for key in
@@ -526,6 +531,32 @@ class Application:
         if entities.intersection(self.ha.entities.values()) or not self.ha.subscription.ready:
             self.control_inputs_pending = True
             self.control_changed.set()
+        subscription = self.ha.subscription
+        if ((subscription.disconnected and not self.ha_lost_at)
+                or (subscription.ready and self.ha_lost_at)):
+            try:
+                self.connection_notice(subscription.ready, received_at)
+            except (StorageUnavailable, sqlite3.Error) as exc:
+                self.error = f"Connection notice could not be saved: {exc}"
+
+    def connection_notice(self, restored: bool, at: datetime) -> None:
+        zone = ZoneInfo(self.policy.timezone)
+        origin = self.ha_lost_at or at.isoformat()
+        start = instant(origin)
+        if restored:
+            duration = max(0, round((at - start).total_seconds()))
+            message = (f"Home Assistant connection lost at {start.astimezone(zone):%d %b %H:%M:%S} "
+                       f"and restored at {at.astimezone(zone):%d %b %H:%M:%S}. Duration {duration} s.")
+            kind = "ha_connection_restored"
+        else:
+            message = (f"Home Assistant connection lost at {start.astimezone(zone):%d %b %H:%M:%S}. "
+                       "Check Home Assistant and the EnergyManager connection.")
+            kind = "ha_connection_lost"
+        lost_at = None if restored else origin
+        self.notifications.enqueue("ha-connection:" + origin, {"kind": kind, "message": message},
+                                   states={"ha_lost_at": lost_at})
+        self.ha_lost_at = lost_at
+        self.store.event(kind, {"at": at, "lost_at": origin})
 
     def refresh_live_observation(self, at: datetime) -> None:
         assert self.ha
@@ -1186,11 +1217,17 @@ class Application:
         return True
 
     def resolve_planning_issue(self, decision_id: str) -> None:
-        if self.planning_failure or self.store.get("planning_issue"):
+        issue = self.store.get("planning_issue")
+        if self.planning_failure or issue:
             self.planning_failure = None
-            self.store.put("planning_failure", None)
+            cleared = {"planning_failure": None, "planning_issue": None}
+            if issue and issue.get("notification") == "retrying":
+                self.notifications.enqueue("planning:" + issue["id"], {
+                    "kind": "planning_recovered", "message": "Planning recovered. A new schedule is available."
+                }, states=cleared)
+            else:
+                self.store.put_states(cleared)
             self.store.event("planning_recovered", {"decision_id": decision_id, "at": self.now()})
-            self.store.put("planning_issue", None)
 
     async def planning_retry_failed(self, reason: str) -> None:
         """An input/worker failure must not leave the promised retry waiting silently."""
@@ -1212,17 +1249,21 @@ class Application:
                  "text": ("Retrying the plan update." if attempts == 1 else
                           "The retry failed. No higher peak was approved."),
                  "notification": previous.get("notification", "waiting_for_retry")}
-        self.store.put("planning_issue", issue)
+        if attempts > 1 and issue["notification"] not in ("delivered", "local_only"):
+            issue["notification"] = "retrying"
+            self.queue_planning_notice(issue)
+        else:
+            self.store.put("planning_issue", issue)
         self.store.event("planning_rejected", issue)
         if attempts == 1:
             self.request_plan("planning_retry")
-        else:
-            delivered = await self.notifications.inform(f"planning:{issue['id']}", {
-                "kind": "planning_rejected",
-                "message": ("Plan update failed after an automatic retry. No higher peak was approved. "
-                            "Open Diagnostics for details.")})
-            issue["notification"] = ("delivered" if self.notifications.target else "local_only") if delivered else "retrying"
-            self.store.put("planning_issue", issue)
+
+    def queue_planning_notice(self, issue: dict[str, Any]) -> None:
+        self.notifications.enqueue("planning:" + issue["id"], {
+            "kind": "planning_rejected",
+            "message": ("Plan update failed after an automatic retry. No higher peak was approved. "
+                        "Open Diagnostics for details.")
+        }, states={"planning_issue": issue})
 
     async def notify_permission_issues(self)->None:
         for item in self.current_choices(self.now()):
@@ -1230,7 +1271,7 @@ class Application:
                 title = item["title"]
                 if not title.endswith((".", "?")):
                     title += "."
-                await self.notifications.inform("decision:" + item["question"], {
+                self.notifications.enqueue("decision:" + item["question"], {
                     "kind": item["kind"], "message": f"{title} {item['text']} Open Diagnostics to review."
                 })
 
@@ -1291,7 +1332,7 @@ class Application:
             self.store.put("v6.pending", None)
         self.control_changed.set()
         if conflict and not rows and self.pending_decision["basis"] == self.decision_basis():
-            await self.notifications.inform("conflict:" + str(s.revision), {
+            self.notifications.enqueue("conflict:" + str(s.revision), {
                 "kind": "conflict",
                 "message": "These deadlines can’t all be met. No alternative is available. Check the remaining deadlines.",
             })
@@ -1454,7 +1495,7 @@ class Application:
                         if control and control.next_wake(command.at) != wake:
                             self.control_changed.set()
                 except (OSError, RuntimeError, ValueError) as exc:
-                    self.error = f"{scope.upper()} actuator unavailable: {type(exc).__name__}: {exc}"
+                    actuator.errors[scope] = f"{scope.upper()} actuator unavailable: {type(exc).__name__}: {exc}"
                     self.store.event("actuator_error", {"scope": scope, "reason": str(exc),
                                                         "generation": command.generation})
         finally:
@@ -1984,17 +2025,11 @@ class Application:
         self.archive_finished_goals(self.now(), observed=observation)
         self.trips.project()
 
-    async def notify_ev_feedback(self) -> None:
-        feedback = self.ev_progress.feedback
-        for key, body in tuple(feedback.state.get("notices", {}).items()):
-            if await self.notifications.inform(key, body):
-                feedback.state["notices"].pop(key, None)
-                feedback.save()
-
-    async def feedback_notification_loop(self) -> None:
-        while not self.shutdown:
-            await self.notify_ev_feedback()
-            await asyncio.sleep(5)
+    def live_error(self) -> str | None:
+        messages = [self.error, self.store.archive_error]
+        if isinstance(self.actuator, GuardedActuator):
+            messages.extend(self.actuator.errors.values())
+        return " | ".join(filter(None, messages)) or None
 
     def state(self) -> dict[str, Any]:
         now = self.now()
@@ -2035,7 +2070,7 @@ class Application:
             "planning_activity": json_data(activity),
             "planning_failure": self.planning_failure,
             "plan_accepted_at": self.plan_accepted_at,
-            "error": self.error or self.store.archive_error,
+            "error": self.live_error(),
             "revision": self.revision,
             "now": now.isoformat(),
             "demo": self.demo,

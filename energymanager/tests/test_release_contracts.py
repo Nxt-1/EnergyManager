@@ -10,6 +10,7 @@ from energymanager.domain import daily_goals
 from zoneinfo import ZoneInfo
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.adapters import HomeAssistantAdapter
+from energymanager.service import Application
 from energymanager.store import Store
 from test_first_slice import tiny
 
@@ -27,10 +28,16 @@ async def test_overlapping_alerts_keep_each_receipt_and_failed_delivery_can_retr
     store = Store(tmp_path / "synthetic.sqlite")
     notices = Notifications(store, Phone(), NotificationTarget("notify.synthetic", "action"))
     body = {"kind": "peak_precharge", "peak_kw": 3.1, "avoided_peak_kw": 5.0, "day": "2026-10-23"}
-    assert all(await asyncio.gather(*(notices.inform(k, body) for k in ("ev", "peak", "ev"))))
+    app = Application(store, snapshot=tiny())
+    for key in ("ev", "peak", "ev"):
+        notices.enqueue(key, body)
+    await asyncio.gather(notices.send_pending(app), notices.send_pending(app))
     assert len(calls) == 2 and set(store.get("notices")) == {"ev", "peak"}
-    assert not await notices.inform("other", body)
-    assert await notices.inform("other", body)
+    notices.enqueue("other", body)
+    await notices.send_pending(app)
+    assert list(notices.pending) == ["other"]
+    await notices.send_pending(app)
+    assert not notices.pending
     assert len(calls) == 4
     store.close()
 
@@ -50,10 +57,13 @@ async def test_peak_notice_is_deduplicated_through_real_local_ha_notify_action(t
         await ha.__aenter__()
         notices = Notifications(store, ha, NotificationTarget("notify.mobile_app_phone", "action"))
         body = {"kind": "peak_precharge", "peak_kw": 3.1, "avoided_peak_kw": 5.0, "day": "2026-10-23"}
-        await notices.inform("peak-precharge", body)
-        await notices.inform("peak-precharge", {**body, "peak_kw": 3.104, "forecast_id": "new-issue"})
+        app = Application(store, snapshot=tiny())
+        for notice in (body, {**body, "peak_kw": 3.104, "forecast_id": "new-issue"}):
+            notices.enqueue("peak-precharge", notice)
+            await notices.send_pending(app)
         assert len(delivered) == 1
-        await notices.inform("peak-precharge", {**body, "peak_kw": 3.5})
+        notices.enqueue("peak-precharge", {**body, "peak_kw": 3.5})
+        await notices.send_pending(app)
         assert len(delivered) == 2
         assert delivered[0]["message"].startswith("Battery charging")
         await ha.__aexit__()

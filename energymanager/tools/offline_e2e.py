@@ -24,7 +24,7 @@ from energymanager.domain import Snapshot
 from energymanager.hardware import HardwareControl
 from energymanager.publication import check_execution_context
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
-from energymanager.notifications import Notifications, NotificationTarget
+from energymanager.notifications import NotificationTarget
 from energymanager.store import Store
 from energymanager.load_forecast import LoadSample
 from energymanager.bosch import FIELDS
@@ -466,23 +466,24 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 ess_calls = [call for call in calls if call.get("entity_id") == "number.ess_setpoint"]
                 assert ess_calls and ess_calls[0]["value"] != initial_setpoint_w
                 assert values["ess_setpoint"] == (ess_calls[-1]["value"], "W")
+                before_disable = len(calls)
                 response = await client.post("/api/control", json={"enabled": False}, headers=headers)
                 assert response.status == 200
                 assert not application.actuator.enabled
                 assert calls[-2]["entity_id"] == "select.force" and calls[-2]["option"] == "1"
                 assert calls[-1]["entity_id"] == "number.ess_setpoint" and calls[-1]["value"] == 0
-                stop_deadline = monotonic() + 20
-                while application.actuator.goe_control.disabled_stop_at is not None and monotonic() < stop_deadline:
-                    await asyncio.sleep(.05)
-                assert application.actuator.goe_control.disabled_stop_at is None
+                assert len(calls) == before_disable + 2
+                assert "force" not in application.actuator.goe_control.pending
                 assert application.ev_faults.current is None
                 # Observe a completed tick after switching; zero samples must not imply zero latency.
                 async with asyncio.timeout(10):
                     while len(application.response_seconds) == baseline_ticks:
                         await asyncio.sleep(0.05)
-                application.notifications = Notifications(store, application.ha,
-                    NotificationTarget("notify.mobile_app_verification_phone", "action"))
-                await application.notifications.inform("verification-only", {"message": "SYNTHETIC local test only"})
+                application.notifications.target = NotificationTarget("notify.mobile_app_verification_phone", "action")
+                application.notifications.enqueue("verification-only", {"message": "SYNTHETIC local test only"})
+                async with asyncio.timeout(5):
+                    while "verification-only" in application.notifications.pending:
+                        await asyncio.sleep(.01)
                 assert calls[-1]["domain"] == "notify"
                 assert application.store.decisions()[0]["disposition"] == "accepted"
                 decision = store.decision(application.accepted["id"])

@@ -140,20 +140,24 @@ async def test_fault_notifies_once_with_retryable_delivery(tmp_path):
     assert app.planning_activity["reason"] == "ev_fault"
     ha.fail_notify = True
     await manager.step()
+    await app.notifications.send_pending(app)
     assert manager.current["notification"] == "retrying"
     await manager.step()
     assert len([call for call in ha.calls if call[0] == "notify"]) == 1
     ha.fail_notify = False
-    advance(app, clock, 60)
-    await manager.step()
+    await app.notifications.send_pending(app)  # No new incident or owner retry required.
     assert manager.current["notification"] == "delivered"
     advance(app, clock, 60)
     await manager.step()
+    await app.notifications.send_pending(app)
     assert len([call for call in ha.calls if call[0] == "notify"]) == 2
     assert not any(call[0] == "button" for call in ha.calls)
     message = [call[2]["message"] for call in ha.calls if call[0] == "notify"][-1]
     assert "13:02:01" in message and "CET" not in message and manager.current["id"] not in message
     assert "Open the EV tab" in message and "five-minute report" in message
+    restored = app.ev_faults = EVFaults(app)
+    await restored.step()
+    assert not app.notifications.pending and restored.current["notification"] == "delivered"
     app.store.close()
 
 
@@ -175,15 +179,21 @@ async def test_acknowledge_requires_current_incident_and_does_not_hide_new_fault
     app, ha, manager, clock = installation(tmp_path)
     await detect(app, clock)
     await manager.step()
+    assert list(app.notifications.pending) == ["ev-delivery:" + manager.current["id"]]
     with pytest.raises(ValueError):
         manager.acknowledge("obsolete")
     original = manager.current["id"]
     manager.acknowledge(original)
     assert manager.current["status"] == "acknowledged" and not app.actuator.delivery_fault
+    assert manager.current["notification"] == "withdrawn"
     await asyncio.gather(*app.protective_tasks)
     await detect(app, clock)
     await manager.step()
     assert manager.current["status"] == "unresolved" and manager.current["id"] != original
+    await app.notifications.send_pending(app)
+    assert len([c for c in ha.calls if c[0] == "notify"]) == 1
+    assert not app.notifications.pending
+    assert "ev-delivery:" + original not in app.store.get("notices")
     assert not any(call[0] == "button" for call in ha.calls)
     app.store.close()
 

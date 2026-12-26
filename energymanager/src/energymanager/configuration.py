@@ -14,7 +14,7 @@ from .domain import Capabilities, Policy
 from .forecasts import demo_snapshot
 from .service import Application
 from .store import Store
-from .notifications import Notifications, NotificationTarget
+from .notifications import NotificationTarget
 from .connections import HomeAssistantConnection
 from .measurements import MeasurementOptions, installation_configuration
 from .forecast_service import InstallationForecast
@@ -124,7 +124,8 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
                                       if isinstance(entity, str) and ENTITY_ID.fullmatch(entity)}
         if connection.allow_remote and isinstance(store, PostgresStore):
             store.enable_market()
-    application.notifications = Notifications(store, ha, target)
+    application.notifications.client = ha
+    application.notifications.target = target
     actuators = {key: value for key, value in data["actuators"].items()
                  if key in ("force", "phase", "current", "ess_setpoint")}
     application.actuator = GuardedActuator(

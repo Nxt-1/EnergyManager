@@ -29,6 +29,7 @@ ACKNOWLEDGEMENT_TIMEOUT_SECONDS = 30
 STUCK_STOP_TIMEOUT_SECONDS = 30
 PHASE_TIMEOUT_SECONDS = 180
 NON_DELIVERY_TIMEOUT_SECONDS = 90
+STOP_RETRY_SECONDS = 10
 
 
 class GoEReadings:
@@ -183,7 +184,7 @@ class GoEControl:
         self.unhealthy_since: datetime | None = None
         self.stop_sent: datetime | None = None
         self.stopping_since: datetime | None = None
-        self.disabled_stop_at: datetime | None = None
+        self.stop_retry_at: datetime | None = None
         self.observed_phase: int | None = None
         self.last_downward_at: datetime | None = None
         self.stop_observed_at: datetime | None = None
@@ -206,8 +207,10 @@ class GoEControl:
                 if r.confirms(key, value, sent):
                     self.pending.pop(key)
         self.issued_current_a = None
-        self.phase_started = self.waiting_since = self.no_power_since = self.unhealthy_since = self.stop_sent = None
-        self.stopping_since = self.disabled_stop_at = None
+        self.phase_started = self.unhealthy_since = self.stopping_since = None
+        force = self.pending.get("force")
+        if not force or force[0] != 1:
+            self.stop_sent = self.stop_retry_at = None
         self.observed_phase = None
         self.last_downward_at = self.stop_observed_at = None
         self.restart_phase = None
@@ -216,6 +219,11 @@ class GoEControl:
         if "phase" not in self.pending:
             self.selector_requested_at = None
         self.desired = None
+        self.interrupt_observation()
+
+    def interrupt_observation(self) -> None:
+        """Discard elapsed observation time without changing command deadlines."""
+        self.waiting_since = self.no_power_since = self.actuator.charging_since = None
         self.lose_evidence()
 
     def lose_evidence(self) -> None:
@@ -310,7 +318,9 @@ class GoEControl:
         if not a.enabled:
             return activity("disabled", "Automatic EV control off")
         if a.delivery_fault:
-            return activity("fault", "Charging stopped", a.delivery_reason)
+            drawing = (observation.quality == "measured" and observation.ev_power_kw >= .1
+                       and -5 <= (at - observation.at).total_seconds() <= r.maximum_age)
+            return activity("fault", "EV fault, power still flowing" if drawing else "Charging stopped", a.delivery_reason)
         if observation.connected and (error := r.vehicle.fault(at)):
             return activity("fault", "Stopping for vehicle fault", error)
         if issue := r.issue(at):
@@ -405,32 +415,39 @@ class GoEControl:
 
     async def stop(self, command: Command, observation: Observation) -> None:
         self.no_power_since = None
-        pending = self.pending.get("force")
         if self.measured_stop(command.at, observation):
             self.reconcile_force()
             if "force" not in self.pending:
-                self.stop_sent = None
+                self.stop_sent = self.stop_retry_at = None
                 return
-        # A stop must still be attempted when the readbacks themselves are unavailable.
-        if self.stop_sent is None or (command.at - self.stop_sent).total_seconds() >= 10:
-            self.lose_evidence()
-            sent = self.actuator.clock() if self.actuator.clock else command.at
-            # A protective retry must not move the acknowledgement boundary past a delayed response.
-            request = pending if pending and pending[0] == 1 else (1, sent)
-            from .control import StaleDispatch
+        await self.request_stop(command.at)
 
-            try:
-                await self.actuator.write("select", "select_option", "force", "option", "1")
-            except StaleDispatch:
-                if self.actuator.write_dispatched:
-                    self.pending["force"] = request
-                raise
-            except (OSError, RuntimeError):
-                self.pending["force"] = request
-                raise
-            self.stop_sent = sent
-            self.pending["force"] = request
-            self.start_requested_at = None
+    async def request_stop(self, at: datetime) -> None:
+        """One OFF per stop, with a paced retry only after an explicit temporary rejection."""
+        from .adapters import TemporaryServiceRejection
+
+        if self.stop_sent and (self.stop_retry_at is None or at < self.stop_retry_at):
+            return
+        a = self.actuator
+        sent = self.stop_sent or (a.clock() if a.clock else at)
+        previous = self.pending.get("force")
+        self.pending["force"] = 1, sent
+        retry_at = None
+        try:
+            await a.write("select", "select_option", "force", "option", "1")
+        except TemporaryServiceRejection:
+            retry_at = (a.clock() if a.clock else at) + timedelta(seconds=STOP_RETRY_SECONDS)
+            raise
+        finally:
+            # Even a lost response can represent a submitted command. Keep its original deadline.
+            if a.write_dispatched:
+                self.stop_sent, self.stop_retry_at = sent, retry_at
+                self.start_requested_at = None
+                self.lose_evidence()
+            elif previous:
+                self.pending["force"] = previous
+            else:
+                self.pending.pop("force", None)
 
     async def fail(self, command: Command, observation: Observation, reason: str) -> None:
         try:
@@ -475,6 +492,8 @@ class GoEControl:
             assert pending is not None
             if (command.at - pending[1]).total_seconds() >= ACKNOWLEDGEMENT_TIMEOUT_SECONDS:
                 await self.fail(command, observation, f"go-e {key} command was not confirmed within 30 seconds")
+            elif key == "force" and value == 1:
+                await self.request_stop(command.at)
             return False
         if pending is not None and key != "force":
             if r.confirms(key, *pending):
@@ -483,13 +502,14 @@ class GoEControl:
                 if (command.at - pending[1]).total_seconds() >= ACKNOWLEDGEMENT_TIMEOUT_SECONDS:
                     await self.fail(command, observation, f"go-e {key} command was not confirmed within 30 seconds")
                 return False
+        if key == "force" and value == 1:
+            await self.request_stop(command.at)
+            self.status = "Confirming go-e force"
+            return False
         previous_resume, previous_stop = a.resume_after, self.stop_sent
         previous_start, previous_selector = self.start_requested_at, self.selector_requested_at
         sent = a.clock() if a.clock else command.at
         self.pending[key] = value, sent
-        if key == "force" and value == 1:
-            a.resume_after = None
-            self.start_requested_at = None
         if key == "force" and value == 2:
             self.stop_sent = None
             self.start_requested_at = sent
@@ -522,7 +542,7 @@ class GoEControl:
         if self.connection != a.ev_epoch or not observation.connected:
             self.issued_current_a = self.last_downward_at = None
         if self.connection != a.ev_epoch:
-            self.lose_evidence()
+            self.interrupt_observation()
             self.connection = a.ev_epoch
         if a.clock:
             command = replace(command, at=max(command.at, a.clock()))
@@ -537,8 +557,7 @@ class GoEControl:
         if not -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age:
             issue = "EV power read watchdog expired"
         if issue:
-            self.lose_evidence()
-            a.charging_since = None
+            self.interrupt_observation()
             self.status = issue
             await self.stop(command, observation)
             if (command.current_a or command.prepare_phase) and observation.connected:
@@ -553,6 +572,8 @@ class GoEControl:
         # Stop evidence belongs to continuous observations, not a plan/target identity.
         self.reconcile_force()
         pending_force = self.pending.get("force")
+        if self.stop_sent and not pending_force and self.measured_stop(command.at, observation):
+            self.stop_sent = self.stop_retry_at = None
         stopped = not pending_force and r.code("force") == 1 and abs(observation.ev_power_kw) < .1
         fresh_power = -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age
         contiguous = (self.stop_observed_at is not None
@@ -703,7 +724,7 @@ class GoEControl:
             return
         a.resume_after = None
         self.stopping_since = None
-        self.stop_sent = None
+        self.stop_sent = self.stop_retry_at = None
         self.no_power_since = (self.no_power_since or command.at) if observation.ev_power_kw < .1 else None
         waiting = r.waiting()
         if waiting or not r.allowed():

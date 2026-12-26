@@ -28,6 +28,7 @@ class HASubscription:
         self.rows: dict[str, dict[str, Any]] = {}
         self.received: dict[str, datetime] = {}
         self.ready = False
+        self.disconnected = False
         self.epoch = 0
         self.error = "Waiting for HA subscription"
 
@@ -93,6 +94,8 @@ class HASubscription:
                     connection.result()
                 self.error = "HA subscription mapping changed"
             except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                if self.ready and not self.mapping_changed.is_set():
+                    self.disconnected = True
                 self.error = f"HA subscription unavailable ({type(exc).__name__})"
             finally:
                 self.epoch += 1
@@ -127,6 +130,7 @@ class HASubscription:
             at = self.clock()
             self.update(epoch, initial["event"], at)
             self.ready = True
+            self.disconnected = False
             self.error = ""
             changed(set(self.entities), at)
 

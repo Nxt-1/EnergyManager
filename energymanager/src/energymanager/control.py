@@ -558,6 +558,7 @@ class GuardedActuator:
         self.command_plan: str | None = None
         self.lock = asyncio.Lock()
         self.ess_lock = asyncio.Lock()
+        self.errors: dict[str, str] = {}
         self.ess_ack: tuple[int, int] | None = None
         self.ess_sent_at: datetime | None = None
         self.ess_requested_kw = 0.
@@ -593,6 +594,7 @@ class GuardedActuator:
             self.ev_sent_at = self.clock() if self.clock else datetime.now(UTC)
         self.write_dispatched = True
         await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+        self.errors.pop("ev", None)
         if self.on_write:
             self.on_write(
                 {
@@ -611,25 +613,22 @@ class GuardedActuator:
                     or self.dispatch_target_epoch != self.target_epoch)):
             raise StaleDispatch("Control revoked during device write")
 
-    async def stop(self, generation: int, *, at: datetime | None = None) -> None:
-        """Stop EV charging and clear the ESS setpoint after ordinary writes are revoked."""
+    async def stop(self, generation: int) -> None:
+        """Revoke control and issue the final EV and ESS commands independently."""
         epoch = self.ev_epoch
         self.enabled = False
-        if self.goe_control:
-            self.goe_control.reset()
-            self.goe_control.disabled_stop_at = (at or datetime.now(UTC)) if self.ev_enabled else None
+
         async def clear(lock: asyncio.Lock, domain: str, service: str,
                         key: str, value_key: str, value: str | int) -> None:
             async with lock:
                 if key != "ess_setpoint" and (not self.ev_enabled or epoch != self.ev_epoch):
                     return
-                control = self.goe_control if key == "force" else None
-                if control:
-                    sent = self.clock() if self.clock else at or datetime.now(UTC)
-                    control.pending["force"] = 1, sent
-                    control.start_requested_at = None
-                    control.lose_evidence()
+                if key == "force" and self.goe_control:
+                    # The final OFF supersedes even a start that was in flight at revocation.
+                    self.goe_control.pending.pop("force", None)
+                    self.goe_control.reset()
                 await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+                self.errors.pop("ess" if key == "ess_setpoint" else "ev", None)
                 if self.on_write:
                     self.on_write({"generation": generation, "reason": "Hardware control disabled",
                                    "entity_id": self.entities[key], value_key: value})
@@ -640,7 +639,7 @@ class GuardedActuator:
             return_exceptions=True,
         )
         self.ess_ack = None
-        self.target_phase = self.awaiting_phase = None
+        self.charging_since = self.target_phase = self.awaiting_phase = None
         self.zero_since = None
         self.resume_after = None
         errors = [str(result) for result in results if isinstance(result, (OSError, RuntimeError, KeyError))]
@@ -693,6 +692,7 @@ class GuardedActuator:
                 self.ess_requested_kw = max(0., -value / 1000)
             self.ess_ack = None
             await self.client.service("number", "set_value", {"entity_id": entity, "value": value})
+            self.errors.pop("ess", None)
             self.ess_ack = (epoch, value)
             if self.on_write:
                 self.on_write({"generation": generation, "plan_id": command.plan_id, "domain": "number",

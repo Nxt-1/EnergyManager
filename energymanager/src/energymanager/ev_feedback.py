@@ -7,12 +7,13 @@ from typing import Any
 from uuid import uuid4
 
 from .domain import Capabilities, Observation, encode, instant
+from .notifications import Notifications
 from .store import Store
 
 
 class EVFeedback:
-    def __init__(self, store: Store) -> None:
-        self.store = store
+    def __init__(self, store: Store, notifications: Notifications) -> None:
+        self.store, self.notifications = store, notifications
         self.state: dict[str, Any] = store.get("ev_feedback", {})
         self.last_saved = encode(self.state)
         # Older versions could queue requests for a user-entered reference or
@@ -21,6 +22,13 @@ class EVFeedback:
         if obsolete.intersection(self.state):
             for key in obsolete | {"notices"}:
                 self.state.pop(key, None)
+            self.save()
+        elif "notices" in self.state:
+            for key, body in self.state.pop("notices").items():
+                if key.startswith("ev-feedback-recovered:"):
+                    body = dict(body, kind="ev_feedback_recovered")
+                    key = "ev-feedback:" + key.split(":", 1)[1]
+                self.notifications.enqueue(key, body)
             self.save()
 
     def save(self) -> None:
@@ -33,8 +41,10 @@ class EVFeedback:
         previous = self.state.get("vehicle_kwh")
         return value is not None and previous is not None and value != previous
 
-    def notice(self, key: str, message: str) -> None:
-        self.state.setdefault("notices", {}).setdefault(key, {"kind": "ev_feedback", "message": message})
+    def notice(self, identity: str, kind: str, message: str) -> None:
+        self.notifications.enqueue("ev-feedback:" + identity, {"kind": kind, "message": message},
+                                   states={"ev_feedback": self.state})
+        self.last_saved = encode(self.state)
 
     def report(self, cause: str | None, at: datetime, value: float | None, usable: bool) -> None:
         issue = self.state.get("incident")
@@ -44,8 +54,7 @@ class EVFeedback:
             return
         if issue:
             self.state.pop("incident")
-            self.state.get("notices", {}).pop("ev-feedback:" + issue["id"], None)
-            self.notice("ev-feedback-recovered:" + issue["id"], "EV readings restored.")
+            self.notice(issue["id"], "ev_feedback_recovered", "EV readings restored.")
             self.store.event("ev_feedback_recovered", {"id": issue["id"], "reported_kwh": value, "at": at})
         elif cause:
             issue = {"id": uuid4().hex, "cause": cause, "at": at.isoformat()}
@@ -53,7 +62,7 @@ class EVFeedback:
             self.store.event("ev_feedback_problem", issue)
             message = ("Check the vehicle SoC sensor. EnergyManager is using the charging estimate."
                        if usable else "EV progress unavailable. Check the SoC and energy readings on the EV tab.")
-            self.notice("ev-feedback:" + issue["id"], message + " ESS is unaffected.")
+            self.notice(issue["id"], "ev_feedback", message + " ESS is unaffected.")
 
     def update(self, observation: Observation, value: float | None, gain: float, reset: bool,
                c: Capabilities, progress: dict[str, Any]) -> None:

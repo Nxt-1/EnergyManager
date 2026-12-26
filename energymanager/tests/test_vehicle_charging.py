@@ -41,7 +41,10 @@ async def test_vehicle_fault_stops_immediately_persists_evidence_and_never_reboo
     assert any(c[2].get("option") == "1" for c in f.calls)
     assert any(c[2].get("entity_id") == f.actuators["ess_setpoint"] for c in f.calls)
     await manager.step()
+    assert list(app.notifications.pending) == ["ev-delivery:" + manager.current["id"]]
+    await app.notifications.send_pending(app)
     await manager.step()
+    await app.notifications.send_pending(app)
     assert manager.current["status"] == "unresolved"
     assert len([c for c in ha.calls if c[0] == "notify"]) == 1
     assert not any(c[0] == "button" for c in ha.calls)

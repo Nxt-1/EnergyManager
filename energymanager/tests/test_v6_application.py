@@ -328,6 +328,7 @@ async def test_10_16_20_changed_evidence_withdraws_offer(app):
     )
     await app.publish_choices(s, dict(proposal=proposal, id="one"))
     assert app.current_choices(app.now())
+    await app.notifications.send_pending(app)
     app.observation = replace(app.observation, quarter_import_kwh=0.1)
     app.refresh_decisions(app.now())
     assert not app.current_choices(app.now())
@@ -344,6 +345,7 @@ async def test_10_16_20_changed_evidence_withdraws_offer(app):
                               dict(proposal=dict(proposal, id="p2"), id="two"))
     assert app.visible_choices(app.now())[0]["question"] == question
     assert app.visible_choices(app.now())[0]["state"] == "pending"
+    await app.notifications.send_pending(app)
     assert len([e for e in app.store.events() if e["kind"] == "local_notification"]) == 1
     with pytest.raises(ValueError):
         app.approve("p", "granted", 4.5, 1)
@@ -560,20 +562,16 @@ async def test_10_17_phone_change_uses_only_future_verified_option(app, monkeypa
     snapshot = app.build_snapshot()
     monkeypatch.setattr(app, "now", lambda: t)
     app.appliance_runs.saved["run"] = dict(id="flex", phase="queued", revision=1)
-    messages = []
-
-    async def inform(key, body):
-        messages.append((key, body))
-        return True
-
-    monkeypatch.setattr(app.notifications, "inform", inform)
     await app.publish_choices(snapshot, dict(status="conflict", id="pending", options=options))
-    assert messages and app.current_choices(t)
-    messages.clear()
+    assert app.current_choices(t)
+    keys = {"decision:" + row["question"] for row in app.current_choices(t)}
+    assert set(app.notifications.pending) == keys
+    await app.notifications.send_pending(app)
+    assert not app.notifications.pending and set(app.store.get("notices")) == keys
     original = app.observation
     app.observation = replace(original, quarter_import_kwh=original.quarter_import_kwh+.001)
     await app.publish_choices(snapshot, dict(status="conflict", id="pending", options=options))
-    assert not messages and not app.current_choices(t)
+    assert not app.notifications.pending and not app.current_choices(t)
     assert all(row["state"] == "rechecking" for row in app.visible_choices(t))
     app.observation = original
     await app.publish_choices(snapshot, dict(status="conflict", id="new", options=options))
