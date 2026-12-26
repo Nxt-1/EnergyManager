@@ -1512,6 +1512,7 @@ class Application:
                 direct=direct,
                 require_direct=require_direct,
                 charger=self.charger_at(at),
+                ess_setpoint_kw=self.actuator.ess_setpoint_kw() if isinstance(self.actuator, GuardedActuator) else None,
             )
             if not self.demo:
                 self.ess_history.record(command, self.controller.peak_evidence, getattr(self.actuator, "enabled", False),
@@ -1588,6 +1589,8 @@ class Application:
             elapsed = (self.now() - at).total_seconds()
             quarter_left = 900 - at.minute % 15 * 60 - at.second - at.microsecond / 1e6
             wait_seconds = min(self.policy.control_period_seconds, quarter_left)
+            if self.controller.discharge_increase_due:
+                wait_seconds = min(wait_seconds, (self.controller.discharge_increase_due - at).total_seconds())
             if isinstance(self.actuator, GuardedActuator) and self.actuator.goe_control:
                 wake = self.actuator.goe_control.next_wake(at)
                 if wake:

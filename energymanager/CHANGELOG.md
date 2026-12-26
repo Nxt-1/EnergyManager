@@ -1,3 +1,9 @@
+## 6.2.0 - Keep EV charging through brief changes in household demand
+
+- Once a start has been sent to the charger, EnergyManager uses measured P1 import while battery output adjusts. A new charging session still needs the existing headroom check.
+- When there is room on the grid, routine battery discharge increases wait three seconds for demand to persist. Reductions and urgent corrections remain immediate.
+- No settings changes are required.
+
 ## 6.1.24 - Resume planning after a meter reset and explain EV waits
 
 - At a quarter-hour boundary, a delayed P1 reading can leave a calculation waiting. EnergyManager resumes automatically on a usable reading and keeps the existing schedule subject to its usual limits.

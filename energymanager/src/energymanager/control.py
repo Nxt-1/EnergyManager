@@ -36,6 +36,11 @@ def required_ev_open(plan:dict[str,Any],o:Observation,at:datetime)->bool:
     )
 
 
+def ess_target_w(power_kw: float) -> int:
+    """Truncate to 10 W without losing a step when converting a held target back to watts."""
+    return math.trunc(round(power_kw * 1000, 9) / 10) * 10
+
+
 @dataclass(frozen=True)
 class Command:
     generation: int
@@ -71,6 +76,7 @@ class FastControl:
         self.ess_reserve = EssReserve()
         self.ev_task = task if task and isinstance(task.get("execution_key"),str) else None
         self.peak_evidence: dict[str, Any] = {}
+        self.discharge_increase_due: datetime | None = None
 
     def covered(
         self, o: Observation, at: datetime, plan: dict[str, Any], position: int, power: float,
@@ -107,6 +113,32 @@ class FastControl:
         return self.peak.exposure_blocker(o, at, plan, position, power, remaining - unmetered,
                                           deadline, grants, direct, charger, unmetered_kwh=unmetered)
 
+    def ordinary_discharge(
+        self, at: datetime, requested: float, acknowledged: float | None, direct: DirectPeak | None,
+        ev_kw: float, measured_ev_kw: float, protected_kw: float, urgent: bool,
+    ) -> float:
+        """Coalesce brief increases only when the present load already fits without them."""
+        due = self.discharge_increase_due
+        self.discharge_increase_due = None
+        if (urgent or direct is None or direct.prefix_at is None or acknowledged is None
+                or acknowledged < 0 or ess_target_w(requested) <= ess_target_w(acknowledged)):
+            return requested
+
+        included = measured_ev_kw if direct.ev_at_meter_kw is None else min(measured_ev_kw, direct.ev_at_meter_kw)
+        demand = direct.import_kw + max(0., ev_kw - max(0., included))
+        # Count support already scheduled to fall. Never count an increase as delivered.
+        demand += max(0., direct.ess_kw - acknowledged)
+        seconds = 900 - at.minute % 15 * 60 - at.second - at.microsecond / 1e6
+        remaining = protected_kw * .25 - self.estimated_quarter_kwh
+        if demand >= self.c.grid_connection_kw or demand * seconds >= remaining * 3600:
+            return requested
+        if due is None:
+            due = at + timedelta(seconds=3)
+        if at >= due:
+            return requested
+        self.discharge_increase_due = due
+        return acknowledged
+
     def tick(
         self,
         observation: Observation,
@@ -120,6 +152,7 @@ class FastControl:
         direct: DirectPeak | None = None,
         require_direct: bool = False,
         charger: dict[str, Any] | None = None,
+        ess_setpoint_kw: float | None = None,
     ) -> Command:
         c, p, o = self.c, self.p, observation
         ev_valid = ev_valid and self.ev_enabled
@@ -153,6 +186,7 @@ class FastControl:
             measured_export_kw = max(0., measured_ess_kw - residual - o.pv_dc_kw * c.ac_discharge_efficiency)
         self.ess_export_delivery.observe(at, measured_export_kw, p.measurement_max_age_seconds)
         if require_direct and (direct is None or not fresh):
+            self.discharge_increase_due = None
             self.last_ev_kw = 0.0
             if direct is None:
                 self.peak = LivePeak(c, p)
@@ -173,6 +207,7 @@ class FastControl:
             return Command(generation, None, at, 0, discharge or 0., o.ev_phases, 0, target,
                            "Direct P1 peak protection while household inputs are uncertain", required_stop=True)
         if not fresh:
+            self.discharge_increase_due = None
             self.peak_evidence = {"at": at.isoformat(), "unavailable": "Measurements unavailable or stale"}
             return Command(
                 generation,
@@ -289,7 +324,7 @@ class FastControl:
         ev = planned_ev if o.connected and ev_valid else 0.0
         if not o.ev_state_known:
             ev = 0.0
-        projection = self.peak.project(o, at, plan, position, limit, ev, self.ev_enabled, direct)
+        projection = self.peak.project(o, at, plan, position, limit, ev, self.ev_enabled, direct, charger)
         headroom = projection.import_kw
         self.estimated_quarter_kwh = projection.prefix_kwh
         self.peak_evidence = {"at": at.isoformat(), "prefix_kwh": projection.prefix_kwh,
@@ -428,6 +463,7 @@ class FastControl:
                 and ess <= 0 and not planned_export):
             solar = surplus_charge_kw(c, p, o, at, plan, position, planned_ev, charger, direct)
             ess = min(ess, -solar)
+        target = limit
         if direct:
             peak_ess, target = self.peak.reserve(at, plan, position, limit, baseline, direct, ess,
                                                 o.ev_power_kw if ev_valid else 0., ev, physical_discharge)
@@ -437,6 +473,15 @@ class FastControl:
             self.peak_evidence.update(protection_target_kw=target, ess_peak_override=peak_ess is not None)
         if ess < ordinary_ess and not emergency:
             self.peak_evidence["ess_surplus_kw"] = ordinary_ess - ess
+        required_stop = not amps and (
+            uncovered or emergency or protective_reduction or quantity_limited or task_complete or not ev_valid
+            or not progress_usable or not o.connected or not o.ev_state_known or not o.ev_phase_known
+            or not manual_allowed or manual.get("enabled", False) or position is None
+            or not self.ev_task or at >= instant(self.ev_task["scheduled_end"])
+            or at >= instant(self.ev_task["deadline"]) or not conditional_valid or not forecast_fresh
+        )
+        ess = self.ordinary_discharge(at, ess, ess_setpoint_kw, direct, ev, o.ev_power_kw,
+                                      min(target, limit), emergency or required_stop)
         self.last_ev_kw = ev
         self.last_tick = at
         self.last_import_kw = max(0, net_house + ev - ess)
@@ -472,13 +517,7 @@ class FastControl:
                 instant(plan["intervals"][position]["end"])) if plan and position is not None else
                 o.at + timedelta(seconds=p.measurement_max_age_seconds),
             target_kwh=task_target,
-            required_stop=not amps and (
-                uncovered or emergency or protective_reduction or quantity_limited or task_complete or not ev_valid
-                or not progress_usable or not o.connected or not o.ev_state_known or not o.ev_phase_known
-                or not manual_allowed or manual.get("enabled", False) or position is None
-                or not self.ev_task or at >= instant(self.ev_task["scheduled_end"])
-                or at >= instant(self.ev_task["deadline"]) or not conditional_valid or not forecast_fresh
-            ),
+            required_stop=required_stop,
         )
 
 
@@ -662,11 +701,18 @@ class GuardedActuator:
             if isinstance(result, BaseException):
                 raise result
 
+    def ess_setpoint_kw(self) -> float | None:
+        """Last successful request on this connection, independent of delivered power."""
+        epoch = self.connection_epoch() if self.connection_epoch else 0
+        if self.enabled and self.ess_ack and self.ess_ack[0] == epoch:
+            return -self.ess_ack[1] / 1000
+        return None
+
     async def apply_ess(self, command: Command, generation: int) -> None:
         epoch = self.connection_epoch() if self.connection_epoch else 0
         if epoch is None:
             return
-        value = -math.trunc(command.ess_kw * 1000 / 10) * 10
+        value = -ess_target_w(command.ess_kw)
         async with self.ess_lock:
             if (not self.enabled or command.generation != generation
                     or self.generation and self.generation() != generation

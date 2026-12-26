@@ -2,6 +2,8 @@
 
 Read the linked specification for the requirement. This record preserves why consequential choices were made.
 
+**26 December 2026 · EV continuity during ESS adjustments.** Adding a new discharge request to measured import interrupted issued starts during short household pulses. Applying the same relaxed test to new sessions caused premature restarts. Keep the [two checks separate](specifications/LIVE_CONTROL.md#quarter-hour-protection). The operator considers an unresponsive battery followed by an unexpected sustained load possible but too unlikely to reserve for. React to measured shortfalls and actual demand. Preserve the [counterexamples](VERIFICATION.md#620-ev-and-ess-feedback) as evidence.
+
 **15 December 2026 · F6 closed.** The user approved [all four packages and the integrated V6 target](research/V6_PACKAGE_4.md#integrated-review), including the clarifications and provisional desired-lead checkpoint blend. One joint LP contract with reversible external choices preserves verified candidates and distinguishes search failure, necessity, authority and admission. The [approved decisions](research/V6_SPECIFICATION_WORK_PLAN.md#f6-decision-register) govern V6 wherever earlier rationale differs. [Published V5.0.12](https://github.com/Nxt-1/EnergyManager/tree/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications) remains in force. The [F7 plan](research/V6_F7_WORK_PLAN.md) was approved with clarifications.
 
 **16 December 2026 · F7 closed.** The user accepted [P7g and case 20](research/V6_F7_CASES.md#final-f7-assessment), including reuse of both load scenarios on matching production bytes and dependency hashes. Offline qualification covers all 20 cases within their recorded limits. No change to V5 operation or authority.

@@ -127,12 +127,16 @@ class DirectPeak:
         verified = self.ess_kw if self.ev_support_confirmed else self.retained_supply_kw
         return max(0., min(verified, latest, observation.ess_power_kw))
 
-    def non_ev_import(self, observation: Observation) -> float:
+    def non_ev_import(self, observation: Observation, charger: dict[str, Any] | None = None) -> float:
         """Bound grid demand before adding the proposed EV load to the last P1 reading."""
         measured = max(0., observation.ev_power_kw)
         included = measured if self.ev_at_meter_kw is None else min(measured, self.ev_at_meter_kw)
         latest = self.measured_ess_kw if self.measured_ess_kw is not None else observation.ess_power_kw
-        if self.unassisted_import_kw is not None:
+        # A submitted START already exposes us to EV demand. Keep counting that
+        # demand, without adding the outstanding inverter request to P1 again.
+        pending = ((charger or {}).get("pending") or {}).get("force", {}).get("value")
+        issued = self.prefix_at is not None and (pending if pending is not None else (charger or {}).get("force")) == 2
+        if self.unassisted_import_kw is not None and not issued:
             base = max(self.import_kw, self.unassisted_import_kw - self.ev_support(observation))
             return base - included + max(0., min(0., self.ess_kw) - latest)
         # Reduced supply or increased charging consumes room immediately. Never pre-credit the reverse.
@@ -285,7 +289,7 @@ class LivePeak:
                     - self.c.ess_lower_kwh) * self.c.ac_discharge_efficiency
         covered_seconds = 900 * ceil((end - quarter).total_seconds() / 900) - (at - quarter).total_seconds()
         support = min(support, stock * 3600 / covered_seconds)
-        meter_base = direct.non_ev_import(o) if direct else None
+        meter_base = direct.non_ev_import(o, charger) if direct else None
         while quarter < end:
             boundary = quarter + timedelta(minutes=15)
             baseline = self.p.billing_floor_kw
@@ -331,7 +335,8 @@ class LivePeak:
 
     def project(self, o: Observation, at: datetime, plan: dict[str, Any] | None,
                 position: int | None, limit: float, requested_ev: float,
-                ev_controllable: bool = True, direct: DirectPeak | None = None) -> PeakProjection:
+                ev_controllable: bool = True, direct: DirectPeak | None = None,
+                charger: dict[str, Any] | None = None) -> PeakProjection:
         if not ev_controllable:
             # External charging is demand throughout the projection, not curtailment capacity.
             o = replace(o, house_kw=o.house_kw + o.ev_power_kw, ev_power_kw=0)
@@ -381,7 +386,7 @@ class LivePeak:
             household_energy += (hours - covered) * max(0.0, o.house_kw - o.pv_ac_kw)
             shape.append((hours - covered, o.house_kw - o.pv_ac_kw, 0.0))
 
-        meter_base = direct.non_ev_import(o) if direct and requested_ev > 0 and ev_controllable else None
+        meter_base = direct.non_ev_import(o, charger) if direct and requested_ev > 0 and ev_controllable else None
 
         def imports(scale: float) -> float:
             # An issued reduction does not reduce observed import until its response arrives.

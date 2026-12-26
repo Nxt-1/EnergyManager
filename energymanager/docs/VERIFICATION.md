@@ -1,6 +1,10 @@
 # Verification evidence
 
-Read the tested revision, scope and limitations before reusing an outcome. Current requirements are in [Architecture](ARCHITECTURE.md). External references below are relative to the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). For moved artifacts use `checkpoints/storage-migration-2026-11-13/migration.json`. Keep supplied data there and preserve original evidence.
+Check revision and scope against [Architecture](ARCHITECTURE.md). Preserve original evidence in the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). Moved files are listed in `checkpoints/storage-migration-2026-11-13/migration.json`.
+
+## 6.2.0 EV and ESS feedback
+
+Both December 24 stops held 8 A in offline replay. See `checkpoints/ess-control-620.md` for assumptions, comparisons and exceptions.
 
 ## Washer forecast and quarter reserve
 

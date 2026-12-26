@@ -394,6 +394,15 @@ async def test_ev_headroom_requires_post_ess_response_p1(installation, tight):
     waiting = ha.direct_peak(c, app.now(), ess_sent_at=sent, ess_requested_kw=1.2)
     assert waiting.ev_support(ha.cached_observation(c, app.now())) == .8
     assert waiting.non_ev_import(ha.cached_observation(c, app.now())) == pytest.approx(2.8 - 1.38)
+    # P1 follows a larger request before the inverter has reported a response.
+    sent = app.now()
+    await push("grid_import_kw", 2.61)
+    await eventual(lambda: ha.inputs.number("grid_import_kw", app.now()) == 2.61)
+    waiting = ha.direct_peak(c, app.now(), ess_sent_at=sent, ess_requested_kw=2.2)
+    o = ha.cached_observation(c, app.now())
+    assert not waiting.ev_support_confirmed
+    assert waiting.non_ev_import(o) > 2.61 - 1.38
+    assert waiting.non_ev_import(o, {"force": 2}) == pytest.approx(2.61 - 1.38)
     assert not ha.direct_peak(c, app.now(), ess_sent_at=sent, ev_sent_at=app.now()).can_increase_ev
     stale = ha.direct_peak(c, app.now()+timedelta(seconds=31), ess_sent_at=sent)
     assert not stale.can_increase_ev
