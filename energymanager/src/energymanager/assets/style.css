@@ -961,10 +961,7 @@ em-entity-picker > input { padding-right:36px; }
 .ev-header-control input[role=switch]::before {content:"";display:block;width:12px;height:12px;margin:2px;border-radius:50%;background:var(--surface);transition:transform .12s}
 .ev-header-control input[role=switch]:checked {background:var(--accent);border-color:var(--accent)}
 .ev-header-control input[role=switch]:checked::before {transform:translateX(12px)}
-.ev-manual-field {display:flex;align-items:center;justify-content:flex-end;gap:5px;margin:6px 0 0;font-size:12px}
-.ev-manual-field[hidden],.ev-manual-message[hidden],.ev-source-panel[hidden] {display:none}
-.ev-manual-field input {width:74px;min-height:34px;padding:5px 8px;font:inherit}
-.ev-manual-message {display:block;font-size:12px;margin-top:6px;overflow-wrap:anywhere}
+.ev-source-panel[hidden] {display:none}
 .ev-sensor-side {min-width:0;border-left:1px solid var(--line);padding-left:24px}
 .ev-sensor-side .ev-diagnostic-readings {border:0;padding:0}
 .ev-diagnosis {font-size:12px;padding-bottom:12px;margin-bottom:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere;color:inherit}

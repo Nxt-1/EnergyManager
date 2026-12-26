@@ -40,7 +40,7 @@ def fixture_plan(s,identity):
 
 
 class RecoveryFixture:
-    def __init__(self, directory, *, travel=False):
+    def __init__(self, directory, *, travel=False, legacy_override=False):
         self.directory = directory
         self.charger = ChargerFixture()
         self.charger.set("force", 2)
@@ -82,6 +82,13 @@ class RecoveryFixture:
         live = replace(self.snapshot.observation, at=self.charger.at)
         self.plan, errors = admit(self.snapshot, plan, live, self.charger.at)
         assert not errors, errors
+        if legacy_override:
+            # Model the saved original input from a completed pre-upgrade admission.
+            stock = replace(self.snapshot.observation, ev_progress={
+                "manual": {"enabled": True, "status": "active", "limit_kwh": 24.6}
+            })
+            self.snapshot = replace(self.snapshot, observation=stock)
+            self.plan["input_digest"] = self.snapshot.digest
         store.record(self.snapshot,{**self.plan,"id":"synthetic-candidate","candidate_for":self.plan["id"]},"adoption_candidate")
         self.plan["activation"]={"candidate_id":"synthetic-candidate","request_id":"synthetic-request","authorized_at":self.plan["admission"]["at"]}
         source_app.plan_recovery.stamp(self.plan)
@@ -127,6 +134,20 @@ async def test_restart_restores_admitted_v6_protocol_and_source_certificate(tmp_
         app.plan_recovery.attempt()
         assert app.plan_recovery.state == "restored", app.plan_recovery.reason
         assert app.accepted == fixture.plan and app.ess_valid
+    finally:
+        await fixture.close()
+
+
+async def test_retired_stock_override_requires_a_new_plan_but_preserves_history(tmp_path):
+    fixture = RecoveryFixture(tmp_path, legacy_override=True)
+    app = fixture.restart()
+    try:
+        with pytest.raises(ValueError, match="Manual SoC"):
+            app.plan_recovery.load()
+        app.actuator.enabled = True
+        assert not app.plan_recovery.attempt() and app.plan_recovery.state == "incompatible"
+        assert not app.ev_valid and not fixture.charger.calls
+        assert app.store.decision(fixture.plan["id"])["digest"] == fixture.snapshot.digest
     finally:
         await fixture.close()
 

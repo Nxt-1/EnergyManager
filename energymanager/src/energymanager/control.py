@@ -21,14 +21,10 @@ from .ess_surplus import surplus_charge_kw
 
 
 def required_ev_open(plan:dict[str,Any],o:Observation,at:datetime)->bool:
-    """The measured manual remainder or an unfulfilled cumulative service target."""
-    m=(o.ev_progress or {}).get("manual") or {}
-    if m.get("enabled"):
-        return (m.get("status")=="active" and at<instant(m["goal"]["deadline"])
-                and m["delivered_kwh"]<m["quantity_kwh"] and o.ev_kwh<m["limit_kwh"])
+    """Whether an unfulfilled cumulative service target remains."""
     return any(
         instant(g["deadline"])>at and g.get("target_kwh") is not None
-        and g.get("status") not in ("unknown","reference_required","progress_unavailable")
+        and g.get("status") not in ("unknown","progress_unavailable")
         and o.ev_kwh < g["target_kwh"] + sum(
             i["withdrawal_kwh"] for i in plan["intervals"]
             if i["withdrawal_kwh"]>0 and at<=instant(i["start"])<instant(g["deadline"])
@@ -104,11 +100,6 @@ class FastControl:
         progress = o.ev_progress or {}
         if progress.get("valid_until"):
             deadline = min(deadline, instant(progress["valid_until"]))
-        manual = progress.get("manual") or {}
-        if manual.get("enabled"):
-            deadline = min(deadline, instant(manual["goal"]["deadline"]))
-            remaining = min(remaining, manual["quantity_kwh"] - manual["delivered_kwh"],
-                            manual["limit_kwh"] - o.ev_kwh)
         unmetered = meter_lag_kwh(o, at, self.c, self.p)
         return self.peak.exposure_blocker(o, at, plan, position, power, remaining - unmetered,
                                           deadline, grants, direct, charger, unmetered_kwh=unmetered)
@@ -412,16 +403,6 @@ class FastControl:
             wait_reason = direct.ev_meter_wait
         elif projection.ev_kw + 1e-9 < minimum and protective_reduction:
             wait_reason = f"Quarter-hour peak limit leaves less than {c.minimum_current_a} A for charging"
-        manual = (o.ev_progress or {}).get("manual") or {}
-        manual_allowed = True
-        if manual.get("enabled"):
-            manual_allowed = manual["status"] == "active" and at < instant(manual["goal"]["deadline"])
-            remaining = min(manual["quantity_kwh"] - manual["delivered_kwh"], manual["limit_kwh"] - o.ev_kwh)
-            remaining -= meter_lag_kwh(o, at, c, p)
-            manual_kw = max(0.0, remaining) / c.ev_efficiency / period_h if manual_allowed else 0.0
-            if ev + 1e-9 >= minimum > manual_kw + 1e-9:
-                wait_reason = "Remaining manual charge allowance cannot cover the minimum current"
-            ev = min(ev, manual_kw)
         amps = min(c.maximum_current_a, math.floor((ev + 1e-9) * 1000 / (c.voltage * phases)))
         if amps < c.minimum_current_a:
             amps = 0
@@ -431,7 +412,7 @@ class FastControl:
                            for step in range(1, ramp_steps)) * c.ev_efficiency
         quantity_limited = task_target is not None and ramp_battery > max(0., task_target - o.ev_kwh)
         if (amps and phases == o.ev_phases and o.ev_power_kw > amps * phases * c.voltage / 1000 + .01
-                and (emergency or quantity_limited or manual.get("enabled"))):
+                and (emergency or quantity_limited)):
             # A live ramp cannot purchase extra peak or quantity permission.
             # Protection requests OFF; ordinary lower setpoints still ramp without stopping.
             amps = 0
@@ -453,7 +434,7 @@ class FastControl:
         prepare_phase = bool(plan and plan.get("execution") and position is not None
             and f["one"][position] + f["three"][position] > .5 and task_target is not None
             and not task_complete and o.ev_kwh < task_target - 1e-6 and not amps and ev_valid and o.ev_state_known
-            and o.ev_phase_known and o.connected and progress_usable and manual_allowed and (forecast_fresh or eligible)
+            and o.ev_phase_known and o.connected and progress_usable and (forecast_fresh or eligible)
             and (conditional_valid or eligible))
         ev = amps * phases * c.voltage / 1000
         if ess > 0:
@@ -477,7 +458,7 @@ class FastControl:
         required_stop = not amps and (
             uncovered or emergency or protective_reduction or quantity_limited or task_complete or not ev_valid
             or not progress_usable or not o.connected or not o.ev_state_known or not o.ev_phase_known
-            or not manual_allowed or manual.get("enabled", False) or position is None
+            or position is None
             or not self.ev_task or at >= instant(self.ev_task["scheduled_end"])
             or at >= instant(self.ev_task["deadline"]) or not conditional_valid or not forecast_fresh
         )

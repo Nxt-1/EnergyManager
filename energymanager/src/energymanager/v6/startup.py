@@ -18,7 +18,6 @@ from ..ev_timing import (
 from .linear import Miss
 from .replay import Candidate, Command, Replay
 from .request import Event, QUARTER, Request, quarter
-from .service import Scope
 
 if TYPE_CHECKING:
     from .joint import Joint
@@ -88,7 +87,6 @@ def constrain(model: Joint, events: list[Event]) -> None:
     zone = ZoneInfo(req.policy.timezone)
     pieces = model.pieces
     times = [p.span.interval.start for p in pieces]
-    manual = model.scope.manual if not model.scope.advisory else None
     efficiency = req.caps.ev_efficiency
     shifts, matrix = model.shifts, model.matrix
 
@@ -110,10 +108,6 @@ def constrain(model: Joint, events: list[Event]) -> None:
         separate(start.at, start.off, start.hold)
         if start.previous_stop:
             separate(start.previous_stop, start.at, RESTART)
-        if manual:
-            if not manual.usable:
-                raise Miss("EV start outside manual scope")
-            separate(start.at, manual.end, start.hold)
         if start.end > req.end:
             raise Miss("Missing EV stop coverage")
         at = start.at
@@ -124,7 +118,7 @@ def constrain(model: Joint, events: list[Event]) -> None:
             raise Miss("New EV start without delivery")
         energy = start.power * (start.end - at).total_seconds() / 3600 * efficiency
         # At S the prospective branch replaces future nominal charging.
-        limit = min(req.caps.ev_capacity_kwh, manual.ceiling) if manual else req.caps.ev_capacity_kwh
+        limit = req.caps.ev_capacity_kwh
         if index:
             limit += sum(g.withdrawal(req.policy) for g in req.goals if g.deadline == times[index])
             stock = pieces[index - 1].ev_stock
@@ -133,8 +127,6 @@ def constrain(model: Joint, events: list[Event]) -> None:
                 raise Miss("EV start exceeds capacity")
         elif req.observation.ev_kwh + energy > limit:
             raise Miss("EV start exceeds opening capacity")
-        if manual:
-            matrix.row({p.columns[0]: efficiency for p in pieces[:index]}, 0.0, manual.allowance - energy)
         # Within this order each moving exposure endpoint stays in its own
         # material interval. Prefix imports remain joint LP decisions.
         q = quarter(at, zone)
@@ -183,7 +175,6 @@ def check_starts(
     req: Request,
     candidate: Candidate,
     trace: Replay,
-    scope: Scope,
     caps: dict[datetime, float],
     *,
     expiry: datetime | None = None,
@@ -198,7 +189,6 @@ def check_starts(
         return
     src = Sources(req)
     zone = ZoneInfo(req.policy.timezone)
-    manual = scope.manual if not scope.advisory else None
     times = [s.start for s in trace.segments]
     charged = [0.0]
     for s in trace.segments:
@@ -227,13 +217,6 @@ def check_starts(
         )
         if stock + amount > req.caps.ev_capacity_kwh + 1e-9:
             raise Miss("Uncovered EV start capacity")
-        if manual and (
-            not manual.usable
-            or start.at + start.hold > manual.end
-            or stock + amount > manual.ceiling + 1e-9
-            or charged[index] + amount > manual.allowance + 1e-9
-        ):
-            raise Miss("Uncovered manual EV start")
         q = quarter(start.at, zone)
         while q < start.end:
             energy = req.observation.quarter_import_kwh if q <= req.start else 0.0

@@ -188,8 +188,6 @@ class PlanRecovery:
                 raise ValueError("An unresolved EV operation requires a fresh calculation")
             if o.ev_power_kw >= .1 and (charger.code("force") != 2 or not charger.allowed()):
                 raise ValueError("EV delivery lacks current charger permission")
-            if ((o.ev_progress or {}).get("manual") or {}).get("id") != ((source.observation.ev_progress or {}).get("manual") or {}).get("id"):
-                raise ValueError("Manual SoC changed")
             # Restore runtime context, never the archived calculation or its original flows.
             runtime = replace(source, observation=o, revision=app.revision, policy=app.policy, execution=None)
         except StorageUnavailable as exc:

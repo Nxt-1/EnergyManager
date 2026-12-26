@@ -129,7 +129,6 @@ function scaleDecimal(value, scale) {
 
 
 export function goalStatus(goal, now) {
-  if (goal.status === 'reference_required') return 'Update Manual SoC';
   if (goal.kind === 'trip' && Date.parse(goal.deadline) <= Date.parse(now)) {
     return goal.return_at && Date.parse(goal.return_at) > Date.parse(now) ? 'Underway' : 'Awaiting return';
   }

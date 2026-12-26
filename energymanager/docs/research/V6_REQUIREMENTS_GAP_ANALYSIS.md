@@ -194,7 +194,7 @@ The specification links point to the owning sections. Source permalinks pin publ
 [ess-refill]: ../specifications/ESS.md#reserve-recovery-and-refill
 [ess-dispatch]: ../specifications/ESS.md#planned-dispatch-and-delivery
 [ev-ready]: ../specifications/EV.md#readiness-travel-and-availability
-[ev-manual]: ../specifications/EV.md#unreliable-feedback-and-bounded-manual-recovery
+[ev-manual]: https://github.com/Nxt-1/EnergyManager/blob/088b6dcd76d889609314d2114cdcbc774b9bdbd3/energymanager/docs/specifications/EV.md#unreliable-feedback-and-bounded-manual-recovery
 [ev-progress]: ../specifications/EV.md#delivered-energy-return-stock-and-reconciliation
 [econ-source]: ../specifications/ECONOMICS.md#source-eligibility-and-routes
 [econ-peak]: ../specifications/ECONOMICS.md#peak-authority

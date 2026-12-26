@@ -460,20 +460,15 @@ def test_08_18_previous_is_a_proposal_with_measured_history(app):
 
 
 @pytest.mark.asyncio
-async def test_05_09_17_18_concurrent_application(app):
-    from test_v6_service import manual
+async def test_05_17_18_concurrent_application(app):
+    from test_v6_service import concurrent
     from test_first_slice import tiny
     from energymanager.domain import Interval
 
-    args = manual(42.0)
+    args = concurrent(42.0)
     t = args["start"]
-    m = args["context"]["manual"]
-    goal = args["goals"][0]
-    active = dict(
-        m, id=m["identity"], goal=json_data(goal), quantity_kwh=6.0, limit_kwh=36.0, status="active"
-    )
     progress = dict(
-        manual=active,
+        feedback_incident=dict(id="SYNTHETIC", cause="vehicle_unavailable"),
         entity_id="energy",
         usable=True,
         valid_until=(t + timedelta(seconds=30)).isoformat(),
@@ -506,12 +501,12 @@ async def test_05_09_17_18_concurrent_application(app):
     assert plan["valid"], plan["status"]
     check_execution_context(s, s, plan)
     assert plan["appliance"]["planned_start"] == appliance["ready_at"].isoformat()
-    assert reserve and max(plan["flows"]["ev_energy"]) <= 36 + 1e-6
-    assert max(plan["flows"]["ev_energy"]) > 35.9
+    assert reserve and all(g["status"] == "met" for g in plan["goals"])
+    assert max(plan["flows"]["ev_energy"]) >= 42 - 1e-8
     current, errors = admit(s, plan, obs, t)
     assert not errors and current["admission"]["ev_progress_kwh"] == 2
-    fulfilled = replace(obs, ev_kwh=36, ev_progress=dict(progress, manual=dict(active, delivered_kwh=6.0)))
-    assert admit(s, plan, fulfilled, t)[1]
+    reset = replace(obs, ev_progress=dict(progress, credited_kwh=0.0))
+    assert admit(s, plan, reset, t)[1]
     stale = replace(obs, ev_progress=dict(progress, valid_until=(t - timedelta(seconds=1)).isoformat()))
     assert admit(s, plan, stale, t, checked=True)[1]
     other = replace(obs, ev_progress=dict(progress, entity_id="wrong"))
@@ -972,78 +967,8 @@ async def test_08_confirmed_ramp_and_phase_readback(app):
 
 
 @pytest.mark.asyncio
-async def test_09_20_manual_completion_notice_restart_and_reset(app, monkeypatch):
-    from test_ev_feedback import confirm, goal, manual_update
-    from test_ev_progress import update, AT
-    from energymanager.domain import Goal
-
-    progress = app.ev_progress
-    update(progress, -2, 100.0)
-    missing = update(progress, -1, None)
-    assert missing.ev_progress["counter_received_at"] == (AT - timedelta(seconds=2)).isoformat()
-    update(progress, 0, 100.0)
-    g = confirm(progress, g=goal(100000))
-    active = manual_update(progress, 5, 100.1, g)
-    assert active.ev_progress["manual"]["status"] == "active"
-    app.observation = manual_update(progress, 50005, 117.16, g)
-    manual = app.observation.ev_progress["manual"]
-    assert manual["status"] == "completed" and manual["delivered_kwh"] == pytest.approx(15.444)
-    at = app.observation.at
-    next_goal = Goal("next", "SYNTHETIC", AT + timedelta(hours=32), 75.0)
-    app.goals = (next_goal,)
-    monkeypatch.setattr(app, "now", lambda: at)
-    demand = dict(
-        manual_id=manual["id"],
-        goal_id="next",
-        revision=1,
-        would_start=at.isoformat(),
-        instruction_end=(at + timedelta(minutes=1)).isoformat(),
-        source="advisory",
-    )
-    app.accepted = dict(
-        revision=app.revision,
-        manual_advisory=dict(
-            status="checked", forecast_at=at.isoformat(), instructions=[demand], executable=False
-        ),
-    )
-    for k, value in (("revision", 2), ("manual_id", "other"), ("instruction_end", at.isoformat())):
-        previous = demand[k]
-        demand[k] = value
-        app.check_manual_demand(at)
-        assert not progress.feedback.state.get("refresh")
-        demand[k] = previous
-    calls = []
-
-    async def offline(key, body):
-        calls.append(key)
-        return False
-
-    monkeypatch.setattr(app.notifications, "inform", offline)
-    await app.notify_ev_feedback()
-    notice = "ev-manual-refresh:" + progress.feedback.state["refresh"]["id"]
-    assert calls.count(notice) == 1
-    restored = Application(app.store, policy=app.policy)
-    sent = []
-
-    async def recovered(key, body):
-        sent.append(key)
-        return True
-
-    monkeypatch.setattr(restored.notifications, "inform", recovered)
-    await restored.notify_ev_feedback()
-    await restored.notify_ev_feedback()
-    assert sent.count(notice) == 1
-    assert notice not in Application(app.store, policy=app.policy).ev_progress.feedback.state.get(
-        "notices", {}
-    )
-    fresh = manual_update(restored.ev_progress, 50010, 117.16, g, soc=24.0)
-    assert not (fresh.ev_progress.get("manual") or {}).get("enabled")
-    assert not restored.ev_progress.feedback.state.get("refresh")
-
-
-@pytest.mark.asyncio
 async def test_05_06_08_18_measured_return_refill_and_daily_replacement(app, monkeypatch):
-    from test_ev_progress import AT, C, P, update, sample, meter
+    from test_ev_progress import C, P, update, sample
     from test_first_slice import tiny
     from energymanager.domain import Interval, Goal
     from energymanager.execution import freeze_execution
@@ -1051,8 +976,7 @@ async def test_05_06_08_18_measured_return_refill_and_daily_replacement(app, mon
     ledger = app.ev_progress
     update(ledger, 0, 100.0)
     update(ledger, 5, 100.002)
-    trip = Goal("trip", "SYNTHETIC", AT + timedelta(seconds=10), kind="trip", distance_km=5)
-    ledger.update(sample(10, connected=False), meter(10, 100.002), "sensor.synthetic_eto", C, P, (trip,))
+    update(ledger, 10, 100.002, connected=False)
     returned = update(ledger, 1810, 100.002)
     assert returned.ev_state_known and returned.ev_kwh == sample().ev_kwh
     assert returned.ev_progress["uncertain"] and returned.ev_progress["credited_kwh"] == pytest.approx(.0018)
@@ -1278,132 +1202,6 @@ async def test_10_16_17_independent_running_prefix_under_distinct_options(app, m
     chosen = next(x for x in opts if x["kind"] == "target")
     app.approve(chosen["id"], "granted", None, 1)
     assert not app.pending_decision and app.goals[0].deadline.isoformat() == chosen["deadline"]
-
-
-@pytest.mark.asyncio
-async def test_08_09_20_generated_manual_successor(app, monkeypatch):
-    from test_ev_feedback import confirm, goal, manual_update
-    from test_ev_progress import update, AT, C
-    from test_first_slice import tiny
-    from energymanager.domain import Interval, Goal, instant
-    from energymanager.execution import freeze_execution
-    from energymanager.control import FastControl
-
-    progress = app.ev_progress
-    update(progress, -2, 100.0)
-    missing = update(progress, -1, None)
-    assert missing.ev_progress["counter_received_at"] == (AT - timedelta(seconds=2)).isoformat()
-    update(progress, 0, 100.0)
-    g = confirm(progress, g=goal(780, target=19), soc=17)
-    successor = Goal("later", "SYNTHETIC", AT + timedelta(hours=2), 25.0, revision=1)
-    app.goals = (g, successor)
-    clock = AT
-    monkeypatch.setattr(app, "now", lambda: clock)
-    caps = replace(C, maximum_current_a=10)
-    app.policy = replace(
-        app.policy, billing_floor_kw=11.0, automatic_peak_kw=11.0, planning_budget_seconds=25
-    )
-    app.controller = FastControl(caps, app.policy)
-    app.observation = manual_update(progress, 0, 100.0, g)
-
-    async def publish(state):
-        app.request_plan("synthetic manual", restart=True)
-        app.requested.clear()
-        snap = replace(
-            tiny(),
-            observation=app.observation,
-            capabilities=caps,
-            policy=app.policy,
-            forecast_at=clock,
-            intervals=(Interval(clock, clock + timedelta(days=7), 1.0, 0.0, 0.0),),
-            goals=app.goals,
-            revision=app.revision,
-        )
-        snap = freeze_execution(snap, app.accepted, state, carry_ev_acknowledgements=True)
-        app.snapshot = snap
-        cutoff = monotonic() + 25
-        plan = await app.calculate_plan(snap, app.planning_request_id, cutoff)
-        assert plan["valid"], plan["status"]
-        assert await app.record_admission(snap, plan, cutoff, None)
-        assert app.store.get("accepted") == plan
-        app.accepted = plan
-        app.ev_valid = app.ess_valid = app.conditional_valid = True
-        return plan
-
-    first = await publish(dict(force=1, phase=1, current_a=6, stopped_since=AT.isoformat()))
-    assert unpack(first["evidence"])["manual_trials"] == 1
-    assert first["manual_advisory"]["status"] == "checked"
-    assert first["commands"][0]["phases"] == 3
-    assert first["flows"]["ev_kw"][0] == 0.0
-    command = app.controller.tick(app.observation, clock, first, app.revision)
-    assert command.phases == 3 and (command.prepare_phase or command.current_a)
-    assert not progress.feedback.state.get("refresh")
-    first_delivery = next(
-        instant(r["start"]) for i, r in enumerate(first["intervals"]) if first["flows"]["ev_kw"][i]
-    )
-    assert first_delivery > AT
-    clock = first_delivery + timedelta(seconds=10)
-    amps = first["commands"][0]["amps"]
-    kw = amps * 0.23 * 3
-    app.observation = replace(
-        manual_update(progress, (clock - AT).total_seconds(), 100.0 + 10 * kw / 3600, g),
-        ev_phases=3,
-        ev_power_kw=kw,
-    )
-    active = await publish(dict(force=2, phase=3, acknowledged_phase=3, current_a=amps))
-    assert active["manual_advisory"]["status"] == "checked"
-    assert active["admission"]["previous"] == first["id"]
-    assert active["flows"]["ev_kw"][0] > 0
-    assert active["admission"]["observation"]["ev_progress"]["manual"]["delivered_kwh"] == pytest.approx(
-        kw * 10 * 0.9 / 3600
-    )
-    assert app.controller.tick(app.observation, clock, active, app.revision).ev_kw > 0
-    assert max(active["flows"]["ev_energy"]) <= g.target(caps, app.policy) + 1e-9
-    amount = app.observation.ev_progress["manual"]["quantity_kwh"]
-    total = 100 + amount / C.ev_efficiency
-    elapsed = max(instant(r["end"]) for i, r in enumerate(active["intervals"]) if active["flows"]["ev_kw"][i])
-    guard = replace(
-        app.observation,
-        at=elapsed - timedelta(milliseconds=100),
-        ev_kwh=g.target(caps, app.policy) - 0.0001,
-        ev_progress=dict(
-            app.observation.ev_progress,
-            counter_received_at=(elapsed - timedelta(seconds=1)).isoformat(),
-            valid_until=(elapsed + timedelta(seconds=5)).isoformat(),
-        ),
-    )
-    assert not app.controller.tick(guard, elapsed - timedelta(milliseconds=100), active, app.revision).ev_kw
-    seconds = (elapsed - AT).total_seconds()
-    clock = elapsed
-    app.observation = replace(manual_update(progress, seconds, total, g), ev_phases=3)
-    assert app.observation.ev_progress["manual"]["status"] == "completed"
-    assert not app.controller.tick(app.observation, clock, active, app.revision).ev_kw
-    app.revision += 1
-    completed = await publish(dict(force=1, phase=3, current_a=6, stopped_since=clock.isoformat()))
-    assert not any(completed["flows"]["ev_kw"])
-    advisory = completed["manual_advisory"]
-    assert advisory["status"] == "checked" and not advisory["executable"]
-    instruction = advisory["instructions"][0]
-    assert instruction["goal_id"] == successor.id
-    clock = instant(instruction["would_start"])
-    seconds = (clock - AT).total_seconds()
-    app.observation = replace(manual_update(progress, seconds, total, g), ev_phases=3)
-    sent = []
-
-    async def inform(key, body):
-        sent.append(key)
-        return True
-
-    monkeypatch.setattr(app.notifications, "inform", inform)
-    await app.notify_ev_feedback()
-    await app.notify_ev_feedback()
-    assert len([x for x in sent if x.startswith("ev-manual-refresh:")]) == 1
-    assert not app.controller.tick(app.observation, clock, completed, app.revision).ev_kw
-    restored = Application(app.store, policy=app.policy)
-    assert restored.ev_progress.feedback.state["refresh"]["demand"] == instruction
-    fresh = manual_update(restored.ev_progress, seconds + 1, total, g, soc=24.0)
-    assert not fresh.ev_progress["manual"]["enabled"]
-    assert not restored.ev_progress.feedback.state.get("refresh")
 
 
 @pytest.mark.asyncio
@@ -1671,10 +1469,10 @@ async def test_16_generated_independent_coverage(app, monkeypatch, stop_delay):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("manual", [False, True])
-async def test_05_09_16_two_quarter_residual(app, monkeypatch, manual):
+@pytest.mark.parametrize("recovering", [False, True])
+async def test_05_16_two_quarter_residual(app, monkeypatch, recovering):
     from test_first_slice import tiny
-    from energymanager.domain import Goal, Interval, json_data
+    from energymanager.domain import Goal, Interval
     from energymanager.control import FastControl
     from energymanager.ess_reserve import EssReserve
 
@@ -1685,9 +1483,9 @@ async def test_05_09_16_two_quarter_residual(app, monkeypatch, manual):
         a["caps"],
         maximum_current_a=12,
         phases=(1,),
-        ess_min_kwh=1.4 if manual else 0.4,
-        battery_charge_kw=2.0 if manual else 0.0,
-        ac_charge_kw=2.0 if manual else 0.0,
+        ess_min_kwh=1.4 if recovering else 0.4,
+        battery_charge_kw=2.0 if recovering else 0.0,
+        ac_charge_kw=2.0 if recovering else 0.0,
     )
     progress = dict(
         entity_id="synthetic",
@@ -1695,22 +1493,7 @@ async def test_05_09_16_two_quarter_residual(app, monkeypatch, manual):
         credited_kwh=0.0,
         valid_until=(t + timedelta(minutes=31)).isoformat(),
     )
-    if manual:
-        progress["manual"] = dict(
-            id="confirmed",
-            enabled=True,
-            status="active",
-            goal=json_data(goal),
-            reference_kwh=10.0,
-            quantity_kwh=1.242,
-            limit_kwh=11.242,
-            target_kwh=goal.target(caps, a["policy"]),
-            delivered_kwh=0.0,
-            capacity_kwh=60.0,
-            efficiency=0.9,
-            counter_source="synthetic",
-        )
-    reserve = EssReserve(t - timedelta(hours=4) if manual else None)
+    reserve = EssReserve(t - timedelta(hours=4) if recovering else None)
     s = replace(
         tiny(),
         policy=replace(a["policy"], planning_budget_seconds=40),
@@ -1743,14 +1526,12 @@ async def test_05_09_16_two_quarter_residual(app, monkeypatch, manual):
         clock = observed + timedelta(seconds=0.5)
         credit = 0.00069 * seconds
         current = dict(progress, credited_kwh=credit)
-        if manual:
-            current["manual"] = dict(progress["manual"], delivered_kwh=credit)
         o = replace(
             s.observation,
             at=observed,
             ev_kwh=10 + credit,
             ev_progress=current,
-            ess_kwh=1.0 if manual else 1.01,
+            ess_kwh=1.0 if recovering else 1.01,
             quarter_import_kwh=3.06 * (seconds % 900) / 3600,
         )
         app.observation = o
@@ -1763,10 +1544,8 @@ async def test_05_09_16_two_quarter_residual(app, monkeypatch, manual):
         assert proof["expiry"] == plan["grants"][0]["expiry"]
         assert all(value <= dict(plan["grants"][0]["caps"])[q] for q, value in proof["caps"])
         assert admit(s, plan, replace(o, quarter_import_kwh=0.03), clock, checked=True)[1]
-        if manual:
+        if recovering:
             assert proof["recovery_origin"] == reserve.used_at.isoformat()
-            bad = dict(current, manual=dict(current["manual"], reference_kwh=9.0))
-            assert admit(s, plan, replace(o, ev_progress=bad), clock, checked=True)[1]
             assert admit(s, plan, replace(o, ess_kwh=1.4), clock, checked=True)[1]
     assert await app.record_admission(s, plan, cutoff, None)
     assert app.store.get("accepted")["execution_admission"]["residual"]["remaining_kwh"] == pytest.approx(

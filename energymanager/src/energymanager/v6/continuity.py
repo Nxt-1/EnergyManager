@@ -17,8 +17,8 @@ from .linear import Miss
 from .proposals import compress, placements
 from .replay import Candidate, Replay, _waveform, replay
 from .request import Request
-from .scheduling import endpoint, screen
-from .service import Scope, entry
+from .scheduling import endpoint, plausible_supply
+from .service import entry
 
 
 @dataclass(frozen=True)
@@ -193,7 +193,7 @@ class Continuity:
         return True
 
     def proposals(
-        self, scope: Scope, support: bool, note: Callable[[str], None]
+        self, support: bool, note: Callable[[str], None]
     ) -> Iterator[tuple[str, Order]]:
         req = self.req
         starts = self.kept.candidate.starts
@@ -235,7 +235,7 @@ class Continuity:
                         if (
                             len(selected) > 1
                             and req.appliances
-                            and screen(req, compress(proposed, starts, {}), scope) is None
+                            and not plausible_supply(req, compress(proposed, starts, {}))
                         ):
                             note(mode + " retained blocked group")
                             continue
@@ -269,7 +269,7 @@ class Continuity:
                         note(mode + " duplicate")
                         break
                     seen.add(attempt)
-                    if req.appliances and screen(req, attempt, scope) is None:
+                    if req.appliances and not plausible_supply(req, attempt):
                         note(mode + " supply screen")
                         continue
                     yield mode, attempt

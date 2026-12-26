@@ -15,7 +15,6 @@ from .authority import ceilings
 from .capture import capture
 from .linear import OBJECTIVE_TOLERANCE
 from .request import QUARTER, Request, quarter, envelope
-from .service import reference
 
 
 def acknowledged(before: dict[str, Any], now: dict[str, Any], at: datetime) -> bool:
@@ -270,7 +269,6 @@ def residual(
         and meter == o.at
         and not gap["forecast_ev_kwh"]
         and not (s.execution or {}).get("ess_reserve_recovery")
-        and not (original.get("manual") or {}).get("enabled")
         and all(instant(k) > q for k, _ in grants[0]["caps"])
         and not any(
             instant(row["start"]) < at
@@ -290,39 +288,6 @@ def residual(
     if any(g.kind == "trip" for g in s.goals):
         return None
     work = envelope(s.goals, at, req.end, o.ev_kwh, c, s.policy)
-    manual = progress.get("manual") or {}
-    dose = 0.0
-    if manual.get("enabled"):
-        before = original.get("manual") or {}
-        ref = reference(req)
-        keys = (
-            "id",
-            "goal",
-            "quantity_kwh",
-            "limit_kwh",
-            "reference_kwh",
-            "target_kwh",
-            "capacity_kwh",
-            "efficiency",
-            "counter_source",
-        )
-        if (
-            not ref
-            or not ref.usable
-            or any(manual.get(k) != before.get(k) for k in keys)
-            or manual["status"] != "active"
-            or abs(manual["delivered_kwh"] - before["delivered_kwh"] - credit) > 1e-9
-        ):
-            return None
-        dose = ref.dose
-        amount = min(
-            manual["quantity_kwh"] - manual["delivered_kwh"], ref.ceiling - o.ev_kwh, ref.allowance - credit
-        )
-        if amount <= dose or amount <= gap["ev_max_kwh"]:
-            return None
-        work = [(due, kwh) for due, kwh in work if due < ref.end] + [(ref.end, amount)]
-    elif (original.get("manual") or {}).get("enabled"):
-        return None
     need = work[-1][1] if work else 0.0
     recovery = (s.execution or {}).get("ess_reserve_recovery")
     if recovery and (o.ess_kwh >= c.ess_automatic_kwh or o.ess_kwh != old.ess_kwh):
@@ -362,11 +327,9 @@ def residual(
             - power * (right - due).total_seconds() * c.ev_efficiency / 3600
             + gap["forecast_before_meter_kwh"]
             - before_counter
-            < amount - (dose if due == work[-1][0] else 0.0) - 1e-9
+            < amount - 1e-9
             for due, amount in work
         ):
-            return None
-        if manual.get("enabled") and power and right > work[-1][0]:
             return None
         net = row["background_kw"] - row["pv_ac_kw"]
         passive = max(0.0, net - min(c.ac_discharge_kw, c.ac_discharge_efficiency * row["pv_dc_kw"]))
@@ -376,7 +339,7 @@ def residual(
         cell.total += hours * f["import_kw"][i]
         cell.segments.append((left, right, f["import_kw"][i], passive))
     forecast = need - gap["forecast_before_meter_kwh"] + before_counter
-    if before_counter > credit + 1e-9 or delivered > forecast + 1e-9 or delivered < forecast - dose - 1e-9:
+    if before_counter > credit + 1e-9 or delivered > forecast + 1e-9 or delivered < forecast - 1e-9:
         return None
     if q not in cells:
         return None
@@ -391,7 +354,7 @@ def residual(
     proofs = []
     for grant in grants:
         proof = certify_scope(
-            req, grant, at, work, delivered, dose, gap, cells, plan["status"] == "consented"
+            req, grant, at, work, delivered, gap, cells, plan["status"] == "consented"
         )
         if proof is not None:
             proofs.append(proof)
@@ -448,7 +411,6 @@ def certify_scope(
     adoption: datetime,
     work: list[tuple[datetime, float]],
     forecast: float,
-    dose: float,
     gap: dict[str, Any],
     cells: dict[datetime, Balance],
     consented: bool,
@@ -457,7 +419,7 @@ def certify_scope(
 
     Even a continuous alternative must fund all checkpoints and minimum
     profile overlap by this edge. For conditional excess, hold the verified
-    tape fixed. Its battery delivery can differ from a minimum manual dose.
+    tape fixed.
     Count usable ESS supply and DC once across the entire prefix.
     """
     expiry = instant(grant["expiry"])
@@ -477,12 +439,12 @@ def certify_scope(
     lower = sum(v.net for _, v in prefix)
     uncertainty = gap["import_max_kwh"]
     if "ev" in members:
-        if not work or work[-1][0] > end or work[-1][1] <= gap["ev_max_kwh"] + dose + 1e-9:
+        if not work or work[-1][0] > end or work[-1][1] <= gap["ev_max_kwh"] + 1e-9:
             return None
         # A counter newer than the meter may already include some delivery
         # inside this prefix. Remove that entire difference for necessity.
         lower += forecast / c.ev_efficiency
-        uncertainty += (gap["ev_max_kwh"] + dose + max(0.0, forecast - work[-1][1])) / c.ev_efficiency
+        uncertainty += (gap["ev_max_kwh"] + max(0.0, forecast - work[-1][1])) / c.ev_efficiency
     for name in members - {"ev"}:
         task = jobs[name]
         curve = task.curve()

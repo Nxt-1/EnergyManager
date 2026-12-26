@@ -5,7 +5,6 @@ import {
 import {journeyEnergyKwh, userMessage} from './display.js';
 import {evControlActivityModel, evDiagnosisMarkup, evStatusMarkup} from './ev-status.js';
 import {hasTextSelection} from './text-selection.js';
-import {ManualSoC} from './manual-soc.js';
 import {TripCalendarPage} from './trip-calendar.js';
 
 const hour = 3600000;
@@ -129,7 +128,6 @@ export function evSchedule(state) {
 }
 
 function goalStatus(goal, progressUsable) {
-  if (goal.status === 'reference_required') return 'Manual SoC applies to a different goal';
   if (goal.status === 'unknown') return 'Return SoC unknown';
   if (goal.status === 'progress_unavailable') return progressUsable ? 'Awaiting recalculation' : 'Progress unavailable';
   if (goal.shortfall_kwh > 0.001) return `${number(goal.shortfall_kwh)} kWh shortfall`;
@@ -142,7 +140,6 @@ export class EVSchedulePage {
     this.root = root;
     this.entities = actions.entities;
     this.tripCalendar = actions.tripCalendar || new TripCalendarPage(actions.api, actions.dateTimePicker);
-    this.manual = new ManualSoC(root, body => actions.manual(body), () => this.updateStatus(this.state));
     root.addEventListener('change', async event => {
       if (!event.target.matches('[data-ev-control-toggle]') || this.evControlBusy) return;
       this.evControlBusy = true;
@@ -229,7 +226,7 @@ export class EVSchedulePage {
     const calendarScroll = [...this.tripCalendar.root?.querySelectorAll?.('.fc-scroller') || []]
       .map(element => ({element, top:element.scrollTop, left:element.scrollLeft}));
     const active = this.root.getRootNode().activeElement;
-    if (this.manual.focused || this.manual.busy || this.tripCalendar.busy || this.tripCalendar.root?.contains(active)) {
+    if (this.tripCalendar.busy || this.tripCalendar.root?.contains(active)) {
       this.deferredRender = true;
       this.updateStatus(state);
       return;
@@ -244,7 +241,6 @@ export class EVSchedulePage {
       .filter(button => button.getAttribute(focusAttribute) === focusValue) : [];
     const focusIndex = matchingButtons.indexOf(focused);
     this.state = state;
-    this.manual.update(state);
     const schedule = evSchedule(state);
     const zone = state.policy.timezone;
     const clock = instant => new Date(instant).toLocaleTimeString('en-GB', {
@@ -354,21 +350,19 @@ export class EVSchedulePage {
   updateStatus(state) {
     this.state = state;
     this.tripCalendar.update(state);
-    this.manual.update(state);
     const card = this.root.querySelector('#ev-live-status');
     if (!card) return;
     this.sourceTechnicalExpanded = card.querySelector('[data-ev-source-technical]')?.open ?? this.sourceTechnicalExpanded;
     const focused = this.root.getRootNode().activeElement;
     const focusAttribute = card.contains(focused) ?
-      ['data-ev-phase', 'data-ev-history', 'data-ha-entities', 'data-ev-sources', 'data-ev-manual-value', 'data-ev-manual-toggle'].find(name => focused.hasAttribute(name)) : null;
+      ['data-ev-phase', 'data-ev-history', 'data-ha-entities', 'data-ev-sources'].find(name => focused.hasAttribute(name)) : null;
     const focusValue = focusAttribute ? focused.getAttribute(focusAttribute) : null;
-    if (this.deferredRender && !this.manual.focused && !this.manual.busy && !this.tripCalendar.busy &&
+    if (this.deferredRender && !this.tripCalendar.busy &&
         !this.tripCalendar.root?.contains(focused)) {
       this.render(state);
       return;
     }
-    // Keep the header/input nodes alive during polling, typing and HTTP latency.
-    // Replacing a focused number field loses touch/keyboard editing state.
+    // Keep the hardware switch focused when the readings change.
     const fresh = document.createElement('div');
     fresh.innerHTML = evStatusMarkup(state, this);
     const body = card.querySelector('.ev-status-body');
@@ -380,7 +374,6 @@ export class EVSchedulePage {
     }
     const message = card.querySelector('[data-ev-control-message]');
     if (message) message.textContent = this.evControlError || (this.evControlBusy ? 'Saving…' : state.ev_control?.reason || '');
-    this.manual.sync();
     this.updateActivity();
     if (focusAttribute) card.querySelector(`[${focusAttribute}="${focusValue}"]`)?.focus({preventScroll:true});
   }

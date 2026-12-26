@@ -182,19 +182,24 @@ async def test_superseding_pending_archive_keeps_replacement_and_prior_authority
         store.close()
 
 
-@pytest.mark.parametrize("mode", ["manual", "manual_advisory", "bosch", "bosch_conflict"])
+@pytest.mark.parametrize("mode", ["unavailable", "stuck", "bosch", "bosch_conflict"])
 async def test_default_worker_publishes_joint_results(tmp_path, monkeypatch, mode):
     from test_appliance_planning import task
-    from test_ev_feedback import confirm, goal, manual_update
+    from test_ev_feedback import goal, missing
     from test_ev_progress import C, P, update
     from energymanager.ev_progress import EVProgress
 
-    if mode.startswith("manual"):
-        store = Store(tmp_path / "manual.sqlite")
+    if mode in ("unavailable", "stuck"):
+        store = Store(tmp_path / "feedback.sqlite")
         progress = EVProgress(store)
         update(progress, 0, 100)
-        requirement = confirm(progress, soc=49.9, g=goal(3600))
-        observation = manual_update(progress, 0, 100, requirement)
+        if mode == "stuck":
+            update(progress, 5, 101.56)
+            observation = update(progress, 905, 101.56)
+        else:
+            observation = missing(progress, 5, 100)
+        assert observation.ev_state_known and observation.ev_progress["feedback_incident"]
+        requirement = goal(4505, target=55)
         base = tiny(hours=1)
         shift = observation.at - base.observation.at
         snapshot = replace(
@@ -231,19 +236,6 @@ async def test_default_worker_publishes_joint_results(tmp_path, monkeypatch, mod
         else:
             snapshot = replace(snapshot, appliance=task(snapshot))
     at = snapshot.intervals[0].start
-    if mode == "manual_advisory":
-        snapshot = replace(
-            snapshot,
-            goals=(
-                *snapshot.goals,
-                replace(
-                    requirement,
-                    id="successor",
-                    deadline=at + timedelta(hours=1, minutes=30),
-                    target_soc_percent=52,
-                ),
-            ),
-        )
     snapshot = replace(
         snapshot,
         intervals=(
@@ -288,10 +280,10 @@ async def test_default_worker_publishes_joint_results(tmp_path, monkeypatch, mod
         assert plan["format"] == 6
         if mode.startswith("bosch"):
             assert plan["appliance"]["planned_start"]
-        elif mode == "manual":
-            assert max(plan["flows"]["ev_energy"]) == pytest.approx(snapshot.ev_ceiling_kwh)
         else:
-            assert not plan["manual_advisory"]["executable"]
+            assert plan["goals"][0]["status"] == "met"
+            assert max(plan["flows"]["ev_energy"]) >= C.ev_capacity_kwh * .55 - 1e-8
+            assert "manual_advisory" not in plan
     finally:
         await app.close()
         store.close()

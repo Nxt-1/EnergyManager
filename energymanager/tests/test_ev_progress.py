@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from energymanager.domain import Capabilities, Goal, Observation, Policy, Snapshot
+from energymanager.domain import Capabilities, Observation, Policy, Snapshot
 from energymanager.ev_progress import EVProgress, meter_lag_kwh
 from energymanager.live_inputs import Reading
 from energymanager.store import Store
@@ -200,14 +200,12 @@ def test_fresh_soc_during_counter_gap_does_not_double_credit_overlapping_deliver
 def test_known_trip_return_requires_new_vehicle_information_even_with_counter(tmp_path):
     store = Store(tmp_path / "progress.sqlite")
     progress = EVProgress(store)
-    goal = Goal("trip", "SYNTHETIC away", AT + timedelta(seconds=10), kind="trip",
-                return_at=AT + timedelta(seconds=15), distance_km=20)
-    progress.update(sample(), meter(0, 100), "sensor.synthetic_eto", C, P, (goal,))
-    progress.update(sample(5, connected=False), meter(5, 100), "sensor.synthetic_eto", C, P, (goal,))
-    old = progress.update(sample(20, vehicle_at=AT), meter(20, 100), "sensor.synthetic_eto", C, P, (goal,))
+    progress.update(sample(), meter(0, 100), "sensor.synthetic_eto", C, P)
+    progress.update(sample(5, connected=False), meter(5, 100), "sensor.synthetic_eto", C, P)
+    old = progress.update(sample(20, vehicle_at=AT), meter(20, 100), "sensor.synthetic_eto", C, P)
     assert not old.ev_state_known and not old.ev_progress["usable"]
     new = progress.update(sample(25, soc=20, vehicle_at=AT + timedelta(seconds=25)),
-                          meter(25, 100), "sensor.synthetic_eto", C, P, (goal,))
+                          meter(25, 100), "sensor.synthetic_eto", C, P)
     assert new.ev_state_known and new.ev_kwh == 20
     assert update(progress, 30, 100.1, soc=20).ev_kwh == pytest.approx(20.09)
     store.close()
@@ -267,19 +265,16 @@ def test_stationary_total_is_valid_at_rest_but_stalled_delivery_requires_real_re
     store.close()
 
 
-@pytest.mark.parametrize("scheduled", [False, True])
-def test_return_uses_unchanged_soc_once_without_erasing_the_counter_ledger(tmp_path, scheduled):
+def test_return_uses_unchanged_soc_once_without_erasing_the_counter_ledger(tmp_path):
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
-    goal = Goal("trip", "SYNTHETIC trip", AT + timedelta(seconds=10), kind="trip", distance_km=20)
-    goals = (goal,) if scheduled else ()
     update(progress, 0, 100)
     update(progress, 5, 100.2)
-    progress.update(sample(10, connected=False), meter(10, 100.2), "sensor.synthetic_eto", C, P, goals)
+    progress.update(sample(10, connected=False), meter(10, 100.2), "sensor.synthetic_eto", C, P)
     store.close()
     store = Store(tmp_path / "synthetic.sqlite")
     progress = EVProgress(store)
-    returned = progress.update(sample(20), meter(20, 100.2), "sensor.synthetic_eto", C, P, goals)
+    returned = progress.update(sample(20), meter(20, 100.2), "sensor.synthetic_eto", C, P)
     assert returned.ev_state_known and not returned.ev_progress["reconciliation_required"]
     assert returned.ev_kwh == 22.932 and returned.ev_progress["uncertain"]
     assert returned.ev_progress["credited_kwh"] == pytest.approx(.18)
@@ -397,14 +392,15 @@ def test_synthetic_ford_return_and_persisted_post_trip_recover_without_a_new_sam
         state = store.get("ev_progress")
         state.update(unknown_return=True, reconcile_after=state.pop("away_since"), uncertain=True)
         store.save_ev_progress(state)
-        app.ev_progress.feedback.incident("post_trip", back)
-        app.ev_progress.feedback.save()
+        old = store.get("ev_feedback")
+        old["incident"] = {"id": "old-return", "cause": "post_trip", "at": back.isoformat()}
+        store.put("ev_feedback", old)
         app = Application(store, snapshot=snapshot, ha=ha, demo=False)
     o = observe(back, "on")
     assert o.connected and o.ev_state_known and o.ev_kwh == pytest.approx(36.738)
     assert o.ev_observed_at is None and o.ev_progress["vehicle_observed_at"] is None
     assert o.ev_progress["usable"] and o.ev_progress["uncertain"]
-    assert not o.ev_progress["manual"] and not o.ev_progress["feedback_incident"]
+    assert "manual" not in o.ev_progress and not o.ev_progress["feedback_incident"]
     assert progress_warning(o, back, ()) is None
     assert app.ev_progress.state["reconciled_counter_kwh"] == 1139.181
     assert "report_changed_at" not in app.ev_progress.state
@@ -415,6 +411,31 @@ def test_synthetic_ford_return_and_persisted_post_trip_recover_without_a_new_sam
     notices = store.get("ev_feedback").get("notices", {})
     assert not any(key.startswith("ev-feedback:") for key in notices)
     assert len(notices) == int(upgrade)
+    store.close()
+
+
+def test_ford_availability_change_does_not_revoke_a_usable_plan(tmp_path):
+    from energymanager.adapters import HomeAssistantAdapter
+    from energymanager.service import Application
+    from test_first_slice import tiny
+
+    entities = {key: "sensor.synthetic_" + key for key in ("connected", "ev_soc", "ev_total_kwh", "ev_phases")}
+    ha = HomeAssistantAdapter("http://127.0.0.1/api", entities)
+    store = Store(tmp_path / "synthetic.sqlite")
+    app = Application(store, snapshot=replace(tiny(), capabilities=C), ha=ha, demo=False)
+    app.now = lambda: AT
+    ha.inputs.update({"connected": {"state": "on"}, "ev_phases": {"state": "1"}}, AT, pushed=True)
+    for seconds, percent, energy in ((0, "43", 100), (5, "unavailable", 100.1), (10, "43", 100.2)):
+        at = AT + timedelta(seconds=seconds)
+        ford = {"state": percent, "attributes": {"unit_of_measurement": "%"}}
+        ha.inputs.update({"ev_soc": ford, "ev_total_kwh": {"state": str(energy),
+                          "attributes": {"unit_of_measurement": "kWh"}}}, at, pushed=True)
+        app.observe(ha.with_ev_readings(sample(seconds), C, ford), live=True)
+        if not seconds:
+            app.ev_valid = app.ess_valid = True
+        assert app.ev_valid and app.ess_valid and app.observation.ev_state_known
+        assert app.observation.ev_kwh == pytest.approx(.43 * C.ev_capacity_kwh + (energy - 100) * C.ev_efficiency)
+        assert bool(app.observation.ev_progress["feedback_incident"]) == (seconds == 5)
     store.close()
 
 

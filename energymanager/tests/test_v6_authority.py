@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 from test_v6_replay import MIN, SEC
-from test_v6_service import manual, search, short
+from test_v6_service import concurrent, remove_vehicle_reading, search, short
 
 from energymanager.domain import Goal
 from energymanager.v6.authority import (
@@ -158,26 +158,13 @@ def test_16_mid_quarter_measured_peak_and_nonadditive_overlap():
     assert req.policy.automatic_peak_kw == 3.5
 
 
-def test_05_09_15_16_manual_and_recovery():
+def test_05_15_16_automatic_and_recovery():
     a = mixed()
-    g = a["goals"][0]
     a["caps"] = replace(a["caps"], ac_charge_kw=2.0, battery_charge_kw=2.0, ess_min_kwh=1.4)
     a["reserve"].used_at = a["start"] - 240 * MIN
-    a["context"].update(
-        manual=dict(
-            manual()["context"]["manual"],
-            goal=g.id,
-            revision=g.revision,
-            deadline=g.deadline.isoformat(),
-            target_kwh=g.target(a["caps"], a["policy"]),
-            reference_kwh=10.0,
-            delivered_kwh=0.0,
-        ),
-        counter=dict(available=True, segment="abc", source="energy", battery_kwh=0.0),
-    )
     s = search(a)
     assert s.mode == "automatic", s.misses[:5]
-    assert s.manual_trials == 1 and s.best.audit.priority.remaining < 1e-9
+    assert s.best.audit.priority.remaining < 1e-9
     assert s.best.audit.charged == pytest.approx(0.298425)
     assert s.certificate.excess_kwh == pytest.approx(0.1865833333333)
     assert len(s.best.audit.runs) == 1
@@ -237,14 +224,14 @@ async def test_16_18_worker_existing_permission_then_cancellation():
     assert replay.disposition() == "partial"
 
 
-def test_05_09_16_17_walkthrough_withdrawal():
-    a = manual()
+def test_05_06_16_17_walkthrough_withdrawal():
+    a = concurrent()
     a["context"]["permissions"] = [dict(id="cancel", expiry=a["start"] + 15 * MIN)]
     s = search(a)
-    assert s.manual_trials == 1 and s.best.audit.charged == pytest.approx(4.0)
+    assert s.best.audit.charged == pytest.approx(4.0)
     assert s.best.audit.priority and not s.grants
     a["context"]["permissions"] = []
-    a["context"]["counter"]["segment"] = "incompatible"
+    remove_vehicle_reading(a)
     t = search(a)
     assert t.disposition() == "independent" and not t.grants and not t.certificate
     assert t.best.audit.charged == 0 and t.best.audit.priority
@@ -373,12 +360,11 @@ def test_16_18_attained_waveform_recovers_and_recertifies(monkeypatch):
     assert authorized(req, c, c.witness) == c.witness.audit
 
 
-def test_05_09_16_17_18_real_grant_counter_and_meter_change(monkeypatch):
+def test_05_06_16_17_18_real_grant_vehicle_and_meter_change(monkeypatch):
     from energymanager.v6.authority import Permit
 
-    a = manual()
+    a = concurrent()
     a["goals"] = (replace(a["goals"][0], deadline=a["start"] + 150 * MIN), *a["goals"][1:])
-    a["context"]["manual"]["deadline"] = a["goals"][0].deadline.isoformat()
     a["caps"] = replace(a["caps"], maximum_current_a=12, phases=(1,), ac_discharge_kw=0.0)
     at = a["start"]
     a["observation"] = replace(a["observation"], monthly_peak_kw=3.5)
@@ -391,7 +377,7 @@ def test_05_09_16_17_18_real_grant_counter_and_meter_change(monkeypatch):
         replace(move, ready=at + 15 * MIN, deadline=at + 25 * MIN),
     )
     s = search(a)
-    assert s.mode == "review" and s.manual_trials == 1 and not s.best
+    assert s.mode == "review" and not s.best
     c = s.certificate
     permit = Permit(s.request, c, answer(s.request, c))
     a["context"]["permissions"] = [dict(id=c.identity, expiry=c.expires)]
@@ -408,18 +394,18 @@ def test_05_09_16_17_18_real_grant_counter_and_meter_change(monkeypatch):
         patch.setattr(planning, "evaluate", fail)
         t.run()
     assert "miss after retained proof" in t.misses and kept == [t.best] and t.retained == permit
-    assert t.disposition() == "verified" and len(t.grants) == 1 and t.manual_trials == 1
+    assert t.disposition() == "verified" and len(t.grants) == 1
     assert t.best.audit.charged == pytest.approx(4.0) and t.best.audit.priority
     assert t.best.audit.runs[0].running and len(t.best.audit.runs) == 3
     assert t.best.audit.imports[0][1] > 0.875
     a["context"]["permissions"] = []
-    a["context"]["counter"]["segment"] = "incompatible"
+    remove_vehicle_reading(a)
     a["observation"] = replace(a["observation"], monthly_peak_kw=4.0)
     a["readings"] = tuple(replace(r, value=4.0) if r.field == "monthly_peak_kw" else r for r in a["readings"])
     req = Request.capture(**a)
     z = Search(req, req.deadline, lambda _: None, lambda _: None, permits=(permit,))
     z.run()
-    assert z.disposition() == "independent" and not z.grants and z.manual_trials == 0
+    assert z.disposition() == "independent" and not z.grants
     assert z.best.audit.charged == 0 and z.best.audit.priority
     assert len(z.best.audit.runs) == 3 and z.best.audit.runs[0].running
     assert existing_ledger(req)[0][1] == 1.0 and req.policy.automatic_peak_kw == 3.6

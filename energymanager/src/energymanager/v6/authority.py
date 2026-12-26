@@ -22,7 +22,7 @@ from .recovery import earlier
 from .replay import Candidate, _waveform, replay
 from .startup import check_starts, contacts
 from .request import QUARTER, Event, Request, envelope, quarter
-from .service import Delivery, Scope, idle_commands
+from .service import Scope, idle_commands
 
 Ledger = tuple[tuple[datetime, float], ...]
 
@@ -69,7 +69,6 @@ def require_domain(req: Request, scope: Scope, grants: tuple[Grant, ...]) -> Non
         scope != Scope.capture(req)
         or scope.unknown
         or scope.terminal_unknown
-        or (scope.manual and not scope.manual.usable)
     ):
         raise Miss("Incomplete service domain")
     # A permission descriptor alone cannot establish its residual proof.
@@ -133,10 +132,8 @@ def covering(req: Request, scope: Scope, deadline: float, grants: tuple[Grant, .
     return Need(req.digest, evidence_key(req), tuple(base.items()), tuple(bounds), tuple(higher))
 
 
-def required_limit(req: Request, scope: Scope) -> float:
+def required_limit(req: Request) -> float:
     """Credit only unavoidable delivery that precedes the respective target."""
-    if scope.manual:
-        return scope.manual.allowance
     wave = _waveform(req, idle_commands(req), [])
 
     def delivered(end: datetime) -> float:
@@ -200,7 +197,7 @@ class Certificate:
 
 
 def service_end(
-    req: Request, scope: Scope, candidate: Candidate, *, ev_only: bool = False
+    req: Request, candidate: Candidate, *, ev_only: bool = False
 ) -> tuple[datetime, tuple[str, ...]]:
     # EV service is cumulative. A group of appliance and EV obligations
     # requires revalidation on a change to any member.
@@ -211,18 +208,8 @@ def service_end(
         if not ev_only
     }
     goals = envelope(req.goals, req.start, req.end, req.observation.ev_kwh, req.caps, req.policy)
-    if goals or (scope.manual and scope.manual.allowance > scope.manual.dose):
-        required = (
-            min(
-                required_limit(req, scope),
-                sum(
-                    row.ev_kw * req.caps.ev_efficiency * (row.end - row.start).total_seconds() / 3600
-                    for row in candidate.dispatch
-                ),
-            )
-            if scope.manual
-            else required_limit(req, scope)
-        )
+    if goals:
+        required = required_limit(req)
         # Later optional energy must not extend the life of EV support.
         cumulative = 0.0
         for row in candidate.dispatch:
@@ -296,7 +283,7 @@ def fixed_excess(
     deadline = min(deadline, req.deadline)
     candidate = seed.candidate
     fixed = Order(candidate.commands, candidate.starts)
-    if seed.audit.charged > required_limit(req, scope) + 1e-9:
+    if seed.audit.charged > required_limit(req) + 1e-9:
         raise Miss("Optional delivery in required witness")
     # Rebuild after projection, including any attained contact. No second
     # timing correction and no transfer of the earlier objective bound.
@@ -312,7 +299,7 @@ def fixed_excess(
     excess = sum(max(0.0, imports[q] - base) for q, base in need.existing)
     seed_imports = dict(seed.audit.imports)
     upper = max(4 * (seed_imports[q] - base) for q, base in need.existing)
-    end, support = service_end(req, scope, candidate)
+    end, support = service_end(req, candidate)
     cert = Certificate(need, seed, witness, caps, m.excess_dual, m.excess_lower, excess, upper, end, support)
     return cert
 
@@ -376,10 +363,10 @@ def check(req: Request, cert: Certificate, grants: tuple[Grant, ...] = ()) -> No
         witness.candidate.starts,
     ):
         raise Miss("Changed physical proof domain")
-    if (cert.expires, cert.support) != service_end(req, scope, witness.candidate):
+    if (cert.expires, cert.support) != service_end(req, witness.candidate):
         raise Miss("Stale support")
-    if seed.audit.charged > required_limit(req, scope) + 1e-9 or any(
-        not supported(scope, g) for g in seed.audit.goals
+    if seed.audit.charged > required_limit(req) + 1e-9 or any(
+        g.status != "met" for g in seed.audit.goals
     ):
         raise Miss("Invalid required-only witness")
     for result, limits in ((seed, trial_limits(req, need)), (witness, ceilings(req, need, seed.audit))):
@@ -516,10 +503,8 @@ def authorized(
 
 def independent_domain(req: Request, member: str, tape: Candidate) -> tuple[Request, Order]:
     """Remove only uncommitted competing demand. Preserve physical openings and deadlines."""
-    scope = Scope.capture(req)
     if (
-        scope.manual
-        or any(a.actual_start or a.standby_w for a in req.appliances)
+        any(a.actual_start or a.standby_w for a in req.appliances)
         or any(g.kind == "trip" for g in req.goals)
     ):
         raise Miss("Cannot isolate committed work")
@@ -589,7 +574,7 @@ def dispatch_audit(
     original = cert.witness.candidate
     if (original.commands, original.starts) != (c.commands, c.starts):
         raise Miss("Changed physical proof domain")
-    _, support = service_end(req, scope, c)
+    _, support = service_end(req, c)
     if support != cert.support:
         raise Miss("Changed support")
     limits = dict(existing_ledger(req, checked))
@@ -600,7 +585,7 @@ def dispatch_audit(
     rank = earlier(audit.priority, witness.priority, req.start) if audit.priority and witness.priority else 0
     if rank < 0 or (rank == 0 and allocation_rank(req, audit, limits) > allocation_rank(req, witness, limits)):
         raise Miss("Inferior dispatch under certificate")
-    if expected != audit or any(not supported(scope, x) for x in audit.goals):
+    if expected != audit or any(x.status != "met" for x in audit.goals):
         raise Miss("Invalid supported work")
     enforce(req, c, audit, checked)
     return audit
@@ -668,7 +653,7 @@ def suffix(
         _waveform(req, c.commands, events)
         if any(s.at < q + QUARTER and s.end > q for s in contacts(req, c.commands, events)):
             try:
-                check_starts(req, c, replay(req, req, c), Scope.capture(req),
+                check_starts(req, c, replay(req, req, c),
                              {t: max(v, limits.get(t, 0.)) for t, v in base.items()},
                              expiry=expiry, passive=passive,
                              surviving=max(req.policy.billing_floor_kw / 4, measured / 4, surviving.get(q, 0.)))
@@ -746,7 +731,7 @@ def current_grants(req: Request, permits: tuple[Permit, ...]) -> tuple[Grant, ..
             continue
         if json.loads(source.context_bytes)["permissions"]:
             continue
-        # Compare all observations, series, holds, manual evidence, EV work
+        # Compare all observations, series, holds, EV work
         # and opportunities. Omit only the new permission descriptors and
         # genuinely additional queued work from the prior proof comparison.
         added = {a.identity for a in req.appliances if a not in source.appliances and not a.actual_start}
@@ -783,12 +768,11 @@ def ledger(req: Request, grants: tuple[Grant, ...]) -> dict[datetime, float]:
 def enforce(req: Request, c: Candidate, audit: Assessment, grants: tuple[Grant, ...]) -> None:
     if not grants:
         return
-    scope = Scope.capture(req)
     ends = {f"appliance/{a.identity}": a.tail for a in audit.runs}
     if any("ev" in g.members for g in grants):
-        if any(not supported(scope, x) for x in audit.goals):
+        if any(x.status != "met" for x in audit.goals):
             raise Miss("Incomplete supported service")
-        ev_end, _ = service_end(req, scope, c, ev_only=True)
+        ev_end, _ = service_end(req, c, ev_only=True)
         ends["ev"] = ev_end
     if any(key not in ends for g in grants for key in g.members):
         raise Miss("Missing support")
@@ -800,9 +784,3 @@ def enforce(req: Request, c: Candidate, audit: Assessment, grants: tuple[Grant, 
     for expiry in {g.expiry for g in clipped}:
         surviving = ledger(req, tuple(g for g in clipped if g.expiry > expiry))
         suffix(req, c, audit, expiry, base, live, surviving)
-
-
-def supported(scope: Scope, goal: Delivery) -> bool:
-    return goal.status in ("met", "dose_guard") or bool(
-        scope.manual and goal.at > scope.manual.end and goal.status == "reference_required"
-    )

@@ -464,6 +464,9 @@ class Request(_FrozenBytes):
         for s in self.series:
             s.validate(self.start, self.end, self.policy)
         context = json.loads(self.context_bytes)
+        # Historical one-goal overrides must never become uncapped automatic work.
+        if context.get("manual") or ((obs.ev_progress or {}).get("manual") or {}).get("enabled"):
+            raise ValueError("Manual SoC is no longer supported")
         if "headroom_kwh" in context:
             zone = ZoneInfo(self.policy.timezone)
             for stamp, amount in context["headroom_kwh"].items():

@@ -53,11 +53,8 @@ from .recovery import earlier, fingerprint
 from .replay import Candidate, Command
 from .request import Request
 from .scheduling import (
-    advisory,
     conflict,
     economic_orders,
-    manual_orders,
-    screen,
     steady,
     service_windows,
     opening_block,
@@ -87,7 +84,6 @@ class Search:
     alternatives: list[Verified] = field(default_factory=list)
     summaries: list[tuple[Any, ...]] = field(default_factory=list)
     diagnostic: bool = True
-    manual_trials: int = 0
     continuity_trials: int = 0
     continuity_notes: list[str] = field(default_factory=list)
     certificate: Certificate | None = None
@@ -103,7 +99,6 @@ class Search:
     limits: dict[datetime, float] = field(init=False)
     grants: tuple[Grant, ...] = field(init=False)
     allow_peak: bool = True
-    advisory_evidence: dict[str, Any] | None = None
     resolutions: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -165,7 +160,7 @@ class Search:
             self.invalidate()
 
     def disposition(self) -> str:
-        if self.mode and (not self.best or not (self.scope.household or self.scope.partial)):
+        if self.mode and (not self.best or not self.scope.partial):
             return self.mode
         if self.proof and self.proof.kind != "connection_and_supply":
             return "conflict"
@@ -174,11 +169,9 @@ class Search:
         if self.scope.partial:
             return "partial" if self.proof or self.need else "unresolved"
         if (
-            self.scope.household
-            or self.scope.unknown
+            self.scope.unknown
             or self.scope.terminal_unknown
-            or (self.scope.manual and not self.scope.manual.usable)
-            or any(g.status in ("reference_required", "unknown") for g in self.best.audit.goals)
+            or any(g.status == "unknown" for g in self.best.audit.goals)
         ):
             return "independent"
         return "verified"
@@ -217,20 +210,15 @@ class Search:
         started = monotonic()
         self.progress(stage)
         try:
-            active = (
-                self.grants
-                if not self.scope.household
-                else tuple(g for g in self.grants if "ev" not in g.members)
-            )
             model = Joint(
                 self.request,
                 order=order,
                 scope=self.scope,
                 balanced=True,
-                existing_caps=ledger(self.request, active),
+                existing_caps=ledger(self.request, self.grants),
             )
             result = evaluate(model, self.cutoff, evidence=self.rejected)
-            enforce(self.request, result.candidate, result.audit, active)
+            enforce(self.request, result.candidate, result.audit, self.grants)
         except (Miss, ValueError) as err:
             self.misses.append(str(err))
             return
@@ -254,7 +242,7 @@ class Search:
         scope = Scope.capture(self.request) if certified else self.scope
         if not kept or not kept.audit.preferences.interruptions or not self.allow_peak:
             return
-        if scope.manual or scope.household or scope.unknown or self.independent:
+        if scope.unknown or self.independent:
             self.continuity_notes.append("Restricted service or independent proof")
             return
         # A new certificate needs both the peak and the fixed excess evaluation.
@@ -268,7 +256,7 @@ class Search:
             return
         proposals = Continuity(self.request, kept, available)
         for label, order in proposals.proposals(
-            scope, bool(certified or self.grants), self.continuity_notes.append
+            bool(certified or self.grants), self.continuity_notes.append
         ):
             if not available():
                 break
@@ -378,31 +366,6 @@ class Search:
                 self.record(self.seed)
             return
 
-    def complete(self) -> None:
-        # Keep a share of the remaining budget for the single refinement.
-        stop = monotonic() + max(0.0, self.cutoff - monotonic()) / 2
-        winner = None
-        score = None
-        existing = (
-            dict(self.need.existing)
-            if self.need
-            else dict(existing_ledger(self.request))
-            if self.grants
-            else None
-        )
-        for order in manual_orders(self.request, self.scope, stop):
-            rank = screen(self.request, order, self.scope, existing)
-            if rank is not None and (score is None or rank < score):
-                score, winner = rank, order
-        if winner and self.open():
-            self.manual_trials += 1
-            if self.need:
-                self.elevate(winner)
-            else:
-                self.trial(winner, "manual")
-        if self.best and self.open():
-            self.advisory_evidence = advisory(self.request, self.scope, self.best, self.cutoff)
-
     def pending(self) -> dict[str, Any] | None:
         if not self.proof or self.proof.kind == "connection_and_supply":
             return None
@@ -445,7 +408,6 @@ class Search:
         release = None
         if (
             json.loads(req.execution_bytes).get("capture", {}).get("application")
-            and not self.scope.manual
             and not any(a.asap for a in req.appliances)
         ):
             now = req.start + timedelta(seconds=max(0.0, monotonic() - req.started))
@@ -483,8 +445,6 @@ class Search:
                 break
             if conflict(revised, self.cutoff):
                 continue
-            if self.scope.manual and self.manual_trials:
-                break
             proposal = revised
             # A user cannot authorize a missed start. Seek an answerable
             # alternative using an existing future opportunity. This search
@@ -506,7 +466,6 @@ class Search:
                 c = trial.best.candidate
                 trial = Search(revised, self.cutoff, lambda _: None, self.progress, allow_peak=False)
                 trial.trial(Order(c.commands, c.starts), "verify change")
-            self.manual_trials += trial.manual_trials
             if trial.best and trial.disposition() == "verified":
                 self.resolutions.append(
                     dict(
@@ -541,7 +500,7 @@ class Search:
             self.progress("timing proposal")
             try:
                 seed = peak_seed(req, self.scope, self.need, order, self.cutoff, evidence=self.rejected)
-                alternative = peak_order(req, order, seed.candidate, required_limit(req, self.scope))
+                alternative = peak_order(req, order, seed.candidate, required_limit(req))
                 if alternative and self.open():
                     # The new fixed tape gets both solves. The guide belongs
                     # exclusively to the unchanged mobile fallback below.
@@ -611,7 +570,7 @@ class Search:
                 assert self.certificate
                 cert = self.certificate
                 # A changes electrical allocation only. No timing windows,
-                # new manual dose, service change or transfer of LP bounds.
+                # service change or transfer of LP bounds.
                 if self.open():
                     self.progress("A")
                     tape = cert.witness.candidate
@@ -675,7 +634,7 @@ class Search:
     def lower_service(self) -> None:
         # The covering proof applies under the old limits. Reuse the
         # partial comparator with *all* appliances still mandatory.
-        if not self.need or self.best or self.scope.manual or not self.open():
+        if not self.need or self.best or not self.open():
             return
         self.scope = replace(self.scope, partial=True)
         for starts in placements(self.request, executable=True):
@@ -732,7 +691,6 @@ class Search:
         if (
             not self.best
             and not self.proof
-            and not self.scope.manual
             and not self.scope.unknown
             and not self.scope.terminal_unknown
             and self.allow_peak
@@ -759,7 +717,7 @@ class Search:
         if not self.open():
             return
         self.retained_seed()
-        if self.prior and not self.scope.manual and not self.scope.unknown and not self.best:
+        if self.prior and not self.scope.unknown and not self.best:
             self.trial(self.prior, "prior schedule")
         if not self.open():
             return
@@ -767,26 +725,14 @@ class Search:
         if self.proof:
             self.resolve()
             return
-        if not self.best and not self.scope.unknown and not self.scope.manual:
+        if not self.best and not self.scope.unknown:
             self.proof = supply_proof(self.request)
             if self.proof:
                 self.scope = replace(self.scope, partial=True)
-        if self.scope.manual and self.scope.manual.usable:
-            if not self.manual_trials:
-                # Reserve the single physical refinement for the proven tier.
-                if not self.best:
-                    self.prove()
-                self.complete()
-            if self.best or not self.open():
-                return
-            self.scope = replace(self.scope, household=True)
-            self.limits = dict(
-                existing_ledger(self.request, tuple(g for g in self.grants if "ev" not in g.members))
-            )
         for starts in placements(self.request, executable=True):
             if not self.open():
                 break
-            if self.scope.unknown or self.scope.manual:
+            if self.scope.unknown:
                 self.trial(next(steady(self.request, starts, False)), "independent")
                 continue
             if self.scope.partial or self.scope.recovery:
@@ -979,8 +925,6 @@ def calculate(
             projection_changes=result.projection_changes,
             residuals=result.residuals,
             replay_seconds=result.replay_seconds,
-            household=search.scope.household,
-            manual_trials=search.manual_trials,
         )
         if on_checked:
             on_checked(latest.copy())
@@ -1034,8 +978,6 @@ def calculate(
         rival=search.rival,
         status=search.disposition(),
         proof=search.proof,
-        advisory=search.advisory_evidence,
-        manual_trials=search.manual_trials,
         options=search.resolutions,
         pending=search.pending(),
         alternatives=tuple(search.summaries),
@@ -1258,11 +1200,6 @@ def inspect_reply(request: Request, data: dict[str, Any], reply: dict[str, Any])
             return None
         candidate = _candidate(reply["candidate"])
         scope = Scope.capture(request, reply["status"] == "partial")
-        if reply.get("household"):
-            if reply["status"] != "independent":
-                raise ValueError("Invalid manual fallback")
-            scope = replace(scope, household=True)
-            grants = tuple(g for g in grants if "ev" not in g.members)
         if scope.partial:
             if reply.get("need"):
                 if not review:
@@ -1275,7 +1212,6 @@ def inspect_reply(request: Request, data: dict[str, Any], reply: dict[str, Any])
                 not cert
                 or cert.need != reply.get("need")
                 or peak != status
-                or scope.household
                 or cert.need.review != (reply["status"] == "consented")
             ):
                 raise ValueError("Invalid authorization witness")
@@ -1300,32 +1236,6 @@ def inspect_reply(request: Request, data: dict[str, Any], reply: dict[str, Any])
             audit = assess(request, candidate)
         else:
             audit = assess(request, candidate, scope, reply["audit"].priority)
-        advice = reply.get("advisory")
-        if advice and advice.get("status") == "hypothetical":
-            ref = scope.manual
-            witness = advice["witness"]
-            release = max((d.end for d in candidate.dispatch if d.ev_kw), default=request.hold)
-            if (
-                not ref
-                or not ref.usable
-                or advice["reference"] != ref.identity
-                or advice["request"] != request.digest
-                or witness.starts != candidate.starts
-                or not any(
-                    g.identity == advice["goal"]
-                    and g.revision == advice["revision"]
-                    and g.status == "reference_required"
-                    for g in audit.goals
-                )
-                or not advice["windows"]
-                or advice["windows"]
-                != tuple(
-                    (d.start, d.end, d.ev_kw) for d in witness.dispatch if d.start >= release and d.ev_kw
-                )
-                or assess(request, witness, replace(scope, advisory=True), advice["audit"].priority)
-                != advice["audit"]
-            ):
-                raise ValueError("Invalid manual advisory")
         if audit != reply["audit"]:
             raise ValueError("Service evidence mismatch")
         if audit.bill.score != reply["score"]:

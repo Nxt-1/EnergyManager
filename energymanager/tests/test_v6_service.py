@@ -13,7 +13,6 @@ from energymanager.v6.linear import Miss
 from energymanager.v6.planning import Planner, Search
 from energymanager.v6.replay import Command
 from energymanager.v6.request import Appliance, Period, Request
-from energymanager.v6.scheduling import advisory
 from energymanager.v6.service import Scope
 
 
@@ -54,7 +53,7 @@ def short(grid=2.2, reverse=False):
     return args
 
 
-def manual(next_target=35.0):
+def concurrent(next_target=35.0):
     at = START - 30 * SEC
     args = prices(
         inputs(
@@ -68,29 +67,11 @@ def manual(next_target=35.0):
         )
     )
     args["reserve"].used_at = at - 240 * MIN
-    g = Goal("manual", "Confirmed", at + 120 * MIN, 60.0)
+    g = Goal("required", "Required", at + 120 * MIN, 60.0)
     args["goals"] = (
         g,
         Goal("next", "Later", at + 240 * MIN, 100 * next_target / 60),
         Goal("trip", "Trip", at + 300 * MIN, kind="trip", distance_km=60.0, return_at=at + 400 * MIN),
-    )
-    args["context"].update(
-        manual=dict(
-            identity="manual:1",
-            goal=g.id,
-            revision=g.revision,
-            deadline=g.deadline.isoformat(),
-            target_kwh=36.0,
-            reference_kwh=30.0,
-            delivered_kwh=2.0,
-            enabled=True,
-            confirmed=True,
-            capacity_kwh=60.0,
-            efficiency=0.9,
-            counter_source="energy",
-            segment="abc",
-        ),
-        counter=dict(available=True, segment="abc", source="energy", battery_kwh=2.0),
     )
     args["appliances"] = (
         Appliance(
@@ -227,63 +208,32 @@ def test_05_10_partial_before_recovery(configured):
 
 
 @pytest.mark.parametrize("target", [35.0, 39.0])
-def test_05_09_17_manual_walkthrough(target):
-    a = manual(target)
+def test_05_17_automatic_walkthrough(target):
+    a = concurrent(target)
     s = search(a)
-    assert s.manual_trials == 1 and s.best
+    assert s.disposition() == "verified"
     plan = s.best.candidate
     assert plan.commands[0].amps == 0 and dict(plan.starts)["move"] >= s.request.start + 5 * MIN
     assert dict(plan.starts)["running"] < s.request.start and s.best.audit.priority
-    assert s.best.audit.charged == pytest.approx(4.0, abs=1e-9)
-    assert s.best.audit.goals[0].status == "met"
-    if target == 39.0:
-        assert s.disposition() == "independent" and s.best.audit.goals[1].status == "reference_required"
-        evidence = s.advisory_evidence
-        assert evidence["status"] == "hypothetical" and evidence["windows"][0][0] > s.request.start
-        assert evidence["need"] == pytest.approx(3.0)
-        from energymanager.v6.scheduling import advisory_due
+    assert s.best.audit.charged >= max(36, target) - 32 - 1e-9
+    assert all(g.status == "met" for g in s.best.audit.goals)
 
-        first = evidence["windows"][0][0]
-        assert advisory_due(s.request, evidence, first, current=s.request.digest, fresh=True)
-        assert not advisory_due(s.request, evidence, first, current="old", fresh=True)
-        assert not advisory_due(s.request, evidence, first, current=s.request.digest, fresh=False)
-        assert not advisory_due(s.request, evidence, s.request.start, current=s.request.digest, fresh=True)
-        assert not advisory_due(
-            s.request, evidence, evidence["windows"][-1][1], current=s.request.digest, fresh=True
-        )
-        with pytest.raises(Miss):
-            assess(s.request, evidence["witness"], s.scope, s.best.audit.priority)
-        assert advisory(s.request, s.scope, s.best, 0.0)["status"] == "unresolved"
+
+@pytest.mark.parametrize("location", ["context", "observation"])
+def test_09_retired_one_goal_override_never_becomes_automatic_authority(location):
+    a = concurrent()
+    legacy = {"enabled": True, "reference_kwh": 30, "limit_kwh": 36}
+    if location == "context":
+        a["context"]["manual"] = legacy
     else:
-        assert s.disposition() == "verified" and s.advisory_evidence is None
-    print("manual", s.disposition(), s.best.audit.charged, s.manual_trials, plan.starts)
+        a["observation"] = replace(a["observation"], ev_progress={"manual": legacy})
+    with pytest.raises(ValueError, match="Manual SoC"):
+        Request.capture(**a)
 
 
-@pytest.mark.parametrize("change", [{"segment": "other"}, {"source": "changed"}, {"available": False}])
-def test_09_counter_mismatch_keeps_household(change):
-    a = manual()
-    a["context"]["counter"].update(change)
-    s = search(a)
-    assert s.disposition() == "independent" and s.manual_trials == 0 and s.best.audit.charged == 0
-    assert len(s.best.candidate.starts) == 3 and s.best.audit.priority
-
-
-def test_09_separate_caps_and_minimum_dose():
-    args = manual()
-    args["context"]["manual"]["delivered_kwh"] = 3.0
-    args["context"]["counter"]["battery_kwh"] = 3.0
-    assert Scope.capture(Request.capture(**args)).manual.allowance == 3.0
-    args = manual()
-    args["context"]["manual"]["delivered_kwh"] = 1.0
-    args["context"]["counter"]["battery_kwh"] = 1.0
-    assert Scope.capture(Request.capture(**args)).manual.allowance == 4.0
-    args = manual()
-    args["observation"] = replace(args["observation"], ev_kwh=35.9999)
-    args["readings"] = tuple(
-        replace(r, value=35.9999) if r.field == "ev_kwh" else r for r in args["readings"]
-    )
-    s = search(args)
-    assert s.best.audit.charged == 0 and s.best.audit.goals[0].status == "dose_guard"
+def remove_vehicle_reading(args):
+    args["observation"] = replace(args["observation"], ev_state_known=False)
+    args["readings"] = tuple(r for r in args["readings"] if r.field != "ev_kwh")
 
 
 def test_06_unknown_stock_independent():
@@ -421,30 +371,14 @@ def test_06_10_short_trip_cannot_fund_later_delivery():
     assert s.best.candidate.commands[0].amps == 8
 
 
-def test_06_09_lower_successor_after_travel():
-    a = manual()
-    at = a["start"]
-    a["policy"] = replace(a["policy"], consumption_kwh_per_100km=20.0)
-    a["goals"] = (
-        a["goals"][0],
-        Goal("trip", "Trip", at + 150 * MIN, kind="trip", distance_km=110.0, return_at=at + 180 * MIN),
-        Goal("next", "Later", at + 450 * MIN, 100 * 23 / 60),
-    )
-    s = search(a)
-    assert s.best and s.best.audit.charged == pytest.approx(4.0)
-    e = s.advisory_evidence
-    assert e["need"] == pytest.approx(9.0) and e["windows"][0][0] >= at + 180 * MIN
-    assert e["audit"].goals[-1].status == "met"
-
-
-def test_05_09_10_17_tightened_manual_deadline():
+def test_05_10_17_tightened_deadline():
     from energymanager.v6.transport import _request
 
-    a = manual()
+    a = concurrent()
     a["appliances"] = (*a["appliances"][:2], replace(a["appliances"][2], deadline=a["start"] + 4 * MIN))
     s = search(a)
     assert s.disposition() == "conflict" and not s.best and s.proof.kind == "mean_finish"
-    assert s.manual_trials == 1 and len(s.resolutions) == 1
+    assert len(s.resolutions) == 1
     option = s.resolutions[0]
     assert s.pending()["running"] == (("running", a["start"] - 60 * SEC),)
     assert "move" in s.pending()["withheld"]
@@ -464,9 +398,9 @@ def test_05_18_priority_is_schedule_specific():
         assess(s.request, changed, s.scope, s.best.audit.priority)
 
 
-def test_09_removed_reference_keeps_running_cycle():
-    a = manual()
-    a["goals"] = a["goals"][1:]
+def test_06_unknown_vehicle_keeps_running_cycle():
+    a = concurrent()
+    remove_vehicle_reading(a)
     s = search(a)
     assert s.disposition() == "independent" and not s.best.audit.charged
     assert dict(s.best.candidate.starts)["running"] < s.request.start
@@ -481,19 +415,19 @@ def test_11_coincident_goals_credit_once():
 
 
 def test_05_17_permuted_walkthrough_preserves_service():
-    a = manual()
+    a = concurrent()
     a["appliances"] = tuple(replace(j, identity=str(i)) for i, j in enumerate(reversed(a["appliances"])))
     a["goals"] = a["goals"][::-1]
     s = search(a)
-    assert s.disposition() == "verified" and s.manual_trials == 1
+    assert s.disposition() == "verified"
     assert dict(s.best.candidate.starts)["0"] == s.request.start + 5 * MIN
     assert s.best.audit.charged == pytest.approx(4.0, abs=1e-9)
 
 
-def test_05_09_17_manual_reconsiders_costlier_placement():
+def test_05_17_reserve_reconsiders_costlier_placement():
     results = []
     for active in (False, True):
-        a = manual()
+        a = concurrent()
         at = a["start"]
         a["appliances"] = (*a["appliances"][:2], replace(a["appliances"][2], deadline=at + 15 * MIN))
         if not active:
@@ -501,8 +435,10 @@ def test_05_09_17_manual_reconsiders_costlier_placement():
         a["caps"] = replace(a["caps"], ac_charge_kw=4.0, battery_charge_kw=4.0, ess_min_kwh=3.0)
         split(a, {"purchase": (0.05, 0.5)}, 10)
         s = search(a)
-        assert s.disposition() == "verified" and s.manual_trials == 1
-        assert s.best.audit.charged == pytest.approx(4.0, abs=1e-9)
+        assert s.disposition() == "verified"
+        # Frozen 6.2.3 automatic dispatch at microsecond command resolution.
+        expected = 4.0000000013625 if active else 4.00000000004
+        assert s.best.audit.charged == pytest.approx(expected, abs=1e-9)
         results.append(s.best)
     ordinary, priority = results
     assert dict(ordinary.candidate.starts)["move"] == at + 5 * MIN
@@ -510,7 +446,7 @@ def test_05_09_17_manual_reconsiders_costlier_placement():
     assert priority.candidate.commands[1].at > ordinary.candidate.commands[1].at
     assert priority.audit.bill.cash > ordinary.audit.bill.cash
     assert priority.audit.priority.prefixes[2][1] == pytest.approx(0.4354166666666667)
-    print("combined manual cash", ordinary.audit.bill.cash, priority.audit.bill.cash)
+    print("combined automatic cash", ordinary.audit.bill.cash, priority.audit.bill.cash)
 
 
 def test_05_10_17_partial_must_keep_queued_run():
@@ -542,8 +478,8 @@ def test_17_later_combination_after_two_misses():
 
 
 @pytest.mark.parametrize("guarded", [True, False])
-def test_05_09_17_manual_commitment_is_counted(guarded):
-    a = manual()
+def test_05_17_commitment_is_counted(guarded):
+    a = concurrent()
     at = a["start"]
     a["appliances"] = (
         a["appliances"][0],
@@ -557,9 +493,10 @@ def test_05_09_17_manual_commitment_is_counted(guarded):
         a["execution"]["commitment_until"] = at + 60 * SEC
     a["execution"]["commitments"] = [dict(start=at, end=at + 60 * SEC, power_kw=power, phases=1)]
     s = search(a)
-    assert s.manual_trials == 1 and s.disposition() == "verified"
+    assert s.disposition() == "verified"
     assert s.best.candidate.dispatch[0].ev_kw == pytest.approx(power)
-    assert s.best.audit.charged == pytest.approx(4.0, abs=1e-9)
+    # Both automatic schedules meet the 4 kWh target at the same projected endpoint.
+    assert s.best.audit.charged == pytest.approx(4.0000000013625, abs=1e-9)
 
 
 def test_06_10_partial_reopens_after_known_return():
@@ -575,31 +512,6 @@ def test_06_10_partial_reopens_after_known_return():
     assert s.best.audit.goals[0].stock == pytest.approx(10 + 8 * .23 * .9 * (900 - 5 - 35) / 3600)
     assert s.best.audit.goals[1].stock > 5.7
     assert len([c for c in s.best.candidate.commands if c.amps]) == 2
-
-
-def test_05_09_17_18_failed_refinement_keeps_household(monkeypatch):
-    from energymanager.v6 import planning
-
-    actual = planning.evaluate
-    calls = []
-
-    def restricted(model, deadline, **kwargs):
-        calls.append((model.req.digest, deadline, model.scope.household))
-        if not model.scope.household:
-            raise Miss("manual refinement restricted miss")
-        return actual(model, deadline, **kwargs)
-
-    monkeypatch.setattr(planning, "evaluate", restricted)
-    s = search(manual())
-    assert s.manual_trials == 1 and sum(not h for _, _, h in calls) == 1
-    assert all(key == s.request.digest and deadline == s.cutoff for key, deadline, _ in calls)
-    assert s.disposition() == "independent" and not s.proof and s.best
-    assert s.best.audit.goals[0].status == "unresolved" and s.best.audit.charged == 0
-    assert s.best.audit.priority.remaining == pytest.approx(0.0)
-    assert len(s.best.audit.runs) == 3 and s.best.audit.runs[0].running
-    assert s.scope.manual.allowance == 4 and not s.advisory_evidence
-    with pytest.raises(Miss):
-        assess(s.request, s.best.candidate, Scope.capture(s.request), s.best.audit.priority)
 
 
 def test_10_17_elapsed_no_automatic_start():

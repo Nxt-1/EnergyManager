@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from math import isfinite
 
 from ..domain import instant
 from ..ev_timing import routine_off_remaining
@@ -15,75 +14,11 @@ from .request import Request
 
 
 @dataclass(frozen=True, slots=True)
-class Reference:
-    identity: str
-    goal: str
-    revision: int
-    end: datetime
-    allowance: float
-    ceiling: float
-    dose: float
-    usable: bool
-
-
-def reference(req: Request) -> Reference | None:
-    context = json.loads(req.context_bytes)
-    raw = context.get("manual")
-    if raw is None:
-        return None
-    c, o = req.caps, req.observation
-    try:
-        g = next(g for g in req.goals if g.id == raw["goal"])
-        start, target, earned = raw["reference_kwh"], raw["target_kwh"], raw["delivered_kwh"]
-        counter = context["counter"]
-        if not all(type(x) in (float, int) and isfinite(x) and x >= 0 for x in (start, target, earned)):
-            raise ValueError("Invalid reference quantities")
-        valid = (
-            raw["enabled"] is True
-            and raw["confirmed"] is True
-            and o.connected
-            and o.ev_state_known
-            and counter["available"] is True
-            and raw["counter_source"] == counter["source"]
-            and raw["segment"] == counter["segment"]
-            and bool(raw["segment"])
-            and bool(raw["counter_source"])
-            and raw["capacity_kwh"] == c.ev_capacity_kwh
-            and raw["efficiency"] == c.ev_efficiency
-            and g.revision == raw["revision"]
-            and g.deadline == instant(raw["deadline"])
-            and req.start < g.deadline <= req.end
-            and target == g.target(c, req.policy)
-            and start <= c.ev_capacity_kwh
-            and bool(raw["identity"])
-            and counter["battery_kwh"] == earned
-        )
-        limit = max(start, target)
-        remaining = max(0.0, min(target - start - earned, limit - o.ev_kwh)) if valid else 0.0
-        dose = (
-            c.minimum_current_a
-            * min(c.phases)
-            * c.voltage
-            * c.ev_efficiency
-            * req.policy.control_period_seconds
-            / 3600000
-        )
-        return Reference(raw["identity"], g.id, g.revision, g.deadline, remaining, limit, dose, valid)
-    except (StopIteration, KeyError, ValueError, TypeError, AttributeError):
-        # A stale/missing reference cannot authorize any new EV work.
-        # Leave the household planning path available.
-        return Reference("", "", 0, req.start, 0.0, 0.0, 0.0, False)
-
-
-@dataclass(frozen=True, slots=True)
 class Scope:
     partial: bool = False
-    manual: Reference | None = None
-    advisory: bool = False
     recovery: datetime | None = None
     unknown: bool = False
     terminal_unknown: datetime | None = None
-    household: bool = False
 
     @classmethod
     def capture(cls, req: Request, partial: bool = False) -> Scope:
@@ -111,7 +46,7 @@ class Scope:
             ),
             default=None,
         )
-        return cls(partial, reference(req), False, cutoff, not req.observation.ev_state_known, external)
+        return cls(partial, cutoff, not req.observation.ev_state_known, external)
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,8 +71,7 @@ class Justification:
     residual: float
 
 
-def outcomes(req: Request, trace: Replay, scope: Scope) -> tuple[Delivery, ...]:
-    manual = scope.manual
+def outcomes(req: Request, trace: Replay) -> tuple[Delivery, ...]:
     delivered = prior = 0.0
     limits: dict[datetime, float] = {}
     goals = []
@@ -158,17 +92,6 @@ def outcomes(req: Request, trace: Replay, scope: Scope) -> tuple[Delivery, ...]:
         for g in group:
             gap = None if stock is None else max(0.0, g.target - stock)
             status = "unknown" if gap is None else "met" if gap <= 1e-9 else "shortfall"
-            if status == "shortfall" and manual and (not scope.advisory or g.identity == manual.goal):
-                if scope.household:
-                    status = "unresolved"
-                elif (
-                    not manual.usable
-                    or g.at > manual.end
-                    or (g.identity == manual.goal and gap is not None and gap > manual.dose)
-                ):
-                    status = "reference_required"
-                elif g.identity == manual.goal and gap is not None and gap <= manual.dose:
-                    status = "dose_guard"
             # One chronological credit, even for coincident equal targets.
             # It never ranks competing service.
             goals.append(
@@ -190,33 +113,12 @@ def outcomes(req: Request, trace: Replay, scope: Scope) -> tuple[Delivery, ...]:
     return tuple(goals)
 
 
-def manual_check(req: Request, trace: Replay, scope: Scope) -> float:
-    manual = scope.manual
+def charged_energy(req: Request, trace: Replay) -> float:
     delivered = 0.0
     for seg in trace.segments:
         if not seg.ev_kw:
             continue
         delivered += seg.ev_kw * (seg.end - seg.start).total_seconds() * req.caps.ev_efficiency / 3600
-        if (
-            manual
-            and not scope.advisory
-            and (
-                not manual.usable
-                or seg.end > manual.end
-                or delivered > manual.allowance + 1e-9
-                or seg.ev_end_before_drive is None
-                or seg.ev_end_before_drive > manual.ceiling + 1e-9
-            )
-        ):
-            raise Miss("Manual scope exceeded")
-    if (
-        manual
-        and not scope.household
-        and not scope.advisory
-        and manual.usable
-        and manual.allowance - delivered > manual.dose + 1e-9
-    ):
-        raise Miss("Unverified manual completion")
     return delivered
 
 

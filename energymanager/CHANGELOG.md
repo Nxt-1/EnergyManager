@@ -1,3 +1,9 @@
+## 6.2.4 - Continue charging through Ford SoC interruptions
+
+- A missing or unchanged vehicle reading can trigger a warning while charging continues from the last usable battery estimate and measured go-e energy. When the sensor comes back with the same percentage, a temporary outage clears automatically.
+- If the battery estimate is unusable, for example after driving with no vehicle reading, only the affected EV work waits for usable data. Other devices can still be scheduled.
+- Removed the Manual SoC override. A saved override and its prompts expire on upgrade. Charging goals and the EV hardware control switch remain available. No settings changes are required.
+
 ## 6.2.3 - Start EV charging after long idle periods
 
 - An unchanged go-e energy total can no longer consume the car's remaining charge while the charger is idle or disconnected. This also applies to a confirmed manual SoC.

@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 26 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.2** – [ddc8dff](https://github.com/Nxt-1/EnergyManager/commit/ddc8dff5087818aba42e177d2c8436b990c5dcd6) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51967193917/job/160677736915). |
-| Last independently verified image | **6.2.2** – ddc8dff | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:3bc3e273ab90408bdfb626c287b4dc4243aac7a29af3051fc5c7d4dbc378b941`. |
+| Last confirmed publication | **6.2.3** - [088b6dc](https://github.com/Nxt-1/EnergyManager/commit/088b6dcd76d889609314d2114cdcbc774b9bdbd3) | [All six jobs passed, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/51971050618/job/160690077267). |
+| Last independently verified image | **6.2.3** - 088b6dc | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:eb874d9c9f9f9e289d4a066c1644c92d5c2416fa95643050f66da9484e02c9bf`. |
 | Last operator-reported installation | **6.1.21** | Operator reported using 6.1.21 on 24 December. |
 
 ## Active implementations
 
-**[EV meter timing](specifications/EV.md#delivered-energy-return-stock-and-reconciliation) – 6.2.3.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, branch `codex/ev-meter-623` from ddc8dff. User authorized removing historical delivery reservations and releasing directly to main. Offline replay restored the scheduled 6 A and 111 focused tests passed. See [evidence](VERIFICATION.md#623-ev-meter-timing). Confirm integrated CI, publication and registry provenance separately. No installation.
+**[EV feedback](specifications/EV.md#vehicle-soc-warnings) - 6.2.4.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, branch `codex/ev-feedback-624` from 088b6dc. User authorised removing Manual SoC, making Ford feedback warnings informational where measured progress is usable and releasing directly to main. [Upgrade and paired comparisons](VERIFICATION.md#624-ev-feedback) checked offline. Verify CI, publication and the registry image after the main push. No changes to go-e command acknowledgement (B) or installation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

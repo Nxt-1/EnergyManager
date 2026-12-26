@@ -2498,99 +2498,27 @@ test('recorder status failure and recovery update only the indicator while prese
 });
 
 
-import {ManualSoC, manualSoCMarkup, manualConfirmationGoal} from '../src/energymanager/assets/manual-soc.js';
-const manualFixture = () => ({now:'2026-11-10T20:00:00Z',policy:{timezone:'Europe/Brussels'},
-  capabilities:{ev_capacity_kwh:46.8},observation:{ev_progress:{estimated_kwh:23.4}},
-  ev_manual:{context:'synthetic-context',reference:null,reference_age_seconds:null,next_goal:{id:'synthetic-next',revision:2,
-    title:'SYNTHETIC morning <target>',target_percent:50,target_kwh:23.4,deadline:'2026-11-11T06:00:00Z'}}});
-
-test('compact manual switch reveals only a blank percent field, never a cached reference or confirmation form', () => {
-  const state=manualFixture();
-  const html=manualSoCMarkup(state,{open:true,value:'',dirty:false});
-  assert.match(html,/role="switch"/);assert.match(html,/value=""/);
-  assert.doesNotMatch(html,/Confirm|Cancel|goal|Entered|Progress sources|ev-manual-entry|12.hour/);
-});
-
-function manualEditor(submit=async()=>{}) {
-  const handlers=new Map(), calls=[];
-  const root={addEventListener:(name,fn)=>handlers.set(name,fn)};
-  const editor=new ManualSoC(root,async body=>{calls.push(body);await submit(body);},()=>{});
-  editor.update(manualFixture());
-  const target={matches:()=>true,value:'',checked:true};
-  const focus=()=>handlers.get('focusin')({target});
-  const input=value=>{target.value=value;handlers.get('input')({target});};
-  const blur=relatedTarget=>handlers.get('focusout')({target,relatedTarget});
-  const enter=()=>handlers.get('keydown')({target,key:'Enter',preventDefault(){}});
-  return {editor,calls,target,focus,input,blur,enter,change:checked=>handlers.get('change')({target:{...target,checked}})};
-}
-
-test('one human Enter commit plus blur sends one bounded request; partial digits and untouched blur send none', async () => {
-  let finish;const {editor,calls,focus,input,blur,enter,change}=manualEditor(()=>new Promise(resolve=>{finish=resolve}));
-  await change(true);focus();blur();assert.equal(calls.length,0);
-  focus();input('1');input('17');assert.equal(calls.length,0);
-  enter();blur();assert.equal(calls.length,1);
-  assert.deepEqual(calls[0],{enabled:true,confirmed:true,soc_percent:17,goal_id:'synthetic-next',goal_revision:2,
-    target_kwh:23.4,deadline:'2026-11-11T06:00:00Z',reference_context:'synthetic-context'});
-  finish();await new Promise(resolve=>setImmediate(resolve));
-  blur();assert.equal(calls.length,1);assert.equal(editor.dirty,false);
-});
-
-test('polling estimates, completion and untouched focus/blur cannot re-anchor a manual reference or select a later goal', () => {
-  const {editor,calls,focus,blur}=manualEditor();
-  const state=manualFixture();state.ev_manual.reference={enabled:true,status:'active',soc_percent:17};
-  state.observation.ev_progress.estimated_kwh=9.36;
-  editor.update(state);focus();blur();
-  assert.match(manualSoCMarkup(state,editor),/value="20"/);
-  state.ev_manual.reference.status='completed';state.observation.ev_progress.estimated_kwh=23.4;
-  editor.update(state);focus();blur();
-  assert.match(manualSoCMarkup(state,editor),/value="50"/);assert.equal(calls.length,0);
-});
-
-test('focused dirty input survives updates but recovery or stale goal/source context blocks a later blur', async () => {
-  const {editor,calls,focus,input}=manualEditor();focus();input('19');
-  const updated=structuredClone(editor.state);updated.observation.ev_progress.estimated_kwh=20;
-  editor.update(updated);assert.equal(editor.value,'19');
-  assert.match(manualSoCMarkup(updated,editor),/value="19"/);
-  updated.ev_manual.context='recovered-source-or-edited-goal';
-  editor.update(updated);await editor.commit();
-  assert.equal(calls.length,0);assert.match(editor.error,/changed/);assert.equal(editor.dirty,false);
-});
-
-test('invalid entries and API failures are accessible; failure preserves a draft without retrying an untouched blur', async () => {
-  const {editor,calls,focus,input}=manualEditor(async()=>{throw new Error('POST ev/manual-soc: SYNTHETIC uncertain response');});
-  focus();input('101');await editor.commit();assert.equal(calls.length,0);
-  assert.match(manualSoCMarkup(editor.state,editor),/role="alert"/);
-  input('17');await editor.commit();assert.equal(calls.length,1);assert.equal(editor.value,'17');
-  assert.match(manualSoCMarkup(editor.state,editor),/value="17"/);assert.match(editor.error,/uncertain response/);
-  await editor.commit();assert.equal(calls.length,1);
-  input('18');await editor.commit();assert.equal(calls.length,2);
-});
-
-test('manual off intent stays off while pending without changing existing authority before the reply', async () => {
-  let finish;const {editor,change,calls}=manualEditor(()=>new Promise(resolve=>{finish=resolve}));
-  editor.state.ev_manual.reference={enabled:true,status:'active'};
-  const pending=change(false);
-  assert.deepEqual(calls,[{enabled:false}]);
-  assert.doesNotMatch(manualSoCMarkup(editor.state,editor),/data-ev-manual-toggle checked/);
-  assert.match(manualSoCMarkup(editor.state,editor),/Saving…/);
-  finish();await pending;
-});
-
-test('only an actual human higher entry can choose the next unmet goal', () => {
-  const state=manualFixture(),first=state.ev_manual.next_goal;
-  state.ev_manual.goals=[first,{...first,id:'synthetic-later',target_percent:70,target_kwh:32.76}];
-  assert.equal(manualConfirmationGoal(state,'49').id,first.id);
-  assert.equal(manualConfirmationGoal(state,'50').id,'synthetic-later');
-  assert.equal(manualConfirmationGoal(state,'100').id,first.id);
-});
-
-test('switching manual mode off discards a dirty edit instead of committing it first', async () => {
-  const {editor,calls,focus,input,blur,change}=manualEditor();
-  editor.state.ev_manual.reference={enabled:true,status:'active'};
-  focus();input('20');
-  blur({matches:selector=>selector==='[data-ev-manual-toggle]'});
-  await change(false);
-  assert.deepEqual(calls,[{enabled:false}]);
+test('An uncertain vehicle report leaves measured charging and hands-off control visible', () => {
+  const state = syntheticEVStatus();
+  state.ev_control = {requested: true};
+  state.observation.ev_progress = {source: 'go-e total energy', usable: true, uncertain: true,
+    valid_until: '2026-10-25T12:00:30Z'};
+  state.display_issues = [{kind: 'ev_progress', id: 'synthetic', paused: false, title: 'Vehicle SoC unavailable',
+    text: 'Using the charging estimate. ESS is unaffected.', action: 'Check the SoC sensor.'}];
+  for (const requested of [true, false]) {
+    state.ev_control.requested = requested;
+    const html = evStatusMarkup(state);
+    assert.match(html, /EV hardware control/);
+    assert.match(html, /<strong>Charging<\/strong>/);
+    assert.match(html, /Vehicle SoC unavailable/);
+    assert.match(html, /go-e total energy/);
+    assert.doesNotMatch(html, /Manual SoC|data-ev-manual|EV paused|charging paused/i);
+    const warning = progressWarningMarkup(state.display_issues[0], state);
+    assert.match(warning, /Using the charging estimate/);
+    assert.doesNotMatch(warning, /charging paused/i);
+  }
+  state.charger.states.charger_error = '1';
+  assert.match(evStatusMarkup(state), /EV charging fault/);
 });
 
 test('EV pause gives one explanation, preserving a pending stop and independent faults', () => {
@@ -2610,15 +2538,6 @@ test('EV pause gives one explanation, preserving a pending stop and independent 
   state.observation.ev_power_kw = 0;
   state.charger.activity = {stage:'fault', as_of:state.now, label:'Stopped', detail:'Charger fault'};
   assert.match(evStatusMarkup(state), /Charger fault/);
-});
-
-test('Valid Manual SoC with no upcoming goal explains the missing goal', async () => {
-  const {editor,calls,focus,input} = manualEditor();
-  editor.state.ev_manual.next_goal = null;
-  editor.state.ev_manual.goals = [];
-  focus(); input('45'); await editor.commit();
-  assert.equal(calls.length, 0);
-  assert.match(editor.error, /Add a charging goal/);
 });
 
 test('one full beside-sensors diagnosis retains independent evidence and real countdowns without duplicate fault cards', () => {

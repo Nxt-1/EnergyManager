@@ -136,11 +136,6 @@ export async function mountApplication(root, options = {}) {
       await refresh(true);
     },
     settings: () => showPage('settings'),
-    manual: async body => {
-      await api('ev/manual-soc', 'POST', body);
-      pointerUntil = 0;
-      await refresh(true);
-    },
     evControl: async enabled => {
       const control = await api('ev/control', 'POST', {enabled});
       state = {...state, ev_control: control};

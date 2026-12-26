@@ -207,45 +207,6 @@ def test_december_26_idle_start_uses_available_total_even_after_hours(legacy_bou
         assert not control.tick(invalid, at, plan, 1, charger=stopped).current_a
 
 
-@pytest.mark.parametrize("limit", ["quantity", "stock"])
-def test_manual_limit_includes_active_meter_lag_and_future_stop_time(limit):
-    from test_ev_live_protection import example
-
-    s, plan = example(1.38)
-    at = s.observation.at
-    # 31 seconds to stop = 10.695 Wh. Two seconds of unreported draw add 0.69 Wh.
-    manual = dict(enabled=True, status="active", goal=dict(deadline=at + 5 * MIN),
-                  quantity_kwh=1., delivered_kwh=.989 if limit == "quantity" else 0.,
-                  limit_kwh=s.observation.ev_kwh + (.011 if limit == "stock" else 1.))
-    progress = dict(usable=True, valid_until=at + 30 * SEC, counter_received_at=at - 2 * SEC, manual=manual)
-    o = replace(s.observation, ev_progress=progress, ev_power_kw=1.38)
-    active = dict(force=2, allowed=True, allowed_since=at - 20 * SEC, current_a=6)
-    control = FastControl(s.capabilities, s.policy)
-    held = control.tick(o, at, plan, 1, charger=active)
-    assert held.current_a == 0 and "EV energy meter" in held.reason
-    caught_up = replace(o, ev_progress=dict(progress, counter_received_at=at))
-    assert control.tick(caught_up, at, plan, 1, charger=active).current_a == 6
-
-
-def test_manual_residual_and_deadline_have_independent_limits():
-    at = datetime(2026, 12, 21, 21, 14, 30, tzinfo=UTC)
-    manual = dict(
-        enabled=True,
-        status="active",
-        quantity_kwh=0.004,
-        delivered_kwh=0.0,
-        limit_kwh=20.1,
-        goal=dict(deadline=at + MIN),
-    )
-    progress = dict(usable=True, valid_until=at + MIN, manual=manual)
-    assert not split(8, 12, progress=progress).current_a
-    assert "charge allowance" in split(8, 12, progress=progress).reason
-    manual["quantity_kwh"] = 0.1
-    assert split(8, 12, progress=progress).current_a == 6
-    manual["goal"]["deadline"] = at + 7 * SEC
-    assert not split(8, 12, progress=progress).current_a
-
-
 @pytest.mark.parametrize("duration", [5, 8, 10, 35])
 def test_no_delivery_credit_or_executable_empty_pulse(duration):
     req = Request.capture(

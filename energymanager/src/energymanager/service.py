@@ -22,7 +22,7 @@ from .domain import Goal, Observation, Policy, Snapshot, daily_goals, instant, j
 from .v6.handover import acknowledged, remaining_waveform
 from .publication import admit, check_execution_context
 from .ess_history import StrategyHistory
-from .ev_progress import EVProgress, meter_lag_kwh, progress_warning
+from .ev_progress import EVProgress, progress_warning
 from .required_work import capture_required_work, close_required_work, credit_required_work
 from .execution import freeze_execution
 from .ev_timing import RESTART_SETTLE_SECONDS
@@ -270,7 +270,7 @@ class Application:
         # A broader change still requires a fresh certificate.
         plan = self.accepted or {}
         if plan.get("grants") and self.revision in (plan["revision"], self.grant_revision):
-            if kind in ("goal_cancelled", "manual_goal_scope_changed", "goals_archived"):
+            if kind in ("goal_cancelled", "goals_archived"):
                 self.revoked_members.add("ev")
                 self.grant_revision = self.revision + 1
             elif kind in ("dishwasher_cancelled", "dishwasher_execution_ended", "dishwasher_completion_observed",
@@ -1310,8 +1310,6 @@ class Application:
                     "text": "EV fault. This goal is on hold until charging can resume.",
                 }
                 continue
-            if goal.get("status") == "reference_required":
-                continue  # Scope-limited future results are not separate source incidents.
             if goal["shortfall_kwh"] is None:
                 issues[key] = {
                     "goal_id": goal["id"],
@@ -1393,11 +1391,6 @@ class Application:
         progress = observation.ev_progress
         if progress is not None and (not progress.get("usable") or not progress.get("valid_until")
                                      or at > instant(progress["valid_until"])):
-            return False
-        manual = (progress or {}).get("manual") or {}
-        if manual.get("enabled") and (manual["status"] != "active" or at >= instant(manual["goal"]["deadline"])
-                or min(manual["quantity_kwh"]-manual["delivered_kwh"],manual["limit_kwh"]-observation.ev_kwh)
-                   <= meter_lag_kwh(observation, at, self.snapshot.capabilities, self.policy)):
             return False
         return observation.ev_state_known and observation.ev_phase_known
 
@@ -1797,8 +1790,7 @@ class Application:
                 or not 0 <= (at-o.at).total_seconds() <= self.policy.measurement_max_age_seconds
                 or o.connected != ref["connected"] or o.ev_state_known != ref["ev_state_known"]
                 or o.ev_phases != ref["ev_phases"] or not o.ev_phase_known
-                or o.monthly_peak_kw != ref["monthly_peak_kw"] or o.ev_kwh != ref["ev_kwh"]
-                or (o.ev_progress or {}).get("manual") != (ref.get("ev_progress") or {}).get("manual")):
+                or o.monthly_peak_kw != ref["monthly_peak_kw"] or o.ev_kwh != ref["ev_kwh"]):
             return False
         opening = instant(pending["options"][0]["opening"]["start"])
         if any(instant(option["opening"]["start"])!=opening for option in pending["options"]):
@@ -1887,9 +1879,9 @@ class Application:
 
     def decision_scope(self, observed: Observation | None = None) -> str:
         o = observed or self.observation
-        manual = (o.ev_progress or {}).get("manual") or {}
+        # Retain the automatic scope's existing identity across the upgrade.
         return encode((self.revision, self.appliance_runs.saved["revision"], o.connected,
-                       o.ev_state_known, manual.get("id"), manual.get("status")))
+                       o.ev_state_known, None, None))
 
     def visible_choices(self, at: datetime) -> list[dict[str, Any]]:
         """Only Diagnostics may show a question while its proof is being replaced."""
@@ -1913,7 +1905,7 @@ class Application:
     def decision_basis(self,observed:Observation|None=None)->str:
         o=observed or self.observation
         return sha256(encode((self.revision,o.connected,o.ev_state_known,o.ev_kwh,o.ess_kwh,o.monthly_peak_kw,o.quarter_import_kwh,
-            (o.ev_progress or {}).get("manual"),self.appliance_runs.saved["revision"])).encode()).hexdigest()
+            None,self.appliance_runs.saved["revision"])).encode()).hexdigest()
 
     def approve(self,identity:str,state:str,peak:float|None,revision:int)->dict[str,Any]:
         issue=next((x for x in self.current_choices(self.now()) if x["goal_id"]==identity),None)
@@ -1962,8 +1954,7 @@ class Application:
             observation = replace(observation, connected=previous.connected, ev_state_known=False)
         elif not self.demo and self.ha:
             observation = self.ev_progress.update(observation, self.ha.inputs.readings.get("ev_total_kwh"),
-                self.ha.entities.get("ev_total_kwh", ""), self.snapshot.capabilities, self.policy,
-                self.ev_requirements(observation.at))
+                self.ha.entities.get("ev_total_kwh", ""), self.snapshot.capabilities, self.policy)
         self.observation = observation
         if self.demo:
             self.demo_plant.observation = observation
@@ -1990,106 +1981,11 @@ class Application:
             # A valid new stock reference changes remaining work, not the accepted
             # task's permission. Live guards and endpoint checks still apply now.
             self.changed("ev_stock_reconciled", ev=not observation.ev_state_known)
-        elif (observation.ev_progress and previous.ev_progress
-              and (observation.ev_progress.get("manual") or {}).get("status")
-                  != (previous.ev_progress.get("manual") or {}).get("status")):
-            self.changed("manual_goal_scope_changed", ev=True)
 
         self.archive_finished_goals(self.now(), observed=observation)
         self.trips.project()
 
-    def ev_requirements(self, at: datetime) -> tuple[Goal, ...]:
-        requirements = {g.id: g for g in daily_goals(at, at + timedelta(hours=168), self.policy, self.goals)}
-        requirements.update({g.id: g for g in self.goals if g.deadline > at})
-        return tuple(sorted(requirements.values(), key=lambda g: (g.deadline, g.id)))
-
-    def manual_view(self, at: datetime) -> dict[str, Any]:
-        goals = self.ev_requirements(at)
-        manual = self.ev_progress.feedback.state.get("manual")
-        choices = [{**json_data(g), "target_kwh":g.target(self.snapshot.capabilities, self.policy),
-                    "target_percent":g.target(self.snapshot.capabilities, self.policy) / self.snapshot.capabilities.ev_capacity_kwh * 100}
-                   for g in goals]
-        # Stable through ordinary counter advances; changed reference, goals or source
-        # context invalidates a human draft without treating display updates as edits.
-        context = sha256(encode({"revision": self.revision,
-            "manual": {k: (manual or {}).get(k) for k in ("id", "enabled", "status")},
-            "vehicle_kwh": self.ev_progress.feedback.state.get("vehicle_kwh"),
-            "segments": self.ev_progress.state.get("segments"), "connected": self.observation.connected,
-            "counter_source": self.ha.entities.get("ev_total_kwh", "") if self.ha else "",
-            "capacity": self.snapshot.capabilities.ev_capacity_kwh,
-            "efficiency": self.snapshot.capabilities.ev_efficiency}).encode()).hexdigest()
-        return {"reference": manual, "context": context, "goals":choices, "next_goal":choices[0] if choices else None,
-                "refresh": self.ev_progress.feedback.state.get("refresh"),
-                "reference_age_seconds": max(0, (at - instant(manual["entered_at"])).total_seconds()) if manual else None}
-
-    def manual_soc(self, data: dict[str, Any]) -> dict[str, Any]:
-        if not isinstance(data, dict) or type(data.get("enabled")) is not bool:
-            raise ValueError("Choose a Manual SoC state")
-        at = self.now()
-        if not data["enabled"]:
-            if set(data) != {"enabled"}:
-                raise ValueError("Manual SoC off does not accept a reference")
-            self.ev_progress.feedback.disable()
-        else:
-            if set(data) != {"enabled", "confirmed", "soc_percent", "goal_id", "goal_revision", "target_kwh", "deadline", "reference_context"} or data["confirmed"] is not True:
-                raise ValueError("Enter the current SoC and confirm the next goal")
-            if data["reference_context"] != self.manual_view(at)["context"]:
-                raise ValueError("EV SoC or goal changed. Check both and enter the SoC again")
-            value = data["soc_percent"]
-            if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= 100:
-                raise ValueError("Enter the actual current SoC between 0 and 100%")
-            reference = value / 100 * self.snapshot.capabilities.ev_capacity_kwh
-            goals = self.ev_requirements(at)
-            if not goals:
-                raise ValueError("Add a charging goal before using Manual SoC")
-            goal = next((g for g in goals if g.target(self.snapshot.capabilities, self.policy) > reference), goals[0])
-            if (data["goal_id"] != goal.id or type(data["goal_revision"]) is not int
-                    or data["goal_revision"] != goal.revision or data["deadline"] != goal.deadline.isoformat()
-                    or type(data["target_kwh"]) not in (int, float)
-                    or data["target_kwh"] != goal.target(self.snapshot.capabilities, self.policy)):
-                raise ValueError("The next goal changed; review and confirm it again")
-            self.ev_progress.feedback.confirm(data["soc_percent"], goal, self.observation,
-                self.ha.inputs.readings.get("ev_total_kwh") if self.ha else None,
-                self.ha.entities.get("ev_total_kwh", "") if self.ha else "",
-                self.snapshot.capabilities, self.policy, at)
-        automatic = self.ev_progress.automatic_observation
-        if automatic is not None:
-            self.observation = self.ev_progress.feedback.apply(automatic, at, self.policy)
-        self.changed("manual_soc_confirmed" if data["enabled"] else "manual_soc_disabled", ev=True)
-        return self.manual_view(at)
-
-    def check_manual_demand(self, at: datetime) -> None:
-        manual = self.ev_progress.feedback.state.get("manual", {})
-        if (not manual.get("enabled") or not self.observation.connected or manual.get("status") == "unplugged"
-                or manual.get("status") == "active" and manual["delivered_kwh"] < manual["quantity_kwh"] - 1e-6):
-            return
-        progress = self.observation.ev_progress or {}
-        if (self.observation.quality == "unknown" or (at - self.observation.at).total_seconds() > self.policy.measurement_max_age_seconds
-                or progress.get("counter_issue") or progress.get("counter_stalled")):
-            return
-        plan = self.accepted or {}
-        advisory = plan.get("manual_advisory") or {}
-        demand = next((d for d in advisory.get("instructions", [advisory.get("instruction")])
-                       if d and instant(d["would_start"]) <= at < instant(d["instruction_end"])), None)
-        if (advisory.get("status") == "checked" and demand and plan.get("revision") == self.revision
-                and (at - instant(advisory["forecast_at"])).total_seconds() <= self.policy.forecast_max_age_seconds
-                and instant(demand["would_start"]) <= at < instant(demand["instruction_end"])
-                and any(g.id == demand["goal_id"] and g.revision == demand["revision"]
-                        for g in self.ev_requirements(at))):
-            self.ev_progress.feedback.request_refresh(at, demand)
-            return
-        # An already accepted, currently due extra instruction is direct evidence,
-        # even while manual quantity guards correctly withhold its execution.
-        if plan.get("revision") != self.revision:
-            return
-        position = next((t for t, i in enumerate(plan.get("intervals", []))
-                         if instant(i["start"]) <= at < instant(i["end"])), None)
-        if (position is not None and plan["flows"]["ev_kw"][position] > 1e-5):
-            self.ev_progress.feedback.request_refresh(at, {"manual_id":manual["id"],
-                "would_start":plan["intervals"][position]["start"], "source":"accepted", "plan_id":plan["id"]})
-
     async def notify_ev_feedback(self) -> None:
-        self.check_manual_demand(self.now())
         feedback = self.ev_progress.feedback
         for key, body in tuple(feedback.state.get("notices", {}).items()):
             if await self.notifications.inform(key, body):
@@ -2126,7 +2022,7 @@ class Application:
         for issue in issues:
             status = statuses.get((issue.get("goal_id"), issue.get("revision")))
             dependency = issue.get("state") == "reconciliation_required" and (
-                issue.get("progress_cause") == "progress" or status in ("progress_unavailable", "reference_required")
+                issue.get("progress_cause") == "progress" or status == "progress_unavailable"
                 or warning is not None and warning["cause"] == "post_trip"
                 and (issue.get("progress_cause") == "post_trip" or status == "unknown"))
             if not dependency:
@@ -2176,7 +2072,6 @@ class Application:
                                "conditional": conditional_allowed},
             "strategic": self.store.get("v6.strategic",{}),
             "strategic_pending": self.explanation is not None and not self.explanation.done(),
-            "ev_manual": self.manual_view(now),
             "ev_progress_usable": None if self.observation.ev_progress is None else bool(
                 self.observation.ev_progress.get("usable") and self.observation.ev_progress.get("valid_until")
                 and now <= instant(self.observation.ev_progress["valid_until"])) ,

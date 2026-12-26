@@ -14,7 +14,7 @@ from .linear import Matrix, Miss, Session, Solution
 from .preferences import ALLOCATION, KNEES, PRESSURE
 from .recovery import Restoration
 from .request import Event, Request, envelope, quarter
-from .service import Scope, idle_commands
+from .service import Scope
 from .startup import constrain
 
 FLOWS = (
@@ -57,7 +57,6 @@ def ordinary(req: Request) -> None:
     if (
         context["permissions"]
         or context["recovery"]
-        or context.get("manual")
         or req.previous_digest
         or req.purpose != "original"
         or not req.observation.ev_state_known
@@ -90,8 +89,6 @@ class Joint:
             req.validate()
             if req.previous_digest or req.purpose != "original":
                 raise Miss("Unverified derived request")
-        if scope.household and (not order or order.commands != idle_commands(req)):
-            raise Miss("New EV instruction in household fallback")
         if cover and (order or guide or objective != "peak"):
             raise Miss("Cover must leave all controls free")
         if objective not in ("financial", "peak", "excess"):
@@ -103,7 +100,6 @@ class Joint:
         self.limits = limits
         self.existing_caps = existing_caps or {}
         self.scope = scope
-        manual = scope.manual if not scope.advisory else None
         self.req, self.order = req, order
         if order and (guide is not None or not order.commands):
             raise Miss("Invalid physical proposal")
@@ -133,19 +129,13 @@ class Joint:
         terminal = scope.terminal_unknown
         for g in req.goals:
             if req.start < g.deadline <= req.end and (not terminal or g.deadline <= terminal):
-                if not (
-                    scope.partial
-                    or scope.household
-                    or scope.unknown
-                    or manual
-                    and (not manual.usable or g.deadline > manual.end)
-                ):
+                if not (scope.partial or scope.unknown):
                     goals[g.deadline] = max(goals[g.deadline], g.target(c, p))
                 if not scope.unknown and g.deadline != terminal:
                     drives[g.deadline] += g.withdrawal(p)
         # A partial departure can also lose credible stock before a
         # known return. Determine that boundary only on a fixed tape.
-        if order and (scope.partial or manual) and not scope.unknown:
+        if order and scope.partial and not scope.unknown:
             stock = o.ev_kwh
             for span in spans:
                 t = span.interval.end
@@ -159,10 +149,6 @@ class Joint:
                             drives[time] = 0.0
                     break
                 stock -= drives[t]
-        if scope.advisory and scope.manual:
-            # The fixed prefix still represents the confirmed completion.
-            # Do not impose a new exact target inside its dose guard.
-            goals[scope.manual.end] = max(0.0, goals[scope.manual.end] - scope.manual.dose)
         needs = envelope(req.goals, req.start, terminal or req.end, o.ev_kwh, c, p)
         justified = o.ev_kwh + (needs[-1][1] if needs else 0.0)
         normal = c.ev_capacity_kwh * p.normal_soc_percent / 100
@@ -240,15 +226,6 @@ class Joint:
             if o.ess_kwh < c.ess_automatic_kwh and not self.restoration and not cover:
                 m.hi[discharge] = 0.0
             es = m.col(min(o.ess_kwh, c.ess_automatic_kwh), c.ess_capacity_kwh)
-            if manual:
-                if a.start >= manual.end or not manual.usable or manual.allowance <= manual.dose:
-                    if m.lo[ev] > 0:
-                        raise Miss("Manual scope excludes charging")
-                    m.hi[ev] = 0.0
-                if manual.usable and a.end == manual.end:
-                    goals[a.end] = max(
-                        0.0, min(goals[a.end], o.ev_kwh + manual.allowance - withdrawn) - manual.dose
-                    )
             vs = m.col(
                 max(goals[a.end], drives[a.end]),
                 c.ev_capacity_kwh if cover else min(c.ev_capacity_kwh, max(normal, justified - withdrawn)),
@@ -270,14 +247,12 @@ class Joint:
                 self._shape(i, guide)
             if self.restoration:
                 self.restoration.add(m, self.pieces[-1])
-        if objective == "peak" and not cover and not manual and order and order.windows:
+        if objective == "peak" and not cover and order and order.windows:
             # Close the required-only seed domain before duration selection.
             # Never narrow the unconditional covering relaxation.
             from .authority import required_limit
 
-            m.row({part.columns[0]: c.ev_efficiency for part in self.pieces}, 0.0, required_limit(req, scope))
-        if manual:
-            m.row({part.columns[0]: c.ev_efficiency for part in self.pieces}, 0.0, manual.allowance)
+            m.row({part.columns[0]: c.ev_efficiency for part in self.pieces}, 0.0, required_limit(req))
         m.cost[vs] = 0.0 if scope.unknown or terminal else -p.ev_value_eur_kwh
         m.cost[es] = -p.ess_value_eur_kwh
         m.offset = (

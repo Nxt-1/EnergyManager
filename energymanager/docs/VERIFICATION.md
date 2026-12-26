@@ -2,6 +2,10 @@
 
 Check revision and scope against [Architecture](ARCHITECTURE.md). Preserve original evidence in the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). Moved files are listed in `checkpoints/storage-migration-2026-11-13/migration.json`.
 
+## 6.2.4 EV feedback
+
+See [replay, upgrade and planner comparisons](research/EV_FEEDBACK_624.md).
+
 ## 6.2.3 EV meter timing
 
 December 26 offline replay restored 6 A at 43% SoC. See `test_ev_start_coverage.py` and `test_v6_application.py` for charge limits and handover.

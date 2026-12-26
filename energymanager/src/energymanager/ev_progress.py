@@ -31,23 +31,16 @@ class EVProgress:
     def __init__(self, store: Store) -> None:
         self.store = store
         self.feedback = EVFeedback(store)
-        self.automatic_observation: Observation | None = None
         self.state: dict[str, Any] = store.get("ev_progress", {})
 
     def update(self, observation: Observation, counter: Reading | None, source: str,
-               capabilities: Capabilities, policy: Policy, goals: tuple[Goal, ...] = ()) -> Observation:
+               capabilities: Capabilities, policy: Policy) -> Observation:
         o, c, s, at = observation, capabilities, self.state, observation.at
         valid = (counter is not None and counter.issue(at) is None
                  and isinstance(counter.value, float) and counter.value >= 0)
         reported = o.ev_kwh if o.ev_state_known else None
-        new_report = self.feedback.changed_vehicle(o, policy)
-        if new_report:
-            s["report_changed_at"] = at.isoformat()
-        fresh_soc = (reported is not None and o.ev_observed_at is not None
-                     and -5 <= (at - o.ev_observed_at).total_seconds() <= policy.measurement_max_age_seconds)
-        changed_at = instant(s["report_changed_at"]) if s.get("report_changed_at") else None
-        fresh_soc = fresh_soc or (o.ev_observed_at is None and reported is not None and changed_at is not None
-                                  and 0 <= (at - changed_at).total_seconds() <= policy.measurement_max_age_seconds)
+        if o.ev_observed_at is not None and not -5 <= (at - o.ev_observed_at).total_seconds() <= policy.measurement_max_age_seconds:
+            reported = None
         previous_reported = s.get("reported_kwh")
         if not o.connected:
             if "away_since" not in s:
@@ -60,16 +53,26 @@ class EVProgress:
             s["unknown_return"] = True
             s["reconcile_after"] = away.isoformat()
             s["uncertain"] = True
-        if s.get("unknown_return"):
-            fresh_soc = fresh_soc and (new_report or o.ev_observed_at is not None and o.ev_observed_at >= instant(s["reconcile_after"]))
+        if s.get("unknown_return") and o.ev_observed_at is not None and o.ev_observed_at < instant(s["reconcile_after"]):
+            reported = None
+        new_report = self.feedback.changed_vehicle(reported)
+        if new_report:
+            s["report_changed_at"] = at.isoformat()
+        changed_at = instant(s["report_changed_at"]) if s.get("report_changed_at") else None
+        fresh_soc = reported is not None and (
+            o.ev_observed_at is not None or new_report or (
+                not s.get("unknown_return") and changed_at is not None
+                and 0 <= (at - changed_at).total_seconds() <= policy.measurement_max_age_seconds
+            )
+        )
         initializing = "estimated_kwh" not in s
         if initializing and reported is not None:
             s.update(estimated_kwh=reported, reported_kwh=reported, credited_kwh=0.0,
                      soc_reference_kwh=reported, baseline_at=at.isoformat(), vehicle_at=None,
                      segments=0, uncertain=not fresh_soc)
-        if s.get("capacity_kwh", c.ev_capacity_kwh) != c.ev_capacity_kwh:
+        if "estimated_kwh" in s and s.get("capacity_kwh", c.ev_capacity_kwh) != c.ev_capacity_kwh:
             # A capacity edit cannot rescale already measured delivery into new credit.
-            s["estimated_kwh"] = min(c.ev_capacity_kwh, s.get("estimated_kwh", 0.0))
+            s["estimated_kwh"] = min(c.ev_capacity_kwh, s["estimated_kwh"])
             s["uncertain"] = True
         s["capacity_kwh"] = c.ev_capacity_kwh
         s["reported_kwh"] = reported
@@ -79,6 +82,7 @@ class EVProgress:
             s.setdefault("charging_since", at.isoformat())
         else:
             s.pop("charging_since", None)
+        gain, reset = 0.0, False
         if valid:
             assert counter is not None and isinstance(counter.value, float)
             total = counter.value
@@ -92,6 +96,7 @@ class EVProgress:
                 s["estimated_kwh"] = min(c.ev_capacity_kwh, s["estimated_kwh"] + gain)
                 s["credited_kwh"] = s.get("credited_kwh", 0.0) + gain
             elif "counter_kwh" in s and not initializing:
+                reset = True
                 s["uncertain"] = True
                 history.clear()
                 s["segments"] = s.get("segments", 0) + 1
@@ -208,8 +213,8 @@ class EVProgress:
                 "reconciliation_basis": s.get("reconciliation_basis")}
         self.store.save_ev_progress(s)
         known = usable and (("estimated_kwh" in s and not s.get("unknown_return")) or fresh_soc)
-        self.automatic_observation = replace(o, ev_kwh=energy, ev_state_known=known, ev_progress=view)
-        return self.feedback.update(o, self.automatic_observation, counter, source, c, policy, goals)
+        self.feedback.update(o, reported, gain, reset, c, view)
+        return replace(o, ev_kwh=energy, ev_state_known=known, ev_progress=view)
 
 
 def progress_warning(observation: Observation, at: datetime, goals: tuple[Goal, ...],
@@ -219,20 +224,17 @@ def progress_warning(observation: Observation, at: datetime, goals: tuple[Goal, 
     if progress is None:
         return None
     incident = progress.get("feedback_incident")
-    if (not incident and progress.get("usable") and progress.get("valid_until")
-            and at <= instant(progress["valid_until"])):
+    usable = bool(observation.ev_state_known and progress.get("usable") and progress.get("valid_until")
+                  and at <= instant(progress["valid_until"]))
+    if usable and not incident:
         return None
     counter_source = progress.get("configured_entity_id", progress.get("entity_id"))
     cause = progress.get("cause") or ("post_trip" if progress.get("reconciliation_required") else
         "counter_stalled" if progress.get("counter_stalled") else "counter_unmapped" if not counter_source
         else "counter_unavailable")
-    if incident:
-        cause = incident["cause"] if incident["cause"] in ("post_trip", "counter_stalled", "counter_unmapped", "counter_unavailable") else "vehicle_feedback"
-    manual = progress.get("manual") or {}
-    if manual.get("enabled") and not progress.get("usable"):
-        cause = ("counter_stalled" if progress.get("counter_stalled") else
-                 "counter_unavailable" if progress.get("counter_issue") else "manual_reference")
-    vehicle_cause = cause in ("post_trip", "vehicle_baseline", "vehicle_feedback", "manual_reference")
+    if incident and (usable or cause == "vehicle_baseline"):
+        cause = "vehicle_feedback"
+    vehicle_cause = cause in ("post_trip", "vehicle_baseline", "vehicle_feedback")
     source = vehicle_source if vehicle_cause else counter_source
     title, action = {
         "counter_unmapped": ("EV energy sensor missing",
@@ -244,25 +246,17 @@ def progress_warning(observation: Observation, at: datetime, goals: tuple[Goal, 
         "post_trip": ("Waiting for updated EV SoC",
                       "Check the SoC sensor in Home Assistant." if observation.connected else
                       "Check the connection and SoC sensor when the car returns."),
-        "vehicle_feedback": ("Waiting for updated EV SoC",
-                             "Check the SoC sensor." if progress.get("counter_issue") or progress.get("counter_stalled")
-                             else "Check the SoC sensor or enter the current SoC under Manual SoC on the EV tab."),
-        "manual_reference": ("Update Manual SoC", "Enter the current SoC for the next goal on the EV tab."),
+        "vehicle_feedback": ("Vehicle SoC unavailable", "Check the SoC sensor in Home Assistant."),
         "vehicle_baseline": ("Waiting for EV SoC", "Check the SoC sensor in Home Assistant."),
     }[cause]
     if incident and incident["cause"] == "stuck_soc" and cause == "vehicle_feedback":
         title = "The vehicle may have stopped reporting SoC"
-    manual_usable = bool(manual.get("enabled") and progress.get("usable") and progress.get("valid_until")
-                         and at <= instant(progress["valid_until"]))
-    if manual_usable:
-        title = "Waiting for updated EV SoC"
-        action = "Check the SoC sensor. Manual SoC only applies to the confirmed goal."
     affected = {goal.id: {"id": goal.id, "revision": goal.revision, "title": goal.title,
                           "deadline": goal.deadline.isoformat()}
                 for goal in goals if goal.deadline > at}
     return {"kind": "ev_progress", "id": "ev-feedback:" + incident["id"] if incident else "ev-progress:" + cause + ":" + (source or "vehicle"),
-            "cause": cause, "title": title, "paused": not manual_usable,
-            "text": ("Manual SoC is active. ESS is unaffected." if manual_usable else
+            "cause": cause, "title": title, "paused": not usable,
+            "text": ("Using the charging estimate. ESS is unaffected." if usable else
                      "Charging progress saved. ESS is unaffected."),
             "action": action, "entity_id": source,
             "source_issue": None if vehicle_cause else progress.get("counter_issue"),

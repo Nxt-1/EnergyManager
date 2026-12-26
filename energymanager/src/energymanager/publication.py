@@ -9,7 +9,6 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 from .domain import Observation, Snapshot, encode, instant, json_data
 from .v6.handover import residual, acknowledged, remaining_waveform
-from .ev_progress import meter_lag_kwh
 from .v6.archive import pack, unpack
 from .v6.capture import capture
 from .v6.decisions import offer
@@ -24,28 +23,6 @@ from .v6.linear import Miss
 from .v6.planning import Outcome, inspect_reply
 from .v6.replay import Candidate, replay
 from .v6.request import Request, quarter
-
-
-def advisory(item: dict[str, Any] | None, s: Snapshot) -> dict[str, Any]:
-    if not item or item.get("status") != "hypothetical":
-        return {"status": "unresolved", "executable": False}
-    return dict(
-        status="checked",
-        executable=False,
-        forecast_at=s.forecast_at,
-        instructions=[
-            dict(
-                manual_id=item["reference"],
-                would_start=a,
-                instruction_end=b,
-                power_kw=power,
-                source="advisory",
-                goal_id=item["goal"],
-                revision=item["revision"],
-            )
-            for a, b, power in item["windows"]
-        ],
-    )
 
 
 def mapped(s: Snapshot, r: Request, c: Candidate, e: dict[str, Any]) -> dict[str, Any]:
@@ -174,7 +151,6 @@ def mapped(s: Snapshot, r: Request, c: Candidate, e: dict[str, Any]) -> dict[str
                 import_kwh=sum(val for _, val in audit.imports) - o.quarter_import_kwh,
                 **json_data(bill),
             ),
-            manual_advisory=advisory(e.get("advisory"), s),
         )
     )
 
@@ -303,10 +279,6 @@ def admit(
         and acknowledged(frozen, charger, at) and remaining_waveform(s, result, o, at, charger))
     if o.connected != old.connected or o.ev_state_known != old.ev_state_known or not phase_ok:
         errors.append("Connection or charger transition changed")
-    m = (o.ev_progress or {}).get("manual") or {}
-    before = (old.ev_progress or {}).get("manual") or {}
-    if m.get("id") != before.get("id") or m.get("status") != before.get("status"):
-        errors.append("Changed manual reference")
     if o.quality in ("unknown", "stale", "settling") or not (
         0 <= o.ev_kwh <= s.capabilities.ev_capacity_kwh and 0 <= o.ess_kwh <= s.capabilities.ess_capacity_kwh
     ):
@@ -324,20 +296,6 @@ def admit(
             or (current_progress.get("credited_kwh") or 0.0) < (original_progress.get("credited_kwh") or 0.0)
         ):
             errors.append("Changed or expired EV progress evidence")
-    if m.get("enabled") and active_ev:
-        pending = meter_lag_kwh(o, at, s.capabilities, s.policy)
-        if (
-            m.get("goal") != before.get("goal")
-            or m["quantity_kwh"] != before["quantity_kwh"]
-            or m["limit_kwh"] != before["limit_kwh"]
-            or m["delivered_kwh"] < before["delivered_kwh"]
-            or not (o.ev_progress or {}).get("usable")
-            or m["status"] != "active"
-            or at >= instant(m["goal"]["deadline"])
-            or m["quantity_kwh"] <= m["delivered_kwh"] + pending
-            or o.ev_kwh + pending >= m["limit_kwh"]
-        ):
-            errors.append("Manual delivery no longer supported")
     if o.ev_state_known and not o.ev_phase_known and any(c["amps"] for c in result.get("commands", ())):
         errors.append("Unconfirmed phase")
     proof = None
@@ -346,7 +304,6 @@ def admit(
         or (sample_times is not None and min(sample_times)<at)
         or any(at >= instant(g["expiry"]) for g in result["grants"])
         or current_progress.get("credited_kwh") != original_progress.get("credited_kwh")
-        or m.get("delivered_kwh") != before.get("delivered_kwh")
         or (o.ev_kwh, o.ess_kwh, o.monthly_peak_kw, o.quarter_import_kwh)
         != (old.ev_kwh, old.ess_kwh, old.monthly_peak_kw, old.quarter_import_kwh)
     ):

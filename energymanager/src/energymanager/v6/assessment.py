@@ -1,7 +1,7 @@
 """Independent concurrent service and bill checks on top of package 1 physical replay."""
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -11,7 +11,7 @@ from .preferences import Metrics, Score, metrics, pressure, score
 from .recovery import Priority, verify_priority
 from .replay import Candidate, replay
 from .request import Request, quarter
-from .service import Delivery, Justification, Scope, manual_check, outcomes
+from .service import Delivery, Justification, Scope, charged_energy, outcomes
 from .startup import check_starts
 
 
@@ -84,20 +84,15 @@ def assess(
     limits: dict[datetime, float] | None = None,
 ) -> Assessment:
     scope = scope or Scope.capture(req)
-    if replace(scope, advisory=False, household=False) != Scope.capture(req, scope.partial):
+    if scope != Scope.capture(req, scope.partial):
         raise Miss("Stale service scope")
-    if scope.household:
-        from .service import idle_commands
-
-        if not scope.manual or scope.advisory or candidate.commands != idle_commands(req):
-            raise Miss("New EV instruction in household fallback")
     result = replay(req, req, candidate)
     o, c, p = req.observation, req.caps, req.policy
-    goals = outcomes(req, result, scope)
+    goals = outcomes(req, result)
     if not scope.partial and any(g.status == "shortfall" for g in goals):
         raise Miss("Incomplete service")
     terminal = scope.terminal_unknown
-    if scope.partial or scope.manual:
+    if scope.partial:
         for seg in result.segments:
             if (
                 seg.ev_end_before_drive is not None
@@ -107,7 +102,7 @@ def assess(
                 break
     if result.ev_end is None and not (scope.unknown or terminal):
         raise Miss("Unknown service")
-    charged = manual_check(req, result, scope)
+    charged = charged_energy(req, result)
     if scope.recovery and (bound is None or bound.cutoff != scope.recovery):
         raise Miss("Missing recovery proof")
     priority = verify_priority(req, candidate, result, bound) if bound else None
@@ -165,7 +160,7 @@ def assess(
         caps[q] = min(c.grid_connection_kw / 4, allowed)
         if energy > caps[q] + 1e-9:
             raise Miss("Quarter authority exceeded")
-    check_starts(req, candidate, result, scope, caps)
+    check_starts(req, candidate, result, caps)
     capacity = sum(max(0.0, kw - base(month)) * p.capacity_eur_kw_month for month, kw in result.monthly_kw)
     bill = Bill(
         purchase,

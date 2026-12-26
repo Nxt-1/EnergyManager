@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-import json
 from math import ceil, floor
 from itertools import groupby, product
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
 from time import monotonic
-from typing import Any
 from zoneinfo import ZoneInfo
 
 from ..ev_timing import ROUTINE_OFF_SECONDS, SAME_PHASE_START_DELIVERY_SECONDS, STOP_CONFIRM_SECONDS
 
 from .chronology import Order, Sources, Starts, Window, timeline
-from .evaluation import Verified, evaluate
 from .joint import Joint
 from .linear import Miss
-from .proposals import compress, placements
+from .proposals import compress
 from .replay import _waveform
 from .request import QUARTER, Event, Request, envelope, quarter
 from .service import Proof, Scope, entry, idle_commands
@@ -41,7 +38,7 @@ def conflict(req: Request, deadline: float) -> Proof | None:
                 a.mean_seconds,
                 req.digest,
             )
-    if not queued or not req.observation.ev_state_known or json.loads(req.context_bytes).get("manual"):
+    if not queued or not req.observation.ev_state_known:
         return None
     src = Sources(req)
     c = req.caps
@@ -288,198 +285,18 @@ def endpoint(
         total += rate * seconds
     return None
 
-
-def manual_orders(req: Request, scope: Scope, deadline: float) -> Iterator[Order]:
-    """Screen physical combinations without spending a joint refinement per proposal."""
-    ref = scope.manual
-    assert ref
-    release, opening = entry(req)
-    for starts in placements(req, executable=True):
-        if monotonic() >= deadline:
-            return
-        if ref.allowance <= ref.dose:
-            yield next(steady(req, starts, False))
-            continue
-        spans, _, _ = timeline(req, starts, None)
-        # Include a stop/resume at any material load edge, including the tail
-        # of a running appliance. Unsent work may move independently.
-        points = {release}
-        previous = None
-        for span in spans:
-            a = span.interval
-            state = (span.appliance, a.house_kw, a.pv_ac_kw, a.pv_dc_kw, span.available)
-            if state != previous and release <= a.start < ref.end:
-                points.add(a.start)
-            previous = state
-        for phase in req.caps.phases:
-            for current in range(req.caps.minimum_current_a, req.caps.maximum_current_a + 1):
-                for start in sorted(points):
-                    if monotonic() >= deadline:
-                        return
-                    if start >= ref.end:
-                        continue
-                    edits = {req.start: opening, release: (0, 0), start: (phase, current)}
-                    order = endpoint(req, edits, starts, ref.end, ref.allowance, capped=True)
-                    if order:
-                        yield order
-
-
-def screen(
-    req: Request, order: Order, scope: Scope, existing: dict[datetime, float] | None = None
-) -> tuple[float, ...] | None:
-    """Rank necessary supply, solar and early refill opportunities before money."""
+def plausible_supply(req: Request, order: Order) -> bool:
+    """Quickly exclude impossible placements before checking the full joint dispatch."""
     spans, _, _ = timeline(req, order.starts, order)
     c = req.caps
-    available = max(0.0, c.ess_automatic_kwh - req.observation.ess_kwh)
-    # Guidance cannot rely on discharging an opening reserve deficit.
-    discharge = c.ac_discharge_kw if not available else 0.0
-    solar = area = cost = 0.0
-    checkpoints: dict[datetime, float] = {}
-    for g in req.goals:
-        if scope.manual and req.start < g.deadline < scope.manual.end:
-            checkpoints[g.deadline] = max(checkpoints.get(g.deadline, 0.0), g.target(c, req.policy))
-    stock = req.observation.ev_kwh
+    discharge = c.ac_discharge_kw if req.observation.ess_kwh >= c.ess_automatic_kwh else 0.0
     for s in spans:
         a = s.interval
         load = a.house_kw + s.appliance + (s.ev or 0.0) - a.pv_ac_kw
         output = max(discharge, min(c.ac_discharge_kw, a.pv_dc_kw * c.ac_discharge_efficiency))
         if load > c.grid_connection_kw + output + 1e-9 or (s.ev and not s.available):
-            return None
-        stock -= a.withdrawal_kwh
-        stock += a.hours * (s.ev or 0.0) * c.ev_efficiency
-        if a.end in checkpoints and stock < checkpoints[a.end] - 1e-9:
-            return None
-        if scope.recovery:
-            direct = min(a.pv_dc_kw, c.dc_charge_kw) * c.dc_efficiency
-            if a.end <= scope.recovery:
-                solar += a.hours * min(
-                    c.battery_charge_kw,
-                    direct + min(c.ac_charge_kw, max(0.0, -load)) * c.ac_charge_efficiency,
-                )
-            gain = min(
-                available,
-                a.hours
-                * min(
-                    c.battery_charge_kw,
-                    direct
-                    + max(0.0, min(c.ac_charge_kw, c.grid_connection_kw - load)) * c.ac_charge_efficiency,
-                ),
-            )
-            area += a.hours * (available - gain / 2)
-            available -= gain
-        cost += a.hours * (max(0.0, load) * s.purchase + min(0.0, load) * s.sale)
-    rank = (-min(solar, c.ess_automatic_kwh - req.observation.ess_kwh), area, cost)
-    if not existing or not req.appliances:
-        return rank
-    # Screen for exposure after planned completion, without rewarding
-    # duration. This optimistic estimate cannot authorize an increase.
-    end = max((s.interval.end for s in spans if s.ev), default=req.end)
-    starts = dict(order.starts)
-    expiry = min(end, *(starts[a.identity] + timedelta(seconds=a.points[-1][0]) for a in req.appliances))
-    demand = {spans[0].quarter: req.observation.quarter_import_kwh}
-    exposure = 0.0
-    for s in spans:
-        a = s.interval
-        total = demand.get(s.quarter, 0.0)
-        dc = min(c.ac_discharge_kw, a.pv_dc_kw * c.ac_discharge_efficiency)
-        residual = a.house_kw + s.appliance + (s.ev or 0.0) - a.pv_ac_kw - max(dc, discharge)
-        imported = a.hours * max(0.0, residual)
-        if a.start >= expiry:
-            passive = a.hours * max(0.0, a.house_kw - a.pv_ac_kw - dc)
-            exposure += max(0.0, imported - max(passive, existing[s.quarter] - total))
-        demand[s.quarter] = total + imported
-    return (exposure, *rank)
-
-
-def advisory(req: Request, scope: Scope, kept: Verified, cutoff: float) -> dict[str, Any] | None:
-    ref = scope.manual
-    if not ref or not ref.usable:
-        return None
-    blocked = next((x for x in kept.audit.goals if x.status == "reference_required"), None)
-    if not blocked or blocked.identity == ref.goal:
-        return None
-    goal = next(g for g in req.goals if g.id == blocked.identity)
-    result: dict[str, Any] = dict(
-        reference=ref.identity,
-        goal=goal.id,
-        revision=goal.revision,
-        request=req.digest,
-        deadline=goal.deadline,
-        need=blocked.shortfall,
-        status="unresolved",
-        windows=(),
-    )
-    deadline = min(cutoff, monotonic() + 3.0)
-    # Keep confirmed delivery through its exact endpoint. Seek new work only
-    # after this, or at a known return. No hypothetical delivery is installed.
-    last = max((d.end for d in kept.candidate.dispatch if d.ev_kw), default=req.hold)
-    release = max(
-        [
-            last,
-            req.hold,
-            *(g.return_at for g in req.goals if g.return_at and last < g.return_at < goal.deadline),
-        ]
-    )
-    if not blocked.shortfall or release >= goal.deadline:
-        return result
-    for phase in req.caps.phases:
-        for amp in range(req.caps.maximum_current_a, req.caps.minimum_current_a - 1, -1):
-            if monotonic() >= deadline:
-                return result
-            edits = {c.at: (c.phases, c.amps) for c in kept.candidate.commands if c.at < release}
-            edits[release] = (phase, amp)
-            try:
-                order = endpoint(
-                    req, edits, kept.candidate.starts, goal.deadline, kept.audit.charged + blocked.shortfall
-                )
-                if not order:
-                    continue
-                trial = evaluate(Joint(req, order=order, scope=replace(scope, advisory=True)), deadline)
-            except (ValueError, Miss):
-                continue
-            windows = tuple(
-                (d.start, d.end, d.ev_kw) for d in trial.candidate.dispatch if d.start >= release and d.ev_kw
-            )
-            if (
-                windows
-                and monotonic() < deadline
-                and all(actual.status in ("met", "dose_guard") for actual in trial.audit.goals)
-            ):
-                result.update(
-                    status="hypothetical", windows=windows, witness=trial.candidate, audit=trial.audit
-                )
-                break
-        if result["windows"]:
-            break
-    return result
-
-
-def advisory_due(req: Request, evidence: dict[str, Any], now: datetime, *, current: str, fresh: bool) -> bool:
-    """Check a frozen advisory against the current accepted forecast identity.
-    Live applicability and delivery of notices belong to admission.
-    """
-    if (
-        not fresh
-        or evidence.get("status") != "hypothetical"
-        or current != req.digest
-        or evidence.get("request") != current
-    ):
-        return False
-    ref = Scope.capture(req).manual
-    if not ref or not ref.usable or ref.identity != evidence.get("reference"):
-        return False
-    if not any(
-        g.id == evidence["goal"] and g.revision == evidence["revision"] and now < g.deadline
-        for g in req.goals
-    ):
-        return False
-    witness = evidence["witness"]
-    return witness.original == current and any(
-        start <= now < end
-        and power > 0
-        and any((d.start, d.end, d.ev_kw) == (start, end, power) for d in witness.dispatch)
-        for start, end, power in evidence["windows"]
-    )
+            return False
+    return True
 
 
 def economic_orders(req: Request, starts: Starts) -> Iterator[Order]:

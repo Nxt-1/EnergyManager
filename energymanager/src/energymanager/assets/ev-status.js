@@ -1,7 +1,6 @@
 import {localStamp} from './date-time.js';
 import {connectionIcon, evFaultText, evIncidentTime, userMessage, watts} from './display.js';
 import {historyReading} from './ha-history.js';
-import {manualSoCMarkup} from './manual-soc.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
@@ -253,12 +252,11 @@ export function evStatusMarkup(state, interaction = {}) {
   const progress = state.observation?.ev_progress;
   const percent = energy => Number.isFinite(energy) && state.capabilities?.ev_capacity_kwh > 0 ?
     `${number(energy / state.capabilities.ev_capacity_kwh * 100)}%` : '—';
-  const manual = state.ev_manual?.reference;
   const sources = `<div class="ev-source-panel" role="dialog" aria-label="Battery sources" ${interaction.sourcesOpen ? '' : 'hidden'}>
     <strong>Battery sources</strong><button type="button" data-ev-sources="close" aria-label="Close battery sources">×</button>
     <dl><div><dt>Vehicle reported</dt><dd>${historyValue('ev_soc', `${number(model.soc)} %`, 'Reported vehicle SoC', 'source-vehicle')}</dd></div>
     <div><dt>Estimated SoC</dt><dd>${percent(progress?.estimated_kwh)} · ${Number.isFinite(progress?.estimated_kwh) ? `${number(progress.estimated_kwh)} kWh` : '—'} (estimate)</dd></div>
-    <div><dt>SoC source</dt><dd>${manual?.enabled ? `Manual · entered ${number(manual.soc_percent)}% · ${esc(time(manual.entered_at))} · ${Math.floor((state.ev_manual.reference_age_seconds || 0) / 60)} min ago · ${esc(manual.status)}` : esc(progress?.source || 'EV SoC')}${!manual?.enabled && manual?.status === 'recovered' ? ' · automatic SoC restored' : ''}</dd></div>
+    <div><dt>SoC source</dt><dd>${esc(progress?.source || 'EV SoC')}</dd></div>
     <div><dt>Charging counter</dt><dd>${progress ? historyReading(Number.isFinite(progress.counter_kwh) ? `${Number(progress.counter_kwh).toFixed(3)} kWh` : 'Unavailable',
       [progress.entity_id], {native:!!interaction.entities,demo:model.demo,label:'go-e Total energy'}) : 'Unavailable'}</dd></div></dl>
     <details data-ev-source-technical${interaction.sourceTechnicalExpanded ? ' open' : ''}><summary>Timing &amp; uncertainty</summary><dl>
@@ -267,14 +265,13 @@ export function evStatusMarkup(state, interaction = {}) {
     <div><dt>Energy added so far</dt><dd>${Number.isFinite(progress?.credited_kwh) ? Number(progress.credited_kwh).toFixed(3) : '—'} kWh</dd></div>
     <div><dt>Quality</dt><dd>${esc(userMessage(progress?.counter_issue, '') || (!progress?.usable || Date.parse(state.now) > Date.parse(progress.valid_until) ? 'Progress unavailable · EV paused' : progress?.uncertain ? 'Some readings are missing or out of sync.' : progress?.source || 'Unavailable'))}</dd></div>
     </dl></details></div>`;
-  const manualMarkup = interaction.manual ? manualSoCMarkup(state, interaction.manual) : '';
   const diagnostics = model.diagnostics.map(field => {
     const raw = field.key === 'connected' ? null : model.states[field.key];
     const text = field.text === 'Unverified' && raw !== null && raw !== undefined ?
       `Unverified · ${raw}` : field.key === 'charge_allowed' && raw ? `${field.text} (${raw})` : field.text;
     return `<div data-ev-field="${field.key}" class="ev-reading-${field.tone}"><dt>${field.key === 'connected' ? connectionIcon(model.connected) : '<i aria-hidden="true"></i>'}${field.label}</dt><dd>${historyValue(field.key, esc(text), field.label)}</dd></div>`;
   }).join('');
-  return `<div class="ev-status-heading"><div><h2>EV &amp; charger</h2><button class="diagnostic-nav" data-fault-history="true">EV fault history</button></div><div class="ev-header-controls"><label class="ev-header-control"><span>EV hardware control</span><input type="checkbox" role="switch" aria-label="EV hardware control" data-ev-control-toggle ${state.ev_control?.requested !== false ? 'checked' : ''} ${state.demo || !state.ev_control || interaction?.evControlBusy ? 'disabled' : ''}></label><span data-ev-control-message role="status">${esc(interaction?.evControlError || state.ev_control?.reason || '')}</span>${manualMarkup}</div></div>
+  return `<div class="ev-status-heading"><div><h2>EV &amp; charger</h2><button class="diagnostic-nav" data-fault-history="true">EV fault history</button></div><div class="ev-header-controls"><label class="ev-header-control"><span>EV hardware control</span><input type="checkbox" role="switch" aria-label="EV hardware control" data-ev-control-toggle ${state.ev_control?.requested !== false ? 'checked' : ''} ${state.demo || !state.ev_control || interaction?.evControlBusy ? 'disabled' : ''}></label><span data-ev-control-message role="status">${esc(interaction?.evControlError || state.ev_control?.reason || '')}</span></div></div>
     <div class="ev-status-body ev-tone-${model.tone}">
       <div class="ev-combined-layout">
       <div class="ev-flow ${model.flowing ? 'ev-flowing' : ''}">

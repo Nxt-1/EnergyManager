@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
 import asyncio
 import json
 import socket
@@ -353,28 +352,11 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                     return web.json_response({"synthetic": True, "available": data["available"]})
                 server_app.router.add_post('/synthetic/progress', progress_fixture)
             if serve and feedback_fixture:
-                manual_api = {"delay": 0.0, "fail": False}
-
-                @web.middleware
-                async def synthetic_manual_api(request: web.Request, handler: Any) -> web.StreamResponse:
-                    if request.method == "POST" and request.path == "/api/ev/manual-soc":
-                        await asyncio.sleep(float(manual_api["delay"]))
-                        if manual_api["fail"]:
-                            return web.json_response({"error":"SYNTHETIC manual reference rejection"}, status=503)
-                    return await handler(request)
-
-                server_app.middlewares.append(synthetic_manual_api)
-
                 async def feedback_preview(request: web.Request) -> web.Response:
                     nonlocal active_fault
                     data = await request.json()
                     action = data.get("action")
-                    if action == "manual_api":
-                        delay = data.get("delay", 0)
-                        if type(delay) not in (float, int) or not 0 <= delay <= 10 or type(data.get("fail")) is not bool:
-                            raise web.HTTPBadRequest(text="SYNTHETIC manual API delay/failure required")
-                        manual_api.update(delay=float(delay), fail=data["fail"])
-                    elif action == "problem":
+                    if action == "problem":
                         # Explicitly synthetic prior delivery/grace history, for UI
                         # previews only. Deterministic detector tests prove its maths.
                         feedback = application.ev_progress.feedback
@@ -390,12 +372,6 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         active_fault = None if data["available"] else "progress"
                     elif action == "connect" and type(data.get("connected")) is bool:
                         values["connected"] = ("on" if data["connected"] else "off",None)
-                    elif action == "complete":
-                        manual = application.ev_progress.feedback.state.get("manual",{})
-                        if not manual.get("enabled"):
-                            raise web.HTTPBadRequest(text="Confirm a SYNTHETIC manual reference first")
-                        remaining = max(0,manual["quantity_kwh"]-manual["delivered_kwh"])
-                        values["ev_total_kwh"] = (values["ev_total_kwh"][0]+remaining/manual["efficiency"]*1000,"Wh")
                     else:
                         raise web.HTTPBadRequest(text="Unknown SYNTHETIC feedback fixture action")
                     return web.json_response({"synthetic":True,"action":action})
@@ -692,7 +668,7 @@ if __name__ == "__main__":
     parser.add_argument("--planner-failure-fixture", action="store_true",
                         help="Record a SYNTHETIC rejected decision for diagnostic/export UI checks")
     parser.add_argument("--feedback-fixture", action="store_true",
-                        help="Enable local-only SYNTHETIC vehicle feedback/manual-reference preview controls")
+                        help="Enable local-only SYNTHETIC vehicle feedback preview controls")
     parser.add_argument("--input-fault", choices=("quarter", "stale", "unavailable", "read_failure", "charger", "progress"),
                         help="Inject old metadata, unavailability or HA read failure after local verification")
     arguments = parser.parse_args()

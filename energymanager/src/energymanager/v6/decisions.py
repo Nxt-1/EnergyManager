@@ -15,7 +15,6 @@ from .scheduling import conflict
 
 
 def scope_key(req: Request) -> str:
-    manual = Scope.capture(req).manual
     return sha256(
         encode(
             (
@@ -35,7 +34,7 @@ def scope_key(req: Request) -> str:
                     for a in req.appliances
                 ),
                 json.loads(req.context_bytes).get("appliance_reference"),
-                manual.identity if manual else None,
+                None,  # Preserve existing automatic decision identities.
                 req.caps,
                 req.policy,
             )
@@ -55,7 +54,7 @@ def offer(req: Request, cert: Certificate) -> dict[str, Any]:
             scope=scope_key(req),
             caps=raised,
             limit_kw=max(v for _, v in raised) * 4,
-            required=required_limit(req, Scope.capture(req)),
+            required=required_limit(req),
         )
     )
 

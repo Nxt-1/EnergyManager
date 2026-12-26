@@ -111,7 +111,7 @@ def capture(s: Snapshot, identity: str, started: float) -> Request:
     rows = meta.get("readings") or measurements(s, epoch, include_ev_stock="excluded_ev" not in meta)
     if "excluded_ev" in meta:
         # Use the existing independent planning path. The installation snapshot retains
-        # the real stock, manual reference and meter history for recovery and audit.
+        # the real stock and meter history for recovery and audit.
         o = replace(o, ev_state_known=False, ev_progress=None)
     readings = tuple(
         Reading(**{**row, **{k: instant(row[k]) for k in ("sampled", "received", "valid_until")}})
@@ -123,27 +123,6 @@ def capture(s: Snapshot, identity: str, started: float) -> Request:
     ctx: dict[str, Any] = dict(
         sources={x.field: x.source for x in readings}, permissions=[], curtail_ac=False, curtail_dc=True
     )
-    prog = o.ev_progress or {}
-    m = prog.get("manual") or {}
-    if m.get("enabled"):
-        g = m["goal"]
-        ctx.update(
-            manual=dict(
-                m,
-                identity=m["id"],
-                goal=g["id"],
-                deadline=g["deadline"],
-                revision=g["revision"],
-                confirmed=m["status"] in ("active", "completed"),
-                segment=m["id"],
-            ),
-            counter=dict(
-                segment=m["id"],
-                source=prog.get("entity_id"),
-                available=bool(prog.get("usable")),
-                battery_kwh=m["delivered_kwh"],
-            ),
-        )
     a = s.appliance or {}
     tasks: tuple[Appliance, ...] = ()
     start, end = s.intervals[0].start, s.intervals[-1].end
