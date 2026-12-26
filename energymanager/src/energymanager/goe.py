@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from .ev_timing import CURRENT_STEP_SECONDS, PERMISSION_HOLD_SECONDS, PHASE_STOP_SECONDS, RESTART_SETTLE_SECONDS
 from .vehicle_charging import VehicleCharging
@@ -176,7 +176,7 @@ class GoEControl:
     def __init__(self, actuator: GuardedActuator, readings: GoEReadings) -> None:
         self.actuator, self.readings = actuator, readings
         self.pending: dict[str, tuple[int, datetime]] = {}
-        self.uncertain: set[str] = set()
+        self.issued_current_a: int | None = None
         self.phase_started: datetime | None = None
         self.waiting_since: datetime | None = None
         self.no_power_since: datetime | None = None
@@ -205,8 +205,7 @@ class GoEControl:
             for key, (value, sent) in list(self.pending.items()):
                 if r.confirms(key, value, sent):
                     self.pending.pop(key)
-                    self.uncertain.discard(key)
-        self.uncertain.update(self.pending)
+        self.issued_current_a = None
         self.phase_started = self.waiting_since = self.no_power_since = self.unhealthy_since = self.stop_sent = None
         self.stopping_since = self.disabled_stop_at = None
         self.observed_phase = None
@@ -232,8 +231,15 @@ class GoEControl:
                 times.append(origin + timedelta(seconds=seconds))
         return min((time for time in times if time and time > at), default=None)
 
+    @property
+    def current_limit(self) -> int:
+        """Use the charger setting until the first successful write under our control."""
+        if self.issued_current_a is not None:
+            return self.issued_current_a
+        return int(self.readings.number("current"))
+
     def planning_state(self, at: datetime, observation: Observation) -> dict[str, Any]:
-        """Capture acknowledged state and submitted transitions without extending a command."""
+        """Keep measured settings separate from current commands and pending selectors."""
         a, r = self.actuator, self.readings
         fresh = r.issue(at) is None and self.connection == a.ev_epoch
         force = r.code("force") if fresh else None
@@ -258,6 +264,7 @@ class GoEControl:
                      else a.target_phase or a.awaiting_phase or observation.ev_phases)
         return {"phase": phase, "acknowledged_phase": acknowledged,
                 "current_a": int(r.number("current")) if fresh else None, "force": force, "stopped": stopped,
+                "issued_current_a": self.issued_current_a if fresh and observation.connected else None,
                 "last_downward_at": self.last_downward_at.isoformat() if self.last_downward_at else None,
                 "stopped_since": stopped_since.isoformat() if stopped_since else None,
                 "allowed": r.allowed() if fresh else None,
@@ -282,7 +289,7 @@ class GoEControl:
                 and str(r.rows.get("phase", {}).get("state")) == str(2 if command.phases == 3 else 1)
                 and str(r.rows.get("force", {}).get("state")) == str(2 if command.current_a and not command.prepare_phase else 1)
                 and (command.prepare_phase or not command.current_a
-                     or str(r.rows.get("current", {}).get("state")) == str(command.current_a))
+                     or self.current_limit == command.current_a)
                 and not self.pending)
             return {"as_of": at.isoformat(), "stage": stage, "label": label, "detail": detail,
                     "until": until.isoformat() if until else None, "duration_seconds": seconds, "timer": timer,
@@ -334,7 +341,7 @@ class GoEControl:
             if observation.ev_power_kw >= .1:
                 return activity("stopping", "Waiting for EV power to stop", "Charging must stop before changing phases.")
             ready = a.zero_since + timedelta(seconds=PHASE_STOP_SECONDS) if a.zero_since else None
-            return activity("stopping", "Preparing phase change", "Waiting for charging to stay stopped and the charger to confirm 6 A.",
+            return activity("stopping", "Preparing phase change", "Holding the charger stopped before switching phases.",
                             until=ready, seconds=PHASE_STOP_SECONDS, timer="Confirmed stop")
         if self.stopping_since is not None:
             return activity("stopping", "Waiting for EV power to stop", "Confirming stopped power before the restart hold.")
@@ -346,12 +353,10 @@ class GoEControl:
         if a.resume_after is not None and at < a.resume_after:
             return activity("settling", "Settling before restart", "Charging is deliberately held off before starting.",
                             until=a.resume_after, seconds=RESTART_SETTLE_SECONDS, timer="Restart hold")
-        if self.last_downward_at is not None and command.current_a < r.number("current"):
-            return activity("settings", "Reducing live current", "Allow at least 5 seconds for the charger to confirm each 1 A step.",
+        if self.last_downward_at is not None and command.current_a < self.current_limit:
+            return activity("settings", "Reducing live current", "Allow at least 5 seconds between 1 A reductions.",
                             until=self.last_downward_at + timedelta(seconds=CURRENT_STEP_SECONDS),
                             seconds=CURRENT_STEP_SECONDS, timer="Current ramp")
-        if "current" in self.pending:
-            return activity("settings", f"Confirming {command.current_a} A limit", "Current changes do not require a restart hold.")
         if self.waiting_since is not None:
             return activity("waiting", "Waiting for car or charger", self.status,
                             until=self.waiting_since + timedelta(seconds=WAITING_TIMEOUT_SECONDS),
@@ -397,7 +402,6 @@ class GoEControl:
         pending = self.pending.get("force")
         if pending and self.readings.confirms("force", *pending):
             self.pending.pop("force")
-            self.uncertain.discard("force")
 
     async def stop(self, command: Command, observation: Observation) -> None:
         self.no_power_since = None
@@ -420,11 +424,9 @@ class GoEControl:
             except StaleDispatch:
                 if self.actuator.write_dispatched:
                     self.pending["force"] = request
-                    self.uncertain.add("force")
                 raise
             except (OSError, RuntimeError):
                 self.pending["force"] = request
-                self.uncertain.add("force")
                 raise
             self.stop_sent = sent
             self.pending["force"] = request
@@ -436,7 +438,30 @@ class GoEControl:
         finally:
             await self.stop(command, observation)  # Failed evidence storage must not prevent the stop attempt.
 
-    async def confirm(self, key: str, value: int, command: Command, observation: Observation) -> bool:
+    async def set_current(self, amps: int, *, reduced_at: datetime | None = None) -> None:
+        """Advance the ramp on a successful write even if a newer target arrived during it."""
+        if amps == self.current_limit:
+            return
+        from .control import StaleDispatch
+
+        a = self.actuator
+
+        def issued() -> None:
+            self.issued_current_a = amps
+            if reduced_at is not None:
+                self.last_downward_at = reduced_at
+            a.charging_since = None
+
+        try:
+            await a.write("number", "set_value", "current", "value", amps)
+        except StaleDispatch:
+            if a.write_dispatched and a.enabled and a.ev_enabled and self.connection == a.ev_epoch:
+                issued()
+            raise
+        issued()
+
+    async def confirm(self, key: Literal["phase", "force"], value: int,
+                      command: Command, observation: Observation) -> bool:
         r, a = self.readings, self.actuator
         pending = self.pending.get(key)
         # A revision changes authority, not an already submitted identical device command.
@@ -444,7 +469,6 @@ class GoEControl:
         if (pending is None and r.number(key) == value
                 or pending and same_request and r.confirms(key, *pending)):
             self.pending.pop(key, None)
-            self.uncertain.discard(key)
             return True
         a.charging_since = None
         if same_request:
@@ -455,12 +479,10 @@ class GoEControl:
         if pending is not None and key != "force":
             if r.confirms(key, *pending):
                 self.pending.pop(key)
-                self.uncertain.discard(key)
             else:
                 if (command.at - pending[1]).total_seconds() >= ACKNOWLEDGEMENT_TIMEOUT_SECONDS:
                     await self.fail(command, observation, f"go-e {key} command was not confirmed within 30 seconds")
                 return False
-        domain, service, value_key = ("number", "set_value", "value") if key == "current" else ("select", "select_option", "option")
         previous_resume, previous_stop = a.resume_after, self.stop_sent
         previous_start, previous_selector = self.start_requested_at, self.selector_requested_at
         sent = a.clock() if a.clock else command.at
@@ -477,7 +499,7 @@ class GoEControl:
         from .control import StaleDispatch
 
         try:
-            await a.write(domain, service, key, value_key, value if key == "current" else str(value))
+            await a.write("select", "select_option", key, "option", str(value))
         except StaleDispatch:
             # A revoked write never reached the device; do not await a phantom acknowledgement.
             if getattr(a, "write_dispatched", False):
@@ -489,9 +511,6 @@ class GoEControl:
             else:
                 self.pending[key] = pending
             raise
-        except (OSError, RuntimeError):
-            self.uncertain.add(key)
-            raise
         finally:
             if key == "force" and self.pending.get(key) == (value, sent):
                 self.lose_evidence()
@@ -500,6 +519,8 @@ class GoEControl:
 
     async def apply(self, command: Command, observation: Observation) -> None:
         a, r = self.actuator, self.readings
+        if self.connection != a.ev_epoch or not observation.connected:
+            self.issued_current_a = self.last_downward_at = None
         if self.connection != a.ev_epoch:
             self.lose_evidence()
             self.connection = a.ev_epoch
@@ -568,7 +589,7 @@ class GoEControl:
             self.status = "Waiting for confirmed start before routine stop"
             return
         if off:
-            # OFF pre-empts every start/setting. Dispatched settings remain tracked for reconciliation.
+            # OFF pre-empts the ramp immediately. A submitted phase still needs reconciliation.
             self.restart_phase = None
             self.phase_started = None
             a.target_phase = a.awaiting_phase = None
@@ -577,9 +598,6 @@ class GoEControl:
             self.status = "EV stopped"
             confirmed = await self.confirm("force", 1, command, observation)
             self.observe_stopped(command, observation, confirmed)
-            if confirmed and self.stopped_since and "current" not in self.uncertain:
-                # The obsolete setting is inert while stopped. Re-read it before any later start.
-                self.pending.pop("current", None)
             if confirmed and (pending_phase := self.pending.get("phase")):
                 await self.confirm("phase", pending_phase[0], command, observation)
             if abs(observation.ev_power_kw) >= .1:
@@ -618,8 +636,7 @@ class GoEControl:
             if not minimum <= 6 <= maximum:
                 await self.fail(command, observation, "Phase preparation requires a permitted 6 A setting")
                 return
-            if not await self.confirm("current", 6, command, observation):
-                return
+            await self.set_current(6)
             if command.phases != phase:
                 if a.zero_since is None or (command.at - a.zero_since).total_seconds() < PHASE_STOP_SECONDS:
                     return
@@ -669,19 +686,15 @@ class GoEControl:
                 self.restart_phase = None
             else:
                 target_current = 6
-        pending_current = self.pending.get("current")
-        if pending_current and not await self.confirm("current", pending_current[0], command, observation):
-            return
-        current = int(r.number("current"))
+        current = self.current_limit
+        reduced_at = None
         if target_current < current and not (stopped and fresh_power):
             if self.last_downward_at is not None and (command.at - self.last_downward_at).total_seconds() < CURRENT_STEP_SECONDS:
                 self.status = "Waiting for next live 1 A reduction"
                 return
             target_current = current - 1
-            # Reserve the clock before the await; a target/generation change cannot erase a dispatched step.
-            self.last_downward_at = command.at
-        if not await self.confirm("current", target_current, command, observation):
-            return
+            reduced_at = command.at
+        await self.set_current(target_current, reduced_at=reduced_at)
         if not starting and self.restart_phase is None and a.resume_after is not None and command.at < a.resume_after:
             remaining = math.ceil((a.resume_after - command.at).total_seconds())
             self.status = f"EV restart settling: {remaining} seconds remaining"

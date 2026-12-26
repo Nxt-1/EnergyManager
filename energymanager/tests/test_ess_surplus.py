@@ -110,6 +110,14 @@ def test_priority_for_ev_and_appliance():
     assert cmd.current_a == 6 and cmd.ess_kw == pytest.approx(-.213)
 
 
+@pytest.mark.parametrize("reported, issued, expected", [(6, 6, -1.213), (16, 6, 0.), (6, 16, 0.)])
+def test_ev_reservation_covers_both_issued_and_reported_limits(reported, issued, expected):
+    ctl, o, plan = scenario()
+    state = dict(phase=1, force=2, current_a=reported, issued_current_a=issued)
+    command = ctl.tick(replace(o, pv_ac_kw=4.), o.at, plan, 1, charger=state)
+    assert command.ess_kw == pytest.approx(expected)
+
+
 def test_peak_protection_and_no_unconfirmed_charge():
     ctl, o, plan = scenario()
     direct = DirectPeak(0., 0., 2.5, 0., 6., 1.628, True)

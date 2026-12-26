@@ -113,12 +113,12 @@ def test_phase_preparation_reports_the_limiting_check():
     assert split(8, 12, progress=idle, following=2.5).current_a == 0
 
 
-async def test_confirmed_preparation_explains_wait_even_with_old_current_pending():
+async def test_confirmed_preparation_explains_wait_after_current_write():
     fixture = ChargerFixture()
     control = fixture.actuator.goe_control
     command = replace(split(8, 12, response=False), at=fixture.at)
     observation = Observation(fixture.at, 20, 3, True, 1., 0., 0.)
-    control.pending["current"] = (7, fixture.at)
+    control.issued_current_a = 7
     await control.apply(command, observation)
     view = control.view(fixture.at, observation, command)
     assert control.status == view["blocking_reason"] == command.reason

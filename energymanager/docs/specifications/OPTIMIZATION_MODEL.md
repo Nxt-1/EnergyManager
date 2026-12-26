@@ -75,7 +75,7 @@ A missed earlier tranche still occupies its original energy range. For an offset
 
 ## EV event representation and audit
 
-Select OFF or a supported phase and integer current within capability limits outside the LP. Steady requested AC kW is `phases × volts × amps / 1000`. Use the shared [protocol 4 forecast](EV.md#planning-forecast) for actual predicted delivery, including partial initial intervals, holds, pending writes, acknowledged ramp steps, stops, readiness and startups. A forecast does not confirm execution.
+Select OFF or a supported phase and integer current within capability limits outside the LP. Steady requested AC kW is `phases × volts × amps / 1000`. Use the shared [protocol 4 forecast](EV.md#planning-forecast) for actual predicted delivery, including partial initial intervals, holds, pending writes, timed current reductions, stops, readiness and startups. A forecast does not confirm execution.
 
 Within a selected order and timing regime optimize eligible request times and dispatch jointly, respecting fixed commitments and any fixed witness. Five-minute proposal windows and local timing coordinates are provisional algorithms. A request can move within its legal domain and delivery may span several windows. No arbitrary minimum duration, clock offset or rounding allowance derived from row size applies.
 

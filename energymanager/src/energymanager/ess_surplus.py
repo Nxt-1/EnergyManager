@@ -41,7 +41,7 @@ def surplus_charge_kw(
     pending = state.get("pending") or {}
     ev = max(measured_ev, requested_ev_kw)
     if state.get("force") == 2 or (pending.get("force") or {}).get("value") == 2:
-        amps = max(state.get("current_a") or 0, (pending.get("current") or {}).get("value", 0))
+        amps = max(state.get("current_a") or 0, state.get("issued_current_a") or 0)
         ev = max(ev, amps * (state.get("phase") or o.ev_phases) * c.voltage / 1000)
     task = plan.get("appliance") or {}
     if task.get("planned_start"):

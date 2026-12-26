@@ -162,13 +162,13 @@ async def test_status_changes_and_current_updates_do_not_restart_two_minute_non_
     assert f.actuator.delivery_fault and "2 minutes" in f.incidents[0]
 
 
-async def test_pending_current_confirmation_cannot_extend_acknowledged_no_power_deadline():
+async def test_current_write_cannot_extend_acknowledged_no_power_deadline():
     f = await waiting_after_permission()
     f.ignore.add(f.actuators["current"])
     f.refresh(119)
     await f.tick(amps=8)
     assert not f.actuator.delivery_fault
-    assert "current" in f.actuator.goe_control.pending
+    assert f.actuator.goe_control.issued_current_a == 8 and not f.actuator.goe_control.pending
     f.refresh(1)
     await f.tick(amps=8)
     assert f.actuator.delivery_fault and "2 minutes" in f.incidents[0]

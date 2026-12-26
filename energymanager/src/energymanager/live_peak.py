@@ -263,7 +263,7 @@ class LivePeak:
         outstanding = max(o.ev_power_kw, power)
         if issued:
             outstanding = max(outstanding, step * (state.get("current_a") or 0),
-                              step * (pending.get("current") or {}).get("value", 0))
+                              step * (state.get("issued_current_a") or 0))
         ramp = max(0., (outstanding - power) / step - 1) * CURRENT_STEP_SECONDS
         end = off + timedelta(seconds=max(response, ramp))
         required = outstanding * (end - at).total_seconds() * self.c.ev_efficiency / 3600

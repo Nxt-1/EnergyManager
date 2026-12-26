@@ -907,7 +907,35 @@ async def test_08_16_18_progress_before_conditional_activation(app, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_08_confirmed_ramp_and_phase_readback(app):
+async def test_start_guard_uses_issued_stopped_limit_and_rechecks_coverage(app):
+    from test_goe import ChargerFixture
+
+    f = ChargerFixture()
+    f.set("current", 16)
+    f.refresh()
+    f.ignore.add(f.actuators["current"])
+    app.actuator = f.actuator
+    app.now = lambda: f.at
+    plan = dict(id="SYNTHETIC", grants=[], intervals=[dict(start=f.at, end=f.at + timedelta(minutes=5))])
+    app.control_plan = lambda at: plan
+    app.live_peak_inputs = lambda at: (None, False)
+    app.control_permissions = lambda at: (True, True, True)
+    covered = []
+    app.controller.covered = lambda o, at, plan, index, kw, grants, direct: covered.append(kw) or len(covered) > 1
+    f.actuator.start_guard = app.ev_start_covered
+    command, app.observation = await f.tick(amps=6)
+    assert app.charger_at(f.at)["current_a"] == 16 and not f.actuator.goe_control.pending
+    f.refresh(2)
+    await f.tick(amps=6)
+    assert not any(data.get("option") == "2" for _, _, data in f.calls)
+    await f.tick(amps=6)
+    assert covered == [command.ev_kw, command.ev_kw]
+    assert [data.get("option") for _, _, data in f.calls if "option" in data] == ["2"]
+    assert not f.incidents
+
+
+@pytest.mark.asyncio
+async def test_08_issued_ramp_legacy_pending_write_and_phase_readback(app):
     from test_goe import ChargerFixture
     from test_first_slice import tiny, week
     from test_plan_recovery import fixture_plan
@@ -923,7 +951,7 @@ async def test_08_confirmed_ramp_and_phase_readback(app):
     app.actuator = f.actuator
     app.observation = old
     oldstate = app.charger_at(f.at)
-    assert oldstate["pending"]["current"]["value"] == 6
+    assert oldstate["current_a"] == 7 and oldstate["issued_current_a"] == 6 and not oldstate["pending"]
     base = week(tiny())
     shift = f.at - base.intervals[0].start
     from energymanager.execution import freeze_execution
@@ -939,7 +967,15 @@ async def test_08_confirmed_ramp_and_phase_readback(app):
     f.refresh()
     _, app.observation = await f.tick(amps=6, power=1.38, generation=2)
     actual = app.charger_at(f.at)
-    assert not actual["pending"] and acknowledged(oldstate, actual, f.at)
+    assert not actual["pending"] and actual["current_a"] == 6
+    assert not app.transition_errors(snap, plan, f.at)
+
+    # A calculation captured under protocol 4 before 6.2.5 may still carry a pending setting.
+    oldstate = dict(oldstate, pending={"current": dict(value=6, requested_at=old.at.isoformat())})
+    oldstate.pop("issued_current_a")
+    snap = freeze_execution(base, None, oldstate, carry_ev_acknowledgements=True)
+    plan = fixture_plan(snap, "legacy-ramp")
+    assert acknowledged(oldstate, actual, f.at)
     assert not app.transition_errors(snap, plan, f.at)
     assert not acknowledged(oldstate, dict(actual, current_a=7), f.at)
     assert not acknowledged(oldstate, dict(actual, read_at=(old.at - timedelta(seconds=1)).isoformat()), f.at)

@@ -1,3 +1,9 @@
+## 6.2.5 - Simplify go-e current changes
+
+- EnergyManager uses the last current setting successfully sent through Home Assistant. Missing or delayed updates to that setting can no longer trigger a 30-second current fault or block the next adjustment.
+- Live reductions still take one amp at a time, at least five seconds apart. Increases can be sent immediately. Start, stop, phase, power delivery and grid protection checks remain in place.
+- No settings changes are required.
+
 ## 6.2.4 - Continue charging through Ford SoC interruptions
 
 - A missing or unchanged vehicle reading can trigger a warning while charging continues from the last usable battery estimate and measured go-e energy. When the sensor comes back with the same percentage, a temporary outage clears automatically.

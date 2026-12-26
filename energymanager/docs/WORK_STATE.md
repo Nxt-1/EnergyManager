@@ -12,7 +12,9 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
-**[EV feedback](specifications/EV.md#vehicle-soc-warnings) - 6.2.4.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, branch `codex/ev-feedback-624` from 088b6dc. User authorised removing Manual SoC, making Ford feedback warnings informational where measured progress is usable and releasing directly to main. [Upgrade and paired comparisons](VERIFICATION.md#624-ev-feedback) checked offline. Verify CI, publication and the registry image after the main push. No changes to go-e command acknowledgement (B) or installation.
+**[EV current control](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) - 6.2.5.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/ev-current-625` from 989514a. User authorised B directly to main. Use successful current writes for the ramp, remove current acknowledgement faults, retain physical supervision. Verify offline, then check CI, publication and image. C remains separate.
+
+**[EV feedback](specifications/EV.md#vehicle-soc-warnings) - 6.2.4.** Same owner. [989514a on main](https://github.com/Nxt-1/EnergyManager/commit/989514a4f0731fb71cc9f0dbe6e2ab3e983a289d). [Upgrade and paired comparisons](VERIFICATION.md#624-ev-feedback) checked offline. [CI passed, publication failed](https://github.com/Nxt-1/EnergyManager/actions/runs/51985707470/job/160737299319) pulling the base image (ECR 429). Publication retry requested. Verify its result and image on resumption.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

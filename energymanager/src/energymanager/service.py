@@ -1349,7 +1349,7 @@ class Application:
                 or control.readings.allowed() or abs(self.observation.ev_power_kw) >= .1
                 or control.readings.code("force") != 1
                 or control.readings.code("phase") != (2 if command.phases == 3 else 1)
-                or control.readings.number("current") > command.current_a):
+                or control.current_limit > command.current_a):
             return False
         if control.restart_phase is None and (
             not control.readings.stopped() or not control.stopped_since
@@ -1858,7 +1858,7 @@ class Application:
             state = self.actuator.goe_control.planning_state(at, self.observation)
             pending = state["pending"]
             if pending.get("force") or state["force"] == 2:
-                amps = max(state["current_a"] or 0, pending.get("current", {}).get("value", 0))
+                amps = max(state["current_a"] or 0, state["issued_current_a"] or 0)
                 outstanding = max(outstanding, amps * state["phase"] * self.controller.c.voltage / 1000)
         if not plan.get("grants") and not outstanding:
             return True

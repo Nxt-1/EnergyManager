@@ -1,6 +1,10 @@
 # Verification evidence
 
-Check revision and scope against [Architecture](ARCHITECTURE.md). Preserve original evidence in the [development workspace](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup). Moved files are listed in `checkpoints/storage-migration-2026-11-13/migration.json`.
+Check scope against [Architecture](ARCHITECTURE.md). [Evidence storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) and migration log `checkpoints/storage-migration-2026-11-13/migration.json`.
+
+## 6.2.5
+
+[Offline ramps](../tests/test_goe.py) passed without current updates.
 
 ## 6.2.4 EV feedback
 

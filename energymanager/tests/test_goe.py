@@ -266,11 +266,11 @@ async def test_revoked_unsent_start_does_not_create_a_phantom_pending_acknowledg
     assert f.actuator.goe_control.pending["force"][0] == 2
 
 
-@pytest.mark.parametrize("key", ["current", "phase", "force"])
+@pytest.mark.parametrize("key", ["phase", "force"])
 async def test_unchanged_pending_settings_and_stops_keep_original_timeout_across_revisions(key):
     f = ChargerFixture()
     f.ignore.add(f.actuators[key])
-    amps, phases = (8, 1) if key == "current" else (6, 3) if key == "phase" else (0, 1)
+    amps, phases = (6, 3) if key == "phase" else (0, 1)
     if key == "force":
         f.set("force", 2)
         f.refresh()
@@ -293,13 +293,14 @@ async def test_unchanged_pending_settings_and_stops_keep_original_timeout_across
         assert len(values) == 1
 
 
-async def test_revoked_replacement_restores_the_previous_inflight_setting():
+async def test_revoked_unsent_replacement_keeps_last_successful_current():
     f = ChargerFixture()
     f.ignore.add(f.actuators["current"])
     generation = [1]
     f.actuator.generation = lambda: generation[0]
     await f.tick(amps=8)
-    pending = f.actuator.goe_control.pending["current"]
+    control = f.actuator.goe_control
+    assert control.issued_current_a == 8 and not control.pending
     original = f.service
 
     async def revoke_after_ess(domain, service, data):
@@ -309,16 +310,12 @@ async def test_revoked_replacement_restores_the_previous_inflight_setting():
 
     f.service = revoke_after_ess
     await f.tick(amps=6)
-    assert f.actuator.goe_control.pending["current"] == pending
+    assert control.issued_current_a == 8 and not control.pending
     f.service = original
     f.calls.clear()
     await f.tick(amps=6, generation=2)
-    # Do not race the still outstanding 8 A setting. Reconcile its readback first.
-    assert not any(c[2]["entity_id"] == f.actuators["current"] for c in f.calls)
-    f.set("current", 8)
-    f.refresh()
-    await f.tick(amps=6, generation=2)
-    assert any(c[2] == {"entity_id": f.actuators["current"], "value": 6} for c in f.calls)
+    assert [c[2]["value"] for c in f.calls if c[2]["entity_id"] == f.actuators["current"]] == [6]
+    assert control.issued_current_a == 6 and not control.pending
 
 
 async def test_unknown_service_response_keeps_pending_evidence_for_new_revision_readback():
@@ -365,18 +362,30 @@ async def test_revoked_unsent_stop_cannot_erase_an_active_restart_hold():
     assert "force" not in f.actuator.goe_control.pending
 
 
-async def test_current_must_confirm_before_start_and_silent_failure_escalates():
+async def test_missing_current_echo_does_not_hold_start_or_fault_on_new_target():
     f = ChargerFixture()
     f.ignore.add(f.actuators["current"])
     await f.tick(amps=8)
-    assert not any(call[2].get("option") == "2" for call in f.calls)
-    f.refresh(15)
+    f.refresh(1.99)
     await f.tick(amps=8)
-    assert len([c for c in f.calls if c[2].get("entity_id") == f.actuators["current"]]) == 1
-    f.refresh(15)
+    assert not any(c[2].get("option") == "2" for c in f.calls)
+    f.refresh(.01)
     await f.tick(amps=8)
-    assert f.actuator.delivery_fault and "current" in f.incidents[0]
-    assert f.rows[f.actuators["force"]]["state"] == "1"
+    assert f.actuator.goe_control.pending == {"force": (2, f.at)}
+    await f.advance(35, amps=8, power=1.84)
+    command, o = await f.tick(amps=8, power=1.84)
+    control = f.actuator.goe_control
+    state = control.planning_state(f.at, o)
+    assert (state["current_a"], state["issued_current_a"], state["pending"]) == (6, 8, {})
+    view = control.view(f.at, o, command)
+    assert view["stage"] == "charging" and view["settings_reached"]
+    assert view["confirmed"]["current"] == "6"
+    await f.tick(amps=6, power=1.84, generation=2)
+    f.refresh(5)
+    await f.tick(amps=6, power=1.61, generation=3)
+    assert [d["value"] for _, _, d in f.calls if "current" in d["entity_id"]] == [8, 7, 6]
+    assert [d["option"] for _, _, d in f.calls if "option" in d] == ["2"]
+    assert not f.incidents and not control.pending
 
 
 async def test_start_confirmation_precedes_delivery_watchdog_and_current_changes_stay_live():
@@ -685,23 +694,22 @@ def test_malformed_current_attributes_pause_ev_without_breaking_the_status_api()
     assert f.readings.view(f.at)["current_limits"] == {"min": None, "max": None}
 
 
-async def test_delivery_timer_restarts_after_a_new_current_is_confirmed():
+async def test_delivery_timer_restarts_at_current_write_without_waiting_for_echo():
     f = ChargerFixture()
     await f.start()
-    f.refresh(60)
+    f.ignore.add(f.actuators["current"])
+    f.refresh(10)
     await f.tick(amps=8)
-    assert f.actuator.charging_since is None
-    f.refresh()
-    await f.tick(amps=8)
-    f.refresh(30)
+    assert f.actuator.charging_since == f.at
+    f.refresh(89)
     await f.tick(amps=8)
     assert not f.actuator.delivery_fault
-    f.refresh(60)
+    f.refresh(1)
     await f.tick(amps=8)
-    assert f.actuator.delivery_fault
+    assert f.actuator.delivery_fault and "90 seconds" in f.incidents[0]
 
 
-async def test_stopped_plan_cancels_a_pending_current_write_without_a_future_stale_timeout():
+async def test_stop_after_a_current_write_cannot_leave_a_future_stale_timeout():
     f = ChargerFixture()
     f.ignore.add(f.actuators["current"])
     await f.tick(amps=8)
@@ -856,7 +864,7 @@ async def test_lost_stop_response_needs_new_device_frame_and_matching_permission
     assert not f.incidents
 
 
-async def test_live_steps_accept_new_charger_frames_without_new_entity_timestamps():
+async def test_live_steps_do_not_depend_on_new_device_or_entity_timestamps():
     f = ChargerFixture()
     await f.start()
     control = f.actuator.goe_control
@@ -868,10 +876,10 @@ async def test_live_steps_accept_new_charger_frames_without_new_entity_timestamp
     await f.tick(amps=6, power=2.3)
     f.refresh(1, heartbeat=False)
     await f.tick(amps=6, power=2.07)
-    assert control.pending["current"][0] == 9
-    f.refresh(5)
+    assert control.issued_current_a == 9 and not control.pending
+    f.refresh(5, heartbeat=False)
     await f.tick(amps=6, power=2.07)
-    assert control.pending["current"][0] == 8
+    assert control.issued_current_a == 8 and not control.pending
     assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [10, 9, 8]
     f.refresh(1)
     await f.tick(amps=6, power=1.84)
@@ -1162,12 +1170,13 @@ async def test_planning_capture_distinguishes_stale_dwell_and_acknowledged_start
 
 
 @pytest.mark.parametrize("phases", [1, 3])
-async def test_live_sixteen_to_six_uses_one_acknowledged_amp_per_five_seconds(phases):
+async def test_live_sixteen_to_six_uses_one_amp_per_five_seconds_without_readback(phases):
     f = ChargerFixture()
     f.set("phase", 2 if phases == 3 else 1)
     f.set("force", 2)
     f.set("current", 16)
     f.refresh()
+    f.ignore.add(f.actuators["current"])
     original = f.service
     writes = []
 
@@ -1183,11 +1192,12 @@ async def test_live_sixteen_to_six_uses_one_acknowledged_amp_per_five_seconds(ph
     assert [value for _, value in writes] == list(range(15, 5, -1))
     assert all((b[0] - a[0]).total_seconds() >= 5 for a, b in zip(writes, writes[1:]))
     assert not [c for c in f.calls if c[2]["entity_id"] == f.actuators["force"]]
+    assert not f.incidents and not f.actuator.goe_control.pending
     await f.tick(amps=16, phases=phases, power=6 * phases * .23)
     assert writes[-1][1] == 16
 
 
-async def test_live_ramp_requires_ack_and_delayed_tick_does_not_catch_up():
+async def test_live_ramp_ignores_late_echo_and_delayed_tick_does_not_catch_up():
     f = ChargerFixture()
     f.set("force", 2)
     f.set("current", 16)
@@ -1196,15 +1206,108 @@ async def test_live_ramp_requires_ack_and_delayed_tick_does_not_catch_up():
     await f.tick(amps=6, power=3.68)
     f.refresh(20)
     await f.tick(amps=6, power=3.68)
-    assert [c[2]["value"] for c in f.calls if c[2]["entity_id"] == f.actuators["current"]] == [15]
-    f.ignore.clear()
+    assert [c[2]["value"] for c in f.calls if c[2]["entity_id"] == f.actuators["current"]] == [15, 14]
     f.set("current", 15)
     f.refresh(1)
     await f.tick(amps=6, power=3.45)
     assert [c[2]["value"] for c in f.calls if c[2]["entity_id"] == f.actuators["current"]] == [15, 14]
-    # An OFF target never waits for the outstanding setting.
+    f.refresh(4)
+    await f.tick(amps=6, power=3.22)
+    assert f.calls[-1][2] == {"entity_id": f.actuators["current"], "value": 13}
+    # An OFF target never waits for the next step.
     await f.tick(amps=0, power=3.45)
     assert f.calls[-1][2] == {"entity_id": f.actuators["force"], "option": "1"}
+
+
+async def test_successful_inflight_reduction_counts_but_failed_write_does_not():
+    f = ChargerFixture()
+    await f.start(amps=12)
+    f.ignore.add(f.actuators["current"])
+    f.calls.clear()
+    control = f.actuator.goe_control
+    generation = [1]
+    f.actuator.generation = lambda: generation[0]
+    service = f.service
+
+    async def retarget(domain, name, data):
+        await service(domain, name, data)
+        if data["entity_id"] == f.actuators["current"]:
+            generation[0] += 1
+
+    f.service = retarget
+    await f.tick(amps=6, power=2.76)
+    assert control.issued_current_a == 11 and control.last_downward_at == f.at
+    f.service = service
+    f.refresh(4)
+    await f.tick(amps=9, generation=2, power=2.53)
+    assert control.issued_current_a == 11
+
+    async def failed(domain, name, data):
+        if data["entity_id"] == f.actuators["current"]:
+            raise OSError("synthetic rejected adjustment")
+        await service(domain, name, data)
+
+    f.refresh(1)
+    f.service = failed
+    with pytest.raises(OSError, match="rejected adjustment"):
+        await f.tick(amps=9, generation=2, power=2.53)
+    assert control.issued_current_a == 11 and not control.pending
+    f.service = service
+    await f.tick(amps=9, generation=2, power=2.53)
+    await f.tick(amps=14, generation=2, power=2.3)
+    await f.tick(amps=6, generation=2, power=2.3)
+    f.refresh(5)
+    await f.tick(amps=6, generation=2, power=3.22)
+    assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [11, 10, 14, 13]
+    assert not f.incidents
+
+
+@pytest.mark.parametrize("handoff", ["reset", "connection", "unplug"])
+async def test_current_ramp_reseeds_from_charger_on_handoff(handoff):
+    f = ChargerFixture()
+    await f.start(amps=8)
+    await f.tick(amps=7, power=1.84)
+    control = f.actuator.goe_control
+    assert control.issued_current_a == 7
+    if handoff == "reset":
+        control.reset()
+    elif handoff == "connection":
+        f.actuator.ev_epoch += 1
+    else:
+        await f.tick(amps=0, connected=False, required=True)
+        f.refresh()
+        await f.tick(amps=0, connected=False)
+    f.set("force", 2)
+    f.set("charge_allowed", "on")
+    f.set("charger_status", 3)
+    f.set("ev_status", 2)
+    f.set("current", 16)
+    f.refresh(1)
+    await f.tick(amps=6, power=3.68)
+    assert f.calls[-1][2] == {"entity_id": f.actuators["current"], "value": 15}
+    assert control.issued_current_a == 15 and not f.incidents
+
+
+async def test_phase_change_at_six_amps_without_current_echo_still_requires_stop_and_delivery():
+    f = ChargerFixture()
+    await f.start(amps=16)
+    f.refresh(5)  # Routine OFF is permitted five seconds after confirmed START.
+    f.ignore.add(f.actuators["current"])
+    f.calls.clear()
+    await f.tick(phases=3, amps=10, power=3.68)
+    f.refresh()
+    await f.tick(phases=3, amps=10)
+    await f.advance(55, phases=3, amps=10)
+    assert [d["option"] for _, _, d in f.calls if "option" in d] == ["1"]
+    await f.advance(5, phases=3, amps=10)
+    assert f.actuator.goe_control.pending == {"phase": (2, f.at)}
+    await f.advance(5, phases=3, amps=10)
+    assert f.actuator.goe_control.pending == {"force": (2, f.at)}
+    await f.advance(5, phases=3, amps=10, power=-.02)
+    assert f.actuator.goe_control.issued_current_a == 6
+    await f.advance(5, phases=3, amps=10, power=4.14)
+    assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [6, 10]
+    assert not f.incidents
 
 
 async def test_stale_stop_evidence_restarts_sixty_second_clock():
@@ -1262,7 +1365,7 @@ async def test_expiry_during_setting_await_never_sends_start_and_keeps_dispatche
 
     f.service = expire
     await f.actuator.apply(command, 1, observation)
-    assert f.actuator.goe_control.pending["current"][0] == 8
+    assert f.actuator.goe_control.issued_current_a == 8 and not f.actuator.goe_control.pending
     assert not any(c[2].get("option") == "2" and c[2]["entity_id"] == f.actuators["force"] for c in f.calls)
 
 
@@ -1313,7 +1416,7 @@ async def test_fresh_goal_completion_or_disconnect_during_await_blocks_old_start
 
     f.service = revoke_after_current
     await f.actuator.apply(command, 1, observation)
-    assert f.actuator.goe_control.pending["current"][0] == 8
+    assert f.actuator.goe_control.issued_current_a == 8 and not f.actuator.goe_control.pending
     assert not any(c[2].get("option") == "2" and c[2]["entity_id"] == f.actuators["force"] for c in f.calls)
 
 

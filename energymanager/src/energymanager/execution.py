@@ -87,8 +87,8 @@ def wait_events(snapshot: Snapshot | ExecutionTimeline, modes: list[int], *,
         if currents and mode and setting and mode == timing.phase and not timing.start_issued and not (
             timing.selector or timing.queued_selector or timing.held_after or charger.get("phase_restart")
         ) and currents[t] != setting:
-            # A stopped change and restart settling overlap. A previously
-            # submitted setting must reconcile before sending a replacement.
+            # Keep protocol 4's conservative response allowance for a stopped change.
+            # Historical snapshots can also carry a pending write from an older controller.
             ready = max(timing.stop_after, timing.current_after) + CURRENT_READBACK_SECONDS
             timing = replace(timing, current_after=ready, target=0, six_amp_ready=False)
             setting = currents[t]
@@ -125,8 +125,8 @@ def transition_trace(snapshot: Snapshot | ExecutionTimeline, one: list[float], t
                      contacts: list[tuple[str, datetime]] | None = None) -> list[list[tuple[datetime, datetime, float]]]:
     """Integrate a fixed candidate's coalesced live ramp over the original interval grid.
 
-    Phase/start waits use the shared conservative forecast allowance. Current readback
-    is assumed to acknowledge each five-second event; live control still requires it.
+    Phase/start waits use the shared conservative forecast allowance. Live reductions
+    follow successful writes. Older captures may include a pending current response.
     Segments retain the requested task quantity endpoint and calculated power; neither
     is measured energy or a grant of additional command authority.
     """
