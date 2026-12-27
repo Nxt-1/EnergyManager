@@ -62,6 +62,8 @@ Use schema 1. For routed events put destination in Location and exactly one `Fro
 
 ### Drive routing and Maps
 
+For routes to or from Home, use the current `zone.home` coordinates from the [live HA subscription](INPUTS.md#live-input-source) once ready. Before that, read `zone.home` directly so routing can start immediately. Validate both sources and report a home location error if the selected source lacks valid coordinates.
+
 Use traffic-aware arrival routing with bounded exact-departure recheck and 60 seconds of slack. An unstable/missing result does not invent distance or timing. Near-term automatic refinement is normally four-hourly. Failed routes back off between five minutes and four hours, with explicit Refresh or replacement credentials eligible for immediate retry. Keep local overrides until Return to automatic. Changing a Maps key applies immediately, without separate paid validation at save. Blank retains the key, explicit clear disables new requests, and stale in-flight credentials cannot publish. Demo does not run configured route requests. Places uses autocomplete sessions and selection, with attribution on distance, route and results. Reports use fixed error categories and safe status metadata. Omit raw responses, addresses and keys. Present unresolved warnings and deduplicated notices where configured without stopping unrelated work.
 
 The [published cutover](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager/docs/specifications/EV.md#trip-calendar-and-synchronization) retains legacy identities and configuration compatibility. Retired subscription settings cannot supply a second planning feed.

@@ -1,3 +1,8 @@
+## 6.2.11 - Reuse home coordinates for trip routing
+
+- Trips to and from Home use the live Home Assistant coordinates once available. A failed extra lookup can no longer interrupt routing when the live coordinates are valid.
+- While the live feed starts, the calendar can still request the coordinates directly. No settings changes are required.
+
 ## 6.2.10 - Local dates and times across the dashboard
 
 - The dishwasher shows its expected finish as a local clock time, such as 11:56.

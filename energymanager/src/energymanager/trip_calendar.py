@@ -537,7 +537,13 @@ class TripCalendar:
             if self.app.ha is None:
                 raise RoutingUnavailable("Home not available", code="home_location")
             try:
-                home = home_coordinates(await self.app.ha.entity_state("zone.home"))
+                live = self.app.live_ha
+                if live and live.subscription.ready:
+                    zone = await live.current_state("zone.home")
+                else:
+                    # Calendar refresh can start before HA sends the initial live states.
+                    zone = await self.app.ha.entity_state("zone.home")
+                home = home_coordinates(zone)
             except (ValueError, OverflowError, TimeoutError, aiohttp.ClientError) as exc:
                 raise RoutingUnavailable("Home not available", code="home_location") from exc
             if origin == "Home":

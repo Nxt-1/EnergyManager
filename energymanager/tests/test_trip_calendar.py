@@ -10,6 +10,7 @@ from aiohttp.test_utils import TestServer
 
 import pytest
 
+from energymanager.adapters import HomeAssistantAdapter
 from energymanager.domain import Goal
 from energymanager.trip_places import TripPlaces
 from energymanager.routing import RouteLeg, RoutingUnavailable
@@ -300,6 +301,58 @@ PRIVATE = "https://synthetic.invalid/SECRET?address=PRIVATE-STREET"
 
 def fixture(key="one", location="PRIVATE-STREET"):
     return {"key": key, "title": key, "start": KICKOFF.isoformat(), "location": location}
+
+
+async def test_live_home_coordinates_avoid_http_for_both_referee_drives(app):
+    reads = []
+
+    async def read_home(request):
+        reads.append(request.path)
+        if len(reads) > 1:
+            return web.Response(status=503)
+        return web.json_response({"entity_id": "zone.home", "attributes": {"latitude": 51.2, "longitude": 4.4}})
+
+    server = web.Application()
+    server.router.add_get("/states/zone.home", read_home)
+    async with TestServer(server) as endpoint, HomeAssistantAdapter(str(endpoint.make_url("")), {}) as ha:
+        app.ha = ha
+        ha.subscribed = True
+        app.configure_input_entities()
+        stream = ha.subscription
+        owner = app.trips
+        await owner.estimate(drive())
+        assert owner.router.calls.pop()[0] == (51.2, 4.4)
+        assert reads == ["/states/zone.home"]
+
+        stream.update(stream.epoch, {"a": {"zone.home": {
+            "s": "0", "a": {"latitude": 50.5, "longitude": 3.5}}}}, app.now())
+        stream.ready = True
+        owner.enable()
+        owner.sources("referee", [fixture()], True)
+        await owner.refresh_routes()
+        assert len(reads) == 1
+        assert [(a, b) for a, b, _, _ in owner.router.calls] == [
+            ((50.5, 3.5), "PRIVATE-STREET"), ((50.5, 3.5), "PRIVATE-STREET"), ("PRIVATE-STREET", (50.5, 3.5))]
+
+        stream.update(stream.epoch, {"c": {"zone.home": {"+": {"a": {"longitude": 4.0}}}}}, app.now())
+        await owner.estimate(drive())
+        assert owner.router.calls[-1][0] == (50.5, 4.0)
+        assert len(reads) == 1
+
+        # Do not use a previous connection's coordinates while a new subscription is starting.
+        stream.ready = False
+        with pytest.raises(RoutingUnavailable) as failure:
+            await owner.estimate(drive())
+        assert failure.value.code == "home_location" and len(reads) == 2
+
+
+async def test_invalid_live_home_coordinates_never_reach_the_router(app):
+    app.ha = HomeAssistantAdapter("http://127.0.0.1", {})
+    app.ha.subscribed = app.ha.subscription.ready = True
+    app.ha.subscription.rows["zone.home"] = {"entity_id": "zone.home", "attributes": {"latitude": 1000, "longitude": 5}}
+    with pytest.raises(RoutingUnavailable) as failure:
+        await app.trips.estimate(drive())
+    assert failure.value.code == "home_location" and not app.trips.router.calls
 
 
 async def test_independent_match_diagnostics_and_fixed_backoff(app, caplog):

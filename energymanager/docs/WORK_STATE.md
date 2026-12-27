@@ -12,6 +12,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
+**[Calendar home coordinates](specifications/EV.md#drive-routing-and-maps) · 6.2.11.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/calendar-home-6211` from 986ea87. User authorised J directly to main. Reuse live home coordinates for routes and preserve the direct lookup during startup. Verify locally, then confirm CI, publication and the registry image.
+
 **[Local dates and times](specifications/FRONTEND.md#display-and-source-attribution) · 6.2.10.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns both dashboards on `codex/ui-date-time` from 5888071. User authorised direct release on main. Keep stored instants and exports intact. Verify offline, then confirm CI, publication and the registry image. See `checkpoints/ui-overhaul.md`.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
