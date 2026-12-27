@@ -1,3 +1,9 @@
+## 6.2.9 - Enable hardware control without scanning Home Assistant
+
+- Master control can start or resume without waiting for the full Home Assistant inventory. A missing Ford sensor while the EV is hands-off no longer prevents battery control. Settings validation and live device protections still apply.
+- Failed commands identify the affected action and the HTTP status when available. Redirects and timeouts show that execution is unconfirmed. Live connection errors distinguish authentication, subscription and heartbeat failures.
+- No settings changes are required.
+
 ## 6.2.8 - One-time shutdown and reliable alerts
 
 - Turning off hardware control requests one EV stop and one battery reset to 0 W. EV hands-off still takes precedence. A missing charger update after shutdown can no longer create an EV incident.

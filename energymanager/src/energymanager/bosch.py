@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
+from .adapters import HAServiceError
 from .domain import instant
 
 if TYPE_CHECKING:
@@ -300,6 +301,12 @@ class BoschDishwasher:
             try:
                 await ha.service(domain, service, {"entity_id": entity, **data})
             except (aiohttp.ClientError, TimeoutError, RuntimeError) as exc:
-                self.save_command({**command, "outcome": "failed", "message": "Change unconfirmed. Check the dishwasher before trying again."})
-                raise ValueError("Change unconfirmed. Check the dishwasher before trying again.") from exc
+                if isinstance(exc, HAServiceError):
+                    operation = {"power_on": "power on", "select": "program selection",
+                                 "start": "start", "modifier": "option change"}[action]
+                    message = f"Dishwasher {operation} — {exc} Check the dishwasher before trying again."
+                else:
+                    message = "Change unconfirmed. Check the dishwasher before trying again."
+                self.save_command({**command, "outcome": "failed", "message": message})
+                raise ValueError(message) from exc
             return self.state()

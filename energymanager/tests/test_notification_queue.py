@@ -244,6 +244,9 @@ async def test_redirect_is_not_a_notification_receipt(tmp_path):
             await app.notifications.send_pending(app)
             assert not store.get("notices") and len(app.notifications.pending) == 1
             assert store.get("planning_issue")["notification"] == "retrying"
+            failure = next(row["body"]["error"] for row in store.events() if row["kind"] == "notification_failed")
+            assert "Phone alert" in failure and "HTTP 302" in failure and "unconfirmed" in failure
+            assert "unexpected" not in failure
         finally:
             await ha.__aexit__()
     store.close()

@@ -9,6 +9,7 @@ from typing import Any, Protocol
 from collections.abc import Callable
 import asyncio
 
+from .adapters import HAServiceError
 from .domain import Capabilities, Observation, Policy, instant
 from .live_peak import DirectPeak, LivePeak
 from .ev_progress import meter_lag_kwh
@@ -574,6 +575,20 @@ class GuardedActuator:
         self.charger = charger
         self.goe_control = GoEControl(self, charger) if charger else None
         self.delivery_reason = "Requested charging but EV power remained below 100 W for 90 seconds"
+
+    async def send_setting(self, domain: str, service: str, key: str, value_key: str, value: str | int) -> None:
+        try:
+            await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+        except HAServiceError as exc:
+            action = {
+                "force": "EV stop" if str(value) == "1" else "EV start",
+                "phase": "EV phase change",
+                "current": "EV current change",
+                "ess_setpoint": "ESS setpoint",
+            }[key]
+            # Keep explicit temporary rejections distinguishable for the existing OFF policy.
+            raise type(exc)(f"{action} — {exc}") from exc
+
     async def write(self, domain: str, service: str, key: str, value_key: str, value: Any) -> None:
         self.write_dispatched = False
         ordinary_ev = key != "ess_setpoint" and not (key == "force" and str(value) == "1")
@@ -593,7 +608,7 @@ class GuardedActuator:
                 and (key == "current" or key == "force" and str(value) == "1")):
             self.ev_sent_at = self.clock() if self.clock else datetime.now(UTC)
         self.write_dispatched = True
-        await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+        await self.send_setting(domain, service, key, value_key, value)
         self.errors.pop("ev", None)
         if self.on_write:
             self.on_write(
@@ -627,7 +642,7 @@ class GuardedActuator:
                     # The final OFF supersedes even a start that was in flight at revocation.
                     self.goe_control.pending.pop("force", None)
                     self.goe_control.reset()
-                await self.client.service(domain, service, {"entity_id": self.entities[key], value_key: value})
+                await self.send_setting(domain, service, key, value_key, value)
                 self.errors.pop("ess" if key == "ess_setpoint" else "ev", None)
                 if self.on_write:
                     self.on_write({"generation": generation, "reason": "Hardware control disabled",
@@ -642,9 +657,11 @@ class GuardedActuator:
         self.charging_since = self.target_phase = self.awaiting_phase = None
         self.zero_since = None
         self.resume_after = None
-        errors = [str(result) for result in results if isinstance(result, (OSError, RuntimeError, KeyError))]
+        errors = [str(result) if isinstance(result, HAServiceError) else f"{device} stop command failed."
+                  for device, result in zip(("EV", "ESS"), results, strict=True)
+                  if isinstance(result, (OSError, RuntimeError, KeyError))]
         if errors:
-            raise RuntimeError("Hardware control is off, but a stop command failed: " + "; ".join(errors))
+            raise RuntimeError("Hardware control is off. " + " ".join(errors))
         for result in results:
             if isinstance(result, BaseException):
                 raise result
@@ -691,7 +708,7 @@ class GuardedActuator:
                 self.ess_sent_at = self.clock() if self.clock else datetime.now(UTC)
                 self.ess_requested_kw = max(0., -value / 1000)
             self.ess_ack = None
-            await self.client.service("number", "set_value", {"entity_id": entity, "value": value})
+            await self.send_setting("number", "set_value", "ess_setpoint", "value", value)
             self.errors.pop("ess", None)
             self.ess_ack = (epoch, value)
             if self.on_write:

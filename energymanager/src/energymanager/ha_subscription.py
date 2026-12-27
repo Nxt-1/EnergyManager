@@ -10,6 +10,10 @@ from typing import Any
 import aiohttp
 
 
+class SubscriptionError(ValueError):
+    """Fixed local explanation safe to surface when a subscription fails."""
+
+
 def state_time(value: Any) -> datetime | None:
     try:
         return datetime.fromtimestamp(value, UTC)
@@ -67,7 +71,7 @@ class HASubscription:
                 continue
             previous = self.rows.get(entity)
             if previous is None:
-                raise ValueError("HA sent a state diff without an initial state")
+                raise SubscriptionError("Home Assistant sent a change before the initial state.")
             additions = diff.get("+", {})
             updated = state_time(additions.get("lu", additions.get("lc")))
             if updated and previous["last_updated"] and updated < previous["last_updated"]:
@@ -96,7 +100,16 @@ class HASubscription:
             except (aiohttp.ClientError, TimeoutError, ValueError, TypeError, KeyError, AttributeError) as exc:
                 if self.ready and not self.mapping_changed.is_set():
                     self.disconnected = True
-                self.error = f"HA subscription unavailable ({type(exc).__name__})"
+                if isinstance(exc, SubscriptionError):
+                    self.error = str(exc)
+                elif isinstance(exc, aiohttp.ClientResponseError):
+                    self.error = f"Home Assistant live connection refused (HTTP {exc.status})."
+                elif isinstance(exc, TimeoutError):
+                    self.error = "Home Assistant live connection timed out."
+                elif isinstance(exc, aiohttp.ClientError) or self.ready and isinstance(exc, TypeError):
+                    self.error = "Home Assistant live connection interrupted."
+                else:
+                    self.error = "Home Assistant sent an invalid live update."
             finally:
                 self.epoch += 1
                 self.ready = False
@@ -114,17 +127,24 @@ class HASubscription:
         async with session.ws_connect(self.url, max_msg_size=4 * 1024 * 1024) as socket:
             async with asyncio.timeout(self.timeout):
                 if (await socket.receive_json()).get("type") != "auth_required":
-                    raise ValueError("HA websocket authentication challenge missing")
+                    raise SubscriptionError("Home Assistant did not request authentication.")
                 await socket.send_json({"type": "auth", "access_token": self.token})
-                if (await socket.receive_json()).get("type") != "auth_ok":
-                    raise ValueError("HA websocket authentication rejected")
+                auth = (await socket.receive_json()).get("type")
+                if auth == "auth_invalid":
+                    raise SubscriptionError("Home Assistant rejected authentication for live updates.")
+                if auth != "auth_ok":
+                    raise SubscriptionError("Home Assistant did not confirm authentication for live updates.")
                 await socket.send_json({"id": 1, "type": "subscribe_entities", "entity_ids": sorted(self.entities)})
                 result = await socket.receive_json()
-                if result.get("id") != 1 or not result.get("success"):
-                    raise ValueError("HA rejected the entity subscription")
+                if (result.get("id") != 1 or result.get("type") != "result"
+                        or not isinstance(result.get("success"), bool)):
+                    raise SubscriptionError("Home Assistant did not confirm the entity subscription.")
+                if not result["success"]:
+                    raise SubscriptionError("Home Assistant rejected the entity subscription.")
                 initial = await socket.receive_json()
-                if initial.get("id") != 1 or initial.get("type") != "event" or "a" not in initial["event"]:
-                    raise ValueError("HA subscription initial state missing")
+                if (initial.get("id") != 1 or initial.get("type") != "event"
+                        or not isinstance(initial.get("event", {}).get("a"), dict)):
+                    raise SubscriptionError("Home Assistant did not send the initial entity states.")
             if epoch != self.epoch:
                 return
             at = self.clock()
@@ -156,7 +176,7 @@ class HASubscription:
                             changed(entities, at)
                     continue
                 if waiting_for_pong:
-                    raise TimeoutError("HA did not acknowledge the connection heartbeat")
+                    raise SubscriptionError("Home Assistant did not answer the connection heartbeat.")
                 ping_id += 1
                 await socket.send_json({"type": "ping", "id": ping_id})
                 waiting_for_pong = True

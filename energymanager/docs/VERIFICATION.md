@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.9
+
+[HA](../tests/test_ha_subscription.py)
+
 ## 6.2.8
 
 [Alerts](../tests/test_notification_queue.py)
@@ -16,19 +20,19 @@
 
 ## 6.2.5
 
-[Offline ramps](../tests/test_goe.py) passed without current updates.
+[Ramps](../tests/test_goe.py) passed without current updates.
 
 ## 6.2.4 EV feedback
 
-[Replay, upgrade, planner comparisons](research/EV_FEEDBACK_624.md).
+[Comparisons](research/EV_FEEDBACK_624.md)
 
 ## 6.2.3 EV meter timing
 
-December 26 replay restored 6 A at 43% (`test_ev_start_coverage.py`, `test_v6_application.py`).
+26 Dec replay restored 6 A at 43% (`test_ev_start_coverage.py`, `test_v6_application.py`).
 
 ## 6.2.0 EV and ESS feedback
 
-Offline replay held 8 A across December 24 stops. See `checkpoints/ess-control-620.md`.
+24 Dec replay held 8 A through stops (`checkpoints/ess-control-620.md`).
 
 ## Washer forecast and quarter reserve
 

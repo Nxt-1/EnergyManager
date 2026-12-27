@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
 
+from .adapters import HAServiceError
 from .domain import encode
 from .store import StorageUnavailable, Store
 
@@ -99,7 +100,7 @@ class Notifications:
             if self.target:
                 try:
                     if self.client is None:
-                        raise RuntimeError("Home Assistant is not connected")
+                        raise HAServiceError("Home Assistant is not connected.")
                     data = {"title": "EnergyManager", "message": self.message(body)}
                     service = self.target.id.split(".", 1)[1]
                     if self.target.kind == "entity":
@@ -107,7 +108,8 @@ class Notifications:
                         service = "send_message"
                     await self.client.service("notify", service, data)
                 except (OSError, RuntimeError) as exc:
-                    self.store.event("notification_failed", {"key": key, "error": type(exc).__name__})
+                    reason = str(exc) if isinstance(exc, HAServiceError) else "Delivery is unconfirmed."
+                    self.store.event("notification_failed", {"key": key, "error": f"Phone alert — {reason}"})
                     return
             self.store.event("local_notification" if self.target is None else "notification_delivered",
                              {"key": key, **body})

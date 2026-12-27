@@ -30,6 +30,9 @@ export function powerText(text) {
 export function userMessage(value, fallback = 'Something went wrong. Check Diagnostics.') {
   const text = String(value ?? '').trim();
   if (!text) return fallback;
+  // A forecast or input warning can share the banner with independent device failures.
+  const messages = text.split(/ \| (?=(?:EV |ESS ))/);
+  if (messages.length > 1) return messages.map(message => userMessage(message, fallback)).join(' · ');
   if (/^Forecast (unavailable|rejected):/.test(text)) return 'Forecast unavailable. Check the forecast sources.';
   if (/actuator unavailable:/i.test(text)) return 'Device control unavailable. Check the connection in Home Assistant.';
   if (/^Daily energy unavailable:/.test(text)) return 'Daily totals unavailable.';

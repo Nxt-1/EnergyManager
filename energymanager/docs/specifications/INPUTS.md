@@ -14,6 +14,12 @@ In configured mode, the active installation JSON policy supplies `planning_budge
 
 The app should remain configurable if installation settings are incomplete. Incompatible or missing measurements suppress affected planning or dispatch. Credentials and unknown fields are kept server-side. See [Persistence](PERSISTENCE.md#backend-selection-and-ownership) for database selection and [Live control](LIVE_CONTROL.md#hardware-authority) for immediate switch semantics.
 
+## Home Assistant responses
+
+Only HTTP 2xx confirms acceptance of a service call. Identify the operation and report the HTTP status with a local explanation. Do not follow redirects. Redirects, connection failures and timeouts without a response leave execution unconfirmed. Preserve the existing [EV stop rules](EV.md#charging-supervision-and-incident-recovery) and [notification queue](FRONTEND.md#notifications). Acceptance alone gives no evidence of delivery.
+
+Distinguish a refused connection, authentication failure, rejected subscription, missing initial state and missed heartbeat. Keep credentials, URLs, response content and raw transport errors out of these reports.
+
 ## Live input source
 
 Configured mode uses a filtered authenticated HA WebSocket subscription. The first complete state for the configured entities initializes its epoch. Changes and removals update a shared validated cache. Old-epoch reads cannot reinstate stale authority after disconnect. Reconnect builds a fresh cache. Report an interrupted established subscription and its restoration through the [notification queue](FRONTEND.md#notifications). Ignore initial connection attempts, intentional remapping and shutdown. Use the existing connection signal. A bounded connection heartbeat detects a silent disconnect even when values remain quiet. Explicit reads are used for discovery, verification and appropriate initialization/resynchronization. Weather and historical queries are independent.

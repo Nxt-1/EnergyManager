@@ -271,6 +271,22 @@ async def test_failed_service_is_visible_and_never_replayed_on_restart(bosch):
 
 
 @pytest.mark.asyncio
+async def test_failed_ha_start_retains_the_safe_failure_detail(bosch):
+    from energymanager.adapters import service_error
+
+    async def reject(*args):
+        raise service_error(403)
+
+    bosch.app.ha.service = reject
+    with pytest.raises(ValueError, match="Dishwasher start.*denied access.*HTTP 403") as failure:
+        await bosch.command({"command": "start", "program": ECO})
+    restored = ApplianceProfiles(bosch.app).bosch
+    assert restored.last_command["message"] == str(failure.value)
+    await tick(restored, 5, "ready")
+    assert not bosch.app.ha.calls
+
+
+@pytest.mark.asyncio
 async def test_delete_removes_samples_membership_and_survives_restart(bosch):
     identity = await cycle(bosch)
     profiles = bosch.profiles

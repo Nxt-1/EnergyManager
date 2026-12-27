@@ -6,10 +6,12 @@ import asyncio
 import sqlite3
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
-from .store import StorageUnavailable
+
+import aiohttp
 
 from .control import GuardedActuator
 from .settings import ConfigurationFile, SETTING_FIELDS
+from .store import StorageUnavailable
 
 if TYPE_CHECKING:
     from .service import Application
@@ -48,7 +50,7 @@ class HardwareControl:
         app = self.application
         if enabled and not self.ev_requested and getattr(app.actuator, "enabled", False):
             previous = self.ev_epoch
-            await self.check_entities(ev_only=True)
+            await self.check_ev_actuators()
             if previous != self.ev_epoch:
                 return self.ev_state()
         self.ev_epoch += 1
@@ -126,24 +128,27 @@ class HardwareControl:
         if enabled:
             app.plan_recovery.attempt()
 
-    async def check_entities(self, *, ev_only: bool = False) -> None:
-        inventory = await self.configuration.entities()
-        available = {entity["entity_id"]: entity for entity in inventory["entities"]}
-        settings = self.configuration.read()
+    async def check_ev_actuators(self) -> None:
+        """Check only the charger controls on return from hands-off mode."""
+        ha = self.application.ha
+        if ha is None:
+            raise ValueError("Home Assistant is not connected")
+        values = self.configuration.read()["values"]
         for field in SETTING_FIELDS:
-            if field.kind != "entity" or not field.required:
+            if field.path not in EV_ACTUATORS:
                 continue
-            if ev_only and field.path not in EV_ACTUATORS:
-                continue
-            if not ev_only and not self.ev_requested and field.path in EV_ACTUATORS:
-                continue
-            entity = available.get(settings["values"][field.path])
-            if entity is None:
-                raise ValueError(f"{field.label}: entity not found")
-            if field.path.startswith("actuators.") and entity["state"] in ("unknown", "unavailable"):
-                raise ValueError(f"{field.label}: unavailable")
-            if field.units and entity["unit"] and entity["unit"] not in field.units:
-                raise ValueError(f"{field.label}: incompatible unit")
+            entity = values[field.path]
+            try:
+                row = await ha.current_state(entity)
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                raise ValueError(f"{field.label} could not be checked in Home Assistant") from exc
+            if (not isinstance(row, dict) or row.get("entity_id") != entity
+                    or row.get("state") in (None, "unknown", "unavailable")
+                    or not isinstance(row.get("attributes", {}), dict)):
+                raise ValueError(f"{field.label} is unavailable")
+            unit = row.get("attributes", {}).get("unit_of_measurement")
+            if field.units and unit and unit not in field.units:
+                raise ValueError(f"{field.label} has an incompatible unit")
 
     async def set_requested(self, enabled: bool) -> dict[str, Any]:
         self.epoch += 1
@@ -176,10 +181,6 @@ class HardwareControl:
             return self.state()
 
         async with self.lock:
-            reason = self.readiness_reason()
-            if reason:
-                raise ValueError(reason)
-            await self.check_entities()
             if epoch != self.epoch:
                 raise ValueError("Hardware control request was superseded")
             reason = self.readiness_reason()

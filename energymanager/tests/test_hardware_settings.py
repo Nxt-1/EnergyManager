@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 from aiohttp import web
@@ -38,16 +39,27 @@ async def installation(tmp_path):
     async def states(request):
         return web.json_response(rows)
 
+    async def entity_state(request):
+        for row in rows:
+            if row["entity_id"] == request.match_info["entity"]:
+                return web.json_response(row)
+        raise web.HTTPNotFound()
+
     async def services(request):
         return web.json_response([{"domain": "notify", "services": {
             "mobile_app_phone": {"name": "Verification phone"}, "send_message": {}, "notify": {}}}])
 
     async def service(request):
-        calls.append({"service": request.match_info["service"], **await request.json()})
+        data = await request.json()
+        calls.append({"service": request.match_info["service"], **data})
+        if data.get("entity_id") == "number.ess_setpoint" and not any(
+                row["entity_id"] == data["entity_id"] for row in rows):
+            return web.Response(status=404, text="SYNTHETIC private response")
         return web.json_response([])
 
     fake = web.Application()
     fake.add_routes([web.get("/api/states", states), web.get("/api/services", services),
+                     web.get("/api/states/{entity}", entity_state),
                      web.post("/api/services/{domain}/{service}", service)])
     store = Store(tmp_path / "runtime.sqlite")
     async with TestServer(fake) as endpoint:
@@ -201,15 +213,40 @@ async def test_hands_off_does_not_require_live_charger_writes(installation, enti
     await control.set_requested(True)
     await asyncio.gather(*app.protective_tasks)
     assert app.actuator.enabled and not app.actuator.ev_enabled
-    with pytest.raises(ValueError, match="entity not found"):
+    with pytest.raises(ValueError, match="could not be checked"):
         await control.set_ev_requested(True)
     assert app.actuator.enabled and not app.actuator.ev_enabled
     assert app.store.get("ev_control_enabled") is False
     assert all(call["entity_id"] == "number.ess_setpoint" for call in calls)
     await control.set_requested(False)
     rows[:] = [row for row in rows if row["entity_id"] != "number.ess_setpoint"]
-    with pytest.raises(ValueError, match="ESS AC setpoint"):
-        await control.set_requested(True)
+    await control.set_requested(True)
+    assert app.actuator.enabled and not app.actuator.ev_enabled
+
+
+async def test_ev_reengagement_checks_live_charger_controls_only(installation):
+    app, editor, control, rows, _ = installation
+    await control.set_ev_requested(False)
+    await control.set_requested(True)
+    await asyncio.gather(*app.protective_tasks)
+    editor.entities = AsyncMock(side_effect=AssertionError("unexpected discovery"))
+    ha = app.ha
+    ha.subscribed = ha.subscription.ready = True
+    ha.subscription.rows = {row["entity_id"]: row for row in rows
+                            if row["entity_id"] in {"number.current", "select.force", "select.phase"}}
+    current = ha.subscription.rows["number.current"]
+    current["state"] = "unavailable"
+    with pytest.raises(ValueError, match="unavailable"):
+        await control.set_ev_requested(True)
+    current["state"] = "6"
+    current["attributes"]["unit_of_measurement"] = "kW"
+    with pytest.raises(ValueError, match="incompatible unit"):
+        await control.set_ev_requested(True)
+    assert app.actuator.enabled and not app.actuator.ev_enabled
+    current["attributes"]["unit_of_measurement"] = "A"
+    await control.set_ev_requested(True)
+    assert app.actuator.ev_enabled
+    editor.entities.assert_not_awaited()
 
 
 async def test_single_switch_changes_live_authority_persists_and_stops_both_devices(installation):
@@ -231,9 +268,9 @@ async def test_single_switch_changes_live_authority_persists_and_stops_both_devi
     assert not editor.read()["restart_required"]
 
 
-@pytest.mark.parametrize("problem", ["demo", "stale", "unknown", "settings", "missing_entity", "offline_actuator"])
-async def test_control_cannot_enable_until_settings_and_live_inputs_are_ready(installation, problem):
-    app, editor, control, rows, calls = installation
+@pytest.mark.parametrize("problem", ["demo", "stale", "unknown", "settings", "adapter"])
+async def test_control_cannot_enable_until_settings_and_live_inputs_are_ready(installation, problem, monkeypatch):
+    app, editor, control, _, calls = installation
     if problem == "demo":
         app.demo = True
     elif problem == "stale":
@@ -242,10 +279,8 @@ async def test_control_cannot_enable_until_settings_and_live_inputs_are_ready(in
         app.observation = replace(app.observation, quality="unknown")
     elif problem == "settings":
         editor.save(editor.read()["revision"], {"policy.daily_soc_percent": 61})
-    elif problem == "missing_entity":
-        rows[:] = [row for row in rows if row["entity_id"] != "number.current"]
     else:
-        next(row for row in rows if row["entity_id"] == "number.current")["state"] = "unavailable"
+        monkeypatch.setattr(app, "ha", None)
     with pytest.raises(ValueError):
         await control.set_requested(True)
     assert not app.actuator.enabled and not control.requested
@@ -253,12 +288,43 @@ async def test_control_cannot_enable_until_settings_and_live_inputs_are_ready(in
     assert not calls
 
 
-async def test_missing_ev_soc_reading_does_not_block_independent_ess_control(installation):
-    app, _, control, _, _ = installation
+@pytest.mark.parametrize("ev_enabled", [False, True])
+async def test_master_enable_uses_current_evidence_without_discovery(installation, ev_enabled):
+    app, editor, control, rows, _ = installation
+    if not ev_enabled:
+        await control.set_ev_requested(False)
+    rows[:] = [row for row in rows if row["entity_id"] != "sensor.ev_soc"]
+    next(row for row in rows if row["entity_id"] == "number.current")["state"] = "unavailable"
+    editor.entities = AsyncMock(side_effect=AssertionError("unexpected discovery"))
     app.observation = replace(app.observation, ev_state_known=False, ev_phase_known=False)
     await control.set_requested(True)
     assert app.actuator.enabled
     assert not app.ev_valid
+    editor.entities.assert_not_awaited()
+    assert app.actuator.ev_enabled == ev_enabled
+
+
+async def test_missing_ess_actuator_surfaces_on_dispatch_and_clears_on_success(installation):
+    app, _, control, rows, calls = installation
+    missing = next(row for row in rows if row["entity_id"] == "number.ess_setpoint")
+    rows.remove(missing)
+    await control.set_requested(True)
+    await asyncio.gather(*app.protective_tasks)
+    calls.clear()
+    target = Command(app.revision, "SYNTHETIC", app.now(), 0, 1., 1, 0, 4., "Synthetic ESS target")
+    app.dispatch_pending["ess"] = target, app.observation
+    await app.dispatch("ess", app.actuator)
+    assert app.actuator.enabled and app.actuator.ess_ack is None
+    assert len(calls) == 1
+    message = app.state()["error"]
+    assert "ESS setpoint" in message and "HTTP 404" in message and "private" not in message
+    assert "ev" not in app.actuator.errors
+    rows.append(missing)
+    app.dispatch_pending["ess"] = target, app.observation
+    await app.dispatch("ess", app.actuator)
+    assert app.actuator.ess_ack and "ess" not in app.actuator.errors
+    assert any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ess"
+               and "HTTP 404" in e["body"]["reason"] for e in app.store.events())
 
 
 async def test_disable_revokes_inflight_commands_before_the_next_hardware_write(installation):
@@ -318,23 +384,34 @@ async def test_disable_reports_either_failure_and_still_clears_the_other_device(
     assert len(calls) == before and "stop command failed" in control.state()["reason"]
 
 
-async def test_off_cancels_an_enable_waiting_for_discovery(installation):
-    app, editor, control, _, calls = installation
-    started, release = asyncio.Event(), asyncio.Event()
-    original = editor.entities
+async def test_master_off_shows_both_outcomes_without_retrying(installation):
+    from energymanager.adapters import service_error
+    app, _, control, _, _ = installation
+    await control.set_requested(True)
+    await asyncio.gather(*app.protective_tasks)
 
-    async def delayed():
-        started.set()
-        await release.wait()
-        return await original()
+    async def fail(domain, service, data):
+        raise service_error(403 if data["entity_id"] == "select.force" else 302)
 
-    editor.entities = delayed
-    enabling = asyncio.create_task(control.set_requested(True))
-    await asyncio.wait_for(started.wait(), 1)
-    disabling = asyncio.create_task(control.set_requested(False))
-    await asyncio.sleep(0)
-    assert not app.actuator.enabled and not control.requested
-    release.set()
+    app.ha.service = AsyncMock(side_effect=fail)
+    with pytest.raises(RuntimeError) as failure:
+        await control.set_requested(False)
+    message = str(failure.value)
+    assert "EV stop" in message and "HTTP 403" in message and "denied access" in message
+    assert "ESS setpoint" in message and "HTTP 302" in message and "unconfirmed" in message
+    assert not app.actuator.enabled
+    assert (await control.set_requested(False))["reason"] == message
+    assert app.ha.service.await_count == 2
+
+
+async def test_off_cancels_an_enable_queued_on_the_master_lock(installation):
+    app, _, control, _, calls = installation
+    async with control.lock:
+        enabling = asyncio.create_task(control.set_requested(True))
+        await asyncio.sleep(0)
+        disabling = asyncio.create_task(control.set_requested(False))
+        await asyncio.sleep(0)
+        assert not app.actuator.enabled and not control.requested
     with pytest.raises(ValueError, match="superseded"):
         await enabling
     await disabling
@@ -402,6 +479,7 @@ async def test_saved_switch_waits_for_live_inputs_after_restart(installation):
     await control.set_requested(True)
     await asyncio.gather(*app.protective_tasks)
     app.actuator.enabled = False
+    editor.entities = AsyncMock(side_effect=AssertionError("unexpected discovery"))
     app.observation = replace(app.observation, quality="unknown")
     resumed = HardwareControl(app, editor)
     assert resumed.requested and not resumed.state()["can_enable"]
@@ -414,6 +492,7 @@ async def test_saved_switch_waits_for_live_inputs_after_restart(installation):
     finally:
         await resumed.close()
     assert app.actuator.enabled
+    editor.entities.assert_not_awaited()
 
 
 async def test_control_route_requires_same_origin_json_and_never_enables_demo(installation):
@@ -700,3 +779,9 @@ async def test_phase_api_rejects_auto_and_submits_guarded_off_preparation(instal
         assert app.current_command.prepare_phase and app.current_command.current_a == 0
         assert not any(c.get("entity_id") == app.actuator.entities["phase"] for c in calls)
         assert not any(c.get("entity_id") == app.actuator.entities["force"] and c.get("option") == "2" for c in calls)
+
+        from energymanager.adapters import HAServiceError
+        failure = "EV phase change — Home Assistant denied access (HTTP 403)."
+        app.request_ev_phase = AsyncMock(side_effect=HAServiceError(failure))
+        response = await client.post("/api/ev/control/phase", json={"option": "2"}, headers=headers)
+        assert response.status == 503 and (await response.json())["error"] == failure

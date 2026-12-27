@@ -48,7 +48,7 @@ Use the existing Diagnostics navigation icon or standalone tab label. Show stead
 
 ### Shared planning banner
 
-On all six tabs of both dashboards, show the planning icon at the far left before the page title and any EV status. Keep the master hardware switch, Recalculate and Add goal in the same positions. On narrow screens the actions share a second row. Keep the separate EV hardware switch on the EV tab. Show the selected date range under the Power viewer title. Preserve hardware readiness, error and incident messages.
+On all six tabs of both dashboards, show the planning icon at the far left before the page title and any EV status. Keep the master hardware switch, Recalculate and Add goal in the same positions. On narrow screens the actions share a second row. Keep the separate EV hardware switch on the EV tab. Show the selected date range under the Power viewer title. Preserve hardware readiness, error and incident messages. Show each [HA command error](INPUTS.md#home-assistant-responses) alongside any unrelated warning.
 
 Use an outlined circle with a green check for an accepted usable plan, a rotating orange arrow during calculation or replacement, a red exclamation mark for failure or no usable plan and grey dots while waiting for initial data or startup checks. Respect reduced motion. Changes to planning activity and the icon details must not move page content. The icon reports planning status independently of the hardware switch.
 

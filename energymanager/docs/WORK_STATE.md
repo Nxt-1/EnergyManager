@@ -4,15 +4,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Published baseline
 
-| Evidence as of 26 December 2026 | Version | Source |
+| Evidence as of 27 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.7** - [244aba2](https://github.com/Nxt-1/EnergyManager/commit/244aba21f2f6cc52c4cbda578c003e708cbfaba2) | [All six jobs passed on retry, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52011885430/job/160826293763). |
-| Last independently verified image | **6.2.7** - 244aba2 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:ca3e8cee39da286c376300bbfddee6421f6502a6dd26ea9e3f2c02d5275a9628`. |
+| Last confirmed publication | **6.2.8** - [b42ddcd](https://github.com/Nxt-1/EnergyManager/commit/b42ddcd35b55d5b6e9c2f20982c73d9e38b3488c) | [All six jobs passed on retry, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52021792573/job/161039596651). |
+| Last independently verified image | **6.2.8** - b42ddcd | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:4659d8bfdcba99451a388aaa8e0eba57a52b780489db470e608584742c7265a4`. |
 | Last operator-reported installation | **6.2.3** | Operator and diagnostics confirmed on 26 December. |
 
 ## Active implementations
 
-**[Stop handling](specifications/LIVE_CONTROL.md) and [notifications](specifications/FRONTEND.md#notifications) - 6.2.8.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/stop-notifications-628` from 244aba2. User authorised E and F directly to main. One-time master stop, protective stop failures, connection loss, independent device errors and a persistent notification queue. Verify offline, then check CI, publication and image. G remains separate.
+**[Master enable](specifications/LIVE_CONTROL.md#hardware-authority) and [HA errors](specifications/INPUTS.md) - 6.2.9.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/ha-readiness-errors-629` from b42ddcd. User authorised G and H directly to main after the 6.2.8 retry passed. Remove master inventory discovery and report safe service and subscription errors. Verify offline, then check CI, publication and image.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

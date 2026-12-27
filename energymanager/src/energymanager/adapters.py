@@ -20,8 +20,33 @@ from .live_inputs import LiveInputs, Reading
 from .live_peak import DirectPeak
 
 
-class TemporaryServiceRejection(RuntimeError):
+class HAServiceError(RuntimeError):
+    """Safe failure detail for the operator. Never include request or response content."""
+
+
+class TemporaryServiceRejection(HAServiceError):
     """Home Assistant explicitly returned an HTTP status that permits another OFF attempt."""
+
+
+def service_error(status: int) -> HAServiceError:
+    if 300 <= status < 400:
+        return HAServiceError(f"Home Assistant redirected the request (HTTP {status}). Execution is unconfirmed.")
+    reason = {
+        400: "rejected the request as invalid",
+        401: "could not authenticate the request",
+        403: "denied access",
+        404: "could not find the requested resource",
+        408: "timed out waiting for the request",
+        429: "received too many requests",
+        500: "reported an internal error",
+        502: "reported a gateway error",
+        503: "is temporarily unavailable",
+        504: "reported a gateway timeout",
+    }.get(status, "returned a server error" if 500 <= status < 600 else "did not accept the request")
+    message = f"Home Assistant {reason} (HTTP {status})."
+    if status in (408, 429) or 500 <= status < 600:
+        return TemporaryServiceRejection(message)
+    return HAServiceError(message)
 
 
 def checked_url(url: str, allow_remote: bool = False) -> str:
@@ -104,21 +129,19 @@ class HomeAssistantAdapter:
 
     async def service(self, domain: str, service: str, data: dict[str, Any]) -> None:
         if self.session is None:
-            raise RuntimeError("Adapter is not open")
+            raise HAServiceError("Home Assistant is not connected.")
         try:
             async with self.session.post(
                 f"{self.url}/services/{quote(domain, safe='_')}/{quote(service, safe='_')}",
                 json=data,
                 allow_redirects=False,
             ) as response:
-                if domain == "notify" and 300 <= response.status < 400:
-                    raise RuntimeError(f"HA notification redirected: HTTP {response.status}")
-                response.raise_for_status()
-        except aiohttp.ClientResponseError as exc:
-            failure = TemporaryServiceRejection if exc.status in (408, 429) or 500 <= exc.status < 600 else RuntimeError
-            raise failure(f"HA service failed: HTTP {exc.status}") from exc
-        except (aiohttp.ClientError, TimeoutError) as exc:
-            raise RuntimeError(f"HA service failed: {type(exc).__name__}") from exc
+                if not 200 <= response.status < 300:
+                    raise service_error(response.status)
+        except TimeoutError:
+            raise HAServiceError("No response from Home Assistant before timeout. Execution is unconfirmed.") from None
+        except aiohttp.ClientError:
+            raise HAServiceError("Home Assistant connection failed. Execution is unconfirmed.") from None
 
     async def observe(self, c: Capabilities, *, at: datetime | None = None) -> Observation:
         """Perform an explicit read for verification and callers outside the live service."""

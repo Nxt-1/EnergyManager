@@ -3,7 +3,7 @@ import {DiagnosticsPage, consumptionSummary, collectionSummary, marketSummary, c
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dailyEnergyRows, goalStatus, connectionIcon, displaySetting, entityState, evFaultText, evIncidentTime, monthlyPeakWatts, notificationStatus, powerText, settingLabel, storedSetting, watts}
+import {dailyEnergyRows, goalStatus, connectionIcon, displaySetting, entityState, evFaultText, evIncidentTime, monthlyPeakWatts, notificationStatus, powerText, settingLabel, storedSetting, userMessage, watts}
   from '../src/energymanager/assets/display.js';
 import {clockValue, localDateTime, localInstant, localInstants, monthDays, validLocal}
   from '../src/energymanager/assets/date-time.js';
@@ -518,6 +518,15 @@ test('EV diagnostics separate charging permission, waiting states and selected s
   state.observation.quality = 'SYNTHETIC';
   const demoFields = evStatusModel(state).diagnostics.filter(field => field.key !== 'connected');
   assert.ok(demoFields.every(field => field.tone === 'neutral' && field.text === 'Unverified'));
+});
+
+test('Home Assistant errors identify each action even beside an unrelated warning', () => {
+  const stop = 'EV stop — Home Assistant denied access (HTTP 403).';
+  const battery = 'ESS setpoint — Home Assistant redirected the request (HTTP 302). Execution is unconfirmed.';
+  assert.equal(userMessage(stop), stop);
+  assert.equal(userMessage(`Forecast unavailable: private | ${stop} | ${battery}`),
+    `Forecast unavailable. Check the forecast sources. · ${stop} · ${battery}`);
+  assert.equal(userMessage('RuntimeError: private | ' + stop, 'Unavailable'), 'Unavailable · ' + stop);
 });
 
 test('power display preserves signs, missing values and energy units', () => {

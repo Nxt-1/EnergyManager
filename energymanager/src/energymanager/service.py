@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from . import __version__
 from .diagnostics import safe_content
 from .control import Actuator, Command, FakeActuator, FastControl, GuardedActuator, required_ev_open
-from .adapters import ForecastSource, HomeAssistantAdapter, JsonForecastAdapter
+from .adapters import ForecastSource, HAServiceError, HomeAssistantAdapter, JsonForecastAdapter
 from .domain import Goal, Observation, Policy, Snapshot, daily_goals, instant, json_data
 from .v6.handover import acknowledged, remaining_waveform
 from .publication import admit, check_execution_context
@@ -1495,7 +1495,8 @@ class Application:
                         if control and control.next_wake(command.at) != wake:
                             self.control_changed.set()
                 except (OSError, RuntimeError, ValueError) as exc:
-                    actuator.errors[scope] = f"{scope.upper()} actuator unavailable: {type(exc).__name__}: {exc}"
+                    actuator.errors[scope] = (str(exc) if isinstance(exc, HAServiceError)
+                                              else f"{scope.upper()} actuator unavailable: check Home Assistant")
                     self.store.event("actuator_error", {"scope": scope, "reason": str(exc),
                                                         "generation": command.generation})
         finally:
@@ -1589,7 +1590,8 @@ class Application:
                 try:
                     await self.actuator.apply(command, self.revision, self.observation)
                 except (OSError, RuntimeError) as exc:
-                    self.error = f"Actuator unavailable: {type(exc).__name__}: {exc}"
+                    self.error = (str(exc) if isinstance(exc, HAServiceError)
+                                  else "Actuator unavailable: check Home Assistant")
                     self.store.event("actuator_error", {"reason": self.error, "generation": self.revision})
             key = (command.plan_id, command.reason)
             if not command.replan:

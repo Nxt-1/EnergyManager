@@ -298,7 +298,8 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         events["release"].set()
         await eventual(lambda: any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ev"
                                     for e in app.store.events()))
-        assert "EV actuator unavailable" in app.state()["error"]
+        failure = app.state()["error"]
+        assert "EV stop" in failure and "HTTP 503" in failure and "temporarily unavailable" in failure
         await push("ess_kw", 0)
         await push("grid_import_kw", 0)
         await eventual(lambda: app.actuator.ess_ack and app.actuator.ess_ack[1] == 0)
@@ -306,7 +307,7 @@ async def test_p1_to_ess_while_independent_paths_stall(installation):
         await push("grid_import_kw", .7)
         await eventual(lambda: any(body["entity_id"] == "number.ess" and body.get("value", 0) < 0
                                    for _, body in calls[offset:]))
-        assert "EV actuator unavailable" in app.state()["error"]
+        assert "EV stop" in app.state()["error"]
     finally:
         history.cancel()
         await asyncio.gather(history, return_exceptions=True)
@@ -473,6 +474,7 @@ async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     events["phone_error"].set()
     ignore_ping.set()
     await eventual(lambda: not ha.subscription.ready)
+    assert "heartbeat" in ha.subscription.error
     await eventual(lambda: any(e["kind"] == "notification_failed" and
                                e["body"]["key"].startswith("ha-connection:") for e in app.store.events()))
     assert app.ha_lost_at and not app.ev_valid and not app.ess_valid
@@ -506,24 +508,130 @@ async def test_remapping_an_established_subscription_is_not_a_connection_loss(in
     assert not any(e["kind"].startswith("ha_connection_") for e in app.store.events())
 
 
-@pytest.mark.parametrize("status,temporary", [(400, False), (401, False), (408, True), (429, True), (503, True)])
-async def test_ha_stop_rejections_distinguish_temporary_responses(status, temporary):
-    from energymanager.adapters import TemporaryServiceRejection
+@pytest.mark.parametrize("status,reason,temporary", [
+    (302, "redirected", False), (400, "invalid", False), (401, "authenticate", False),
+    (403, "denied access", False), (404, "could not find", False), (408, "timed out", True),
+    (429, "too many requests", True), (500, "internal error", True), (503, "temporarily unavailable", True),
+])
+async def test_ha_stop_rejections_distinguish_temporary_responses(status, reason, temporary):
+    from energymanager.adapters import HAServiceError, TemporaryServiceRejection
+    from energymanager.domain import Capabilities
+
+    calls = []
 
     async def reject(request):
+        calls.append(request.path)
+        return web.Response(status=status, text="SYNTHETIC private response", reason="SYNTHETIC reason",
+                            headers={"Location": "/SYNTHETIC-redirect"})
+
+    http = web.Application()
+    http.router.add_route("*", "/{path:.*}", reject)
+    async with TestServer(http, host="127.0.0.1") as server:
+        async with HomeAssistantAdapter(str(server.make_url("")), {}, "SYNTHETIC-token") as ha:
+            receipts = []
+            actuator = GuardedActuator(ha, {"force": "select.SYNTHETIC"}, Capabilities(), True,
+                                       on_write=receipts.append)
+            with pytest.raises(HAServiceError) as failure:
+                await actuator.write("select", "select_option", "force", "option", "1")
+            detail = str(failure.value)
+            assert "EV stop" in detail and f"HTTP {status}" in detail and reason in detail
+            assert ("unconfirmed" in detail) == (status == 302)
+            assert "SYNTHETIC" not in detail and "http://" not in detail
+            assert isinstance(failure.value, TemporaryServiceRejection) == temporary
+            assert calls == ["/services/select/select_option"] and not receipts
+
+
+@pytest.mark.parametrize("status", [200, 201, 202, 204, 299])
+async def test_only_success_responses_record_a_service_receipt(status):
+    from energymanager.domain import Capabilities
+
+    async def accept(request):
         return web.Response(status=status)
 
     http = web.Application()
-    http.router.add_post("/services/select/select_option", reject)
-    async with TestServer(http, host="127.0.0.1") as server:
-        ha = HomeAssistantAdapter(str(server.make_url("")), {})
-        await ha.__aenter__()
-        try:
-            with pytest.raises(RuntimeError, match=str(status)) as failure:
-                await ha.service("select", "select_option", {"option": "1", "entity_id": "select.force"})
-            assert isinstance(failure.value, TemporaryServiceRejection) == temporary
-        finally:
-            await ha.__aexit__()
+    http.router.add_post("/services/number/set_value", accept)
+    async with TestServer(http) as server:
+        async with HomeAssistantAdapter(str(server.make_url("")), {}) as ha:
+            receipts = []
+            actuator = GuardedActuator(ha, {"current": "number.current"}, Capabilities(), True,
+                                       on_write=receipts.append)
+            await actuator.write("number", "set_value", "current", "value", 6)
+            assert len(receipts) == 1 and receipts[0]["value"] == 6
+
+
+@pytest.mark.parametrize("key,value,label", [
+    ("force", "2", "EV start"), ("phase", "2", "EV phase change"), ("current", 6, "EV current change"),
+])
+async def test_missing_service_response_never_claims_rejection(monkeypatch, key, value, label):
+    from aiohttp import ClientConnectionError
+    from energymanager.adapters import HAServiceError, TemporaryServiceRejection
+    from energymanager.domain import Capabilities
+
+    async with HomeAssistantAdapter("http://127.0.0.1", {}) as ha:
+        actuator = GuardedActuator(ha, {key: "synthetic.private"}, Capabilities(), True)
+        for error, reason in [(TimeoutError, "timeout"), (ClientConnectionError, "connection failed")]:
+            def fail(*args, **kwargs):
+                raise error("SYNTHETIC private connection detail")
+
+            monkeypatch.setattr(ha.session, "post", fail)
+            with pytest.raises(HAServiceError) as failure:
+                if key == "current":
+                    await actuator.write("number", "set_value", key, "value", value)
+                else:
+                    await actuator.write("select", "select_option", key, "option", value)
+            assert not isinstance(failure.value, TemporaryServiceRejection)
+            detail = str(failure.value)
+            assert label in detail and "unconfirmed" in detail and reason in detail
+            assert "SYNTHETIC" not in detail and "rejected" not in detail
+
+
+@pytest.mark.parametrize("stage,reason", [
+    ("handshake", "HTTP 403"), ("challenge", "request authentication"), ("auth", "rejected authentication"),
+    ("auth_missing", "did not confirm authentication"),
+    ("subscribe", "rejected the entity subscription"), ("result", "did not confirm the entity subscription"),
+    ("initial", "initial entity states"), ("malformed", "invalid live update"),
+])
+async def test_subscription_reports_the_failing_step_without_server_text(stage, reason):
+    private = "SYNTHETIC private response"
+
+    async def websocket(request):
+        if stage == "handshake":
+            return web.Response(status=403, text=private)
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        if stage == "malformed":
+            await ws.send_str(private)
+            return ws
+        await ws.send_json({"type": "unexpected" if stage == "challenge" else "auth_required", "message": private})
+        if stage == "challenge":
+            return ws
+        await ws.receive_json()
+        auth = {"auth": "auth_invalid", "auth_missing": "unexpected"}.get(stage, "auth_ok")
+        await ws.send_json({"type": auth, "message": private})
+        if auth != "auth_ok":
+            return ws
+        await ws.receive_json()
+        await ws.send_json({"type": "result", "success": stage != "subscribe", "id": 2 if stage == "result" else 1,
+                            "error": {"message": private}})
+        if stage == "initial":
+            await ws.send_json({"type": "event", "id": 1, "event": {}, "message": private})
+        return ws
+
+    http = web.Application()
+    http.router.add_get("/websocket", websocket)
+    async with TestServer(http) as server:
+        async with HomeAssistantAdapter(str(server.make_url("")), {}, "SYNTHETIC-token") as ha:
+            updated = asyncio.Event()
+            subscription = ha.subscription
+            task = asyncio.create_task(subscription.run(ha.session, lambda *_: updated.set()))
+            try:
+                await asyncio.wait_for(updated.wait(), 2)
+                assert not subscription.ready and not subscription.rows
+                assert reason in subscription.error
+                assert "SYNTHETIC" not in subscription.error and "http://" not in subscription.error
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_ess_service_error_and_ev_only_input_loss(installation):
@@ -533,7 +641,8 @@ async def test_ess_service_error_and_ev_only_input_loss(installation):
     await push("grid_import_kw", 8)
     await eventual(lambda: any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ess"
                                 for e in app.store.events()))
-    assert "ESS actuator unavailable" in app.state()["error"]
+    failure = app.state()["error"]
+    assert "ESS setpoint" in failure and "HTTP 503" in failure and "temporarily unavailable" in failure
     events["release"].set()
     await eventual(lambda: "ev" not in app.dispatch_active)
     assert not any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ev" for e in app.store.events())
@@ -543,7 +652,7 @@ async def test_ess_service_error_and_ev_only_input_loss(installation):
     await push("connected", "unavailable")
     await eventual(lambda: any(body.get("value", 0) < 0 for _, body in calls[offset:]))
     await eventual(lambda: "ess" not in app.actuator.errors)
-    assert "ESS actuator unavailable" not in (app.state()["error"] or "")
+    assert "ESS setpoint" not in (app.state()["error"] or "")
     assert any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ess" for e in app.store.events())
     assert not app.observation.ev_state_known and app.observation.quality == "measured"
     assert ha.direct_peak(app.snapshot.capabilities, app.now()).import_kw == 8

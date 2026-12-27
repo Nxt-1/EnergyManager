@@ -17,6 +17,7 @@ from aiohttp import web
 from aiohttp.abc import AbstractAccessLogger
 from aiohttp.http_exceptions import HttpProcessingError
 
+from .adapters import HAServiceError
 from .domain import instant, json_data
 from .service import Application
 from .referee_calendar import DETAIL_ROLES
@@ -127,7 +128,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             return await handler(request)
         except (ValueError, TypeError, KeyError, StopIteration) as exc:
             return web.json_response({"error": str(exc)}, status=400)
-        except (CalendarError, StorageUnavailable) as exc:
+        except (CalendarError, HAServiceError, StorageUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
     app = web.Application(
