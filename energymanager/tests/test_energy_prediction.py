@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from pg_fixture import archived, measurement
 
 from energymanager.energy import end_of_day_energy
 
@@ -65,13 +66,13 @@ async def test_api_keeps_recorded_totals_and_captured_estimate_survives_replanni
     from dataclasses import replace
     from aiohttp.test_utils import TestClient, TestServer
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import open_store
     from energymanager.web import create_web
     from test_first_slice import tiny
 
     summary, plan = prediction_fixture()
     now = datetime.fromisoformat(summary["as_of"])
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     app.demo = False
     app.now = lambda: now
@@ -81,7 +82,8 @@ async def test_api_keeps_recorded_totals_and_captured_estimate_survives_replanni
     app.start = no_lifecycle
     app.close = no_lifecycle
     app.observation = replace(app.observation, at=now, quality="unknown")
-    store.event("measurement", replace(app.observation, at=now-timedelta(seconds=10), quality="measured"))
+    measurement(store, replace(app.observation, at=now-timedelta(seconds=10), quality="measured"))
+    archived(store)
     async with TestClient(TestServer(create_web(app))) as client:
         response = await client.get("/api/daily-energy")
         data = await response.json()
@@ -107,7 +109,7 @@ async def test_api_keeps_recorded_totals_and_captured_estimate_survives_replanni
 async def test_midnight_estimate_is_immutable_persisted_and_mode_isolated(tmp_path, date, hours):
     from dataclasses import replace
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import open_store
     from test_first_slice import tiny
 
     midnight = datetime.fromisoformat(date).replace(tzinfo=ZoneInfo("Europe/Brussels")).astimezone(UTC)
@@ -116,7 +118,7 @@ async def test_midnight_estimate_is_immutable_persisted_and_mode_isolated(tmp_pa
     plan["intervals"][0].update(start=midnight.isoformat(), end=(midnight + timedelta(hours=26)).isoformat())
     plan["flows"]["import_kw"]=[1]
     clock = [midnight + timedelta(seconds=1)]
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny(), demo=False)
     app.now = lambda: clock[0]
     app.accepted, app.revision, app.ess_valid = plan, 2, True
@@ -133,7 +135,7 @@ async def test_midnight_estimate_is_immutable_persisted_and_mode_isolated(tmp_pa
     assert app.daily_estimates.view(clock[0]) == estimate
     store.close()
     # A fresh process reads the saved baseline even before accepting a new plan.
-    reopened = Store(tmp_path / "synthetic.sqlite")
+    reopened = open_store(tmp_path / "synthetic")
     restarted = Application(reopened, snapshot=tiny(), demo=False)
     assert restarted.daily_estimates.view(clock[0]) == estimate
     restarted.demo = True
@@ -146,12 +148,12 @@ async def test_midnight_estimate_is_immutable_persisted_and_mode_isolated(tmp_pa
 async def test_missing_or_future_plan_cannot_be_labelled_midnight(tmp_path):
     from dataclasses import replace
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import open_store
     from test_first_slice import tiny
 
     summary, plan = prediction_fixture()
     now = datetime.fromisoformat(summary["as_of"])
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny(), demo=False)
     app.now = lambda: now
     app.accepted, app.revision, app.ess_valid = plan, 2, True
@@ -164,17 +166,18 @@ async def test_missing_or_future_plan_cannot_be_labelled_midnight(tmp_path):
 async def test_retained_power_cannot_be_frozen_into_a_first_available_estimate(tmp_path, monkeypatch):
     from dataclasses import replace
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import open_store
     from test_first_slice import tiny
 
     summary, plan = prediction_fixture()
     now = datetime.fromisoformat(summary["as_of"])
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny(), demo=False)
     app.now = lambda: now
     app.accepted, app.revision, app.ess_valid = plan, 2, True
     app.observation = replace(app.observation, at=now)
-    store.event("measurement", replace(app.observation, at=now - timedelta(seconds=10)))
+    measurement(store, replace(app.observation, at=now - timedelta(seconds=10)))
+    archived(store)
     power = await app.daily_estimates.power(now)
     assert power["kwh"]["house"] > 0
     now += timedelta(seconds=5)
@@ -200,7 +203,7 @@ async def test_slow_daily_archive_reads_coalesce_without_blocking_live_state(tmp
     from aiohttp.test_utils import TestClient, TestServer
     from energymanager import daily_estimates
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import open_store
     from energymanager.web import create_web
     from test_first_slice import tiny
 
@@ -215,7 +218,7 @@ async def test_slow_daily_archive_reads_coalesce_without_blocking_live_state(tmp
         return {"date": "2026-10-23", "kwh": None, "source": "SYNTHETIC power integration"}
 
     monkeypatch.setattr(daily_estimates, "daily_energy", slow_archive)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     async def no_lifecycle():
         pass

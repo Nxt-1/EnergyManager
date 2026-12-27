@@ -12,7 +12,7 @@ import energymanager
 from energymanager import notifications
 from energymanager.notifications import NotificationTarget
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from test_ev_feedback import missing
 from test_ev_progress import update
 from test_first_slice import tiny
@@ -59,7 +59,7 @@ async def test_worker_retries_a_planning_alert_without_another_plan_or_blocking_
             sent.set()
 
     monkeypatch.setattr(notifications, "RETRY_SECONDS", .02)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = configured(store, Phone())
     worker = asyncio.create_task(app.notifications.run(app))
     try:
@@ -80,10 +80,10 @@ async def test_worker_retries_a_planning_alert_without_another_plan_or_blocking_
 
 
 async def test_only_recoveries_survive_phone_downtime_and_restart(tmp_path):
-    path = tmp_path / "synthetic.sqlite"
+    path = tmp_path / "synthetic"
     phone = FakePhone()
     phone.fail = True
-    store = Store(path)
+    store = open_store(path)
     app = configured(store, phone)
     at = app.now()
     app.connection_notice(False, at)
@@ -95,12 +95,12 @@ async def test_only_recoveries_survive_phone_downtime_and_restart(tmp_path):
         "ha_connection_lost", "ev_feedback", "planning_rejected"}
     store.close()
 
-    store = Store(path)
+    store = open_store(path)
     app = configured(store, phone)
     assert app.ha_lost_at == at.isoformat()
     app.ha = SimpleNamespace(subscription=SimpleNamespace(disconnected=False))
     await app.notifications.send_pending(app)
-    lost_attempts = [e for e in store.events() if e["kind"] == "notification_failed"
+    lost_attempts = [e for e in archived(store).events() if e["kind"] == "notification_failed"
                      and e["body"]["key"].startswith("ha-connection:")]
     assert len(lost_attempts) == 1
     app.connection_notice(True, at + timedelta(seconds=18))
@@ -108,7 +108,7 @@ async def test_only_recoveries_survive_phone_downtime_and_restart(tmp_path):
     app.resolve_planning_issue("synthetic-success")
     store.close()
 
-    store = Store(path)
+    store = open_store(path)
     app = configured(store, phone)
     assert app.ha_lost_at is None and not store.get("planning_issue")
     phone.fail = False
@@ -137,7 +137,7 @@ async def test_late_ha_result_does_not_replace_recovery_or_reopen_issue(tmp_path
                 if not succeeds:
                     raise RuntimeError("SYNTHETIC failure")
 
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = configured(store, Phone())
     await reject_twice(app)
     delivery = asyncio.create_task(app.notifications.send_pending(app))
@@ -153,7 +153,7 @@ async def test_late_ha_result_does_not_replace_recovery_or_reopen_issue(tmp_path
 
 
 async def test_no_stale_approval_or_conflict_after_expiry_or_new_plan(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     phone = FakePhone()
     app = configured(store, phone)
     end = app.snapshot.intervals[-1].end
@@ -178,7 +178,7 @@ async def test_no_stale_approval_or_conflict_after_expiry_or_new_plan(tmp_path):
 
 
 async def test_calendar_alerts_use_current_issue_and_shared_receipts(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     phone = FakePhone()
     app = configured(store, phone)
     calendar = app.trips
@@ -207,7 +207,7 @@ async def test_calendar_alerts_use_current_issue_and_shared_receipts(tmp_path):
 
 
 async def test_upgrade_transfers_unsent_peak_and_feedback_once(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     phone = FakePhone()
     store.put("measured_peak", {"month": "2026-10", "peak_kw": 4.1, "at": tiny().observation.at.isoformat(),
                                 "pending": {"measured-peak:old": {"kind": "measured_peak", "message": "old peak"}}})
@@ -234,7 +234,7 @@ async def test_redirect_is_not_a_notification_receipt(tmp_path):
 
     fake = web.Application()
     fake.router.add_post("/services/notify/synthetic_phone", redirect)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     async with TestServer(fake, host="127.0.0.1") as server:
         ha = HomeAssistantAdapter(str(server.make_url("")), {})
         await ha.__aenter__()
@@ -244,7 +244,7 @@ async def test_redirect_is_not_a_notification_receipt(tmp_path):
             await app.notifications.send_pending(app)
             assert not store.get("notices") and len(app.notifications.pending) == 1
             assert store.get("planning_issue")["notification"] == "retrying"
-            failure = next(row["body"]["error"] for row in store.events() if row["kind"] == "notification_failed")
+            failure = next(row["body"]["error"] for row in archived(store).events() if row["kind"] == "notification_failed")
             assert "Phone alert" in failure and "HTTP 302" in failure and "unconfirmed" in failure
             assert "unexpected" not in failure
         finally:

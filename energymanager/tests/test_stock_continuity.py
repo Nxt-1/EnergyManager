@@ -8,7 +8,7 @@ import pytest
 
 from energymanager.domain import Goal
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from test_ev_progress import AT, C, P, meter, sample
 from test_first_slice import tiny
 from test_goe import ChargerFixture
@@ -22,7 +22,7 @@ def running_app(tmp_path, *, pending=False):
         observation=replace(sample(soc=9.126), house_kw=.4, ev_power_kw=0 if pending else 2.76, monthly_peak_kw=8),
         intervals=tuple(replace(i,start=i.start+shift,end=i.end+shift) for i in s.intervals), forecast_at=AT,
         goals=(Goal('g','SYNTHETIC continuing 50% goal',AT+timedelta(hours=1),50),))
-    store = Store(tmp_path/'synthetic-continuity.sqlite')
+    store = open_store(tmp_path/'synthetic-continuity')
     ha = SimpleNamespace(entities={'ev_total_kwh':'sensor.synthetic_eto'},
                          inputs=SimpleNamespace(readings={'ev_total_kwh':meter(0,100)}))
     app = Application(store,snapshot=s,policy=P,ha=ha,demo=False)

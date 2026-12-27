@@ -16,7 +16,7 @@ from energymanager.control import Command
 from energymanager.hardware import HardwareControl
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 
 
 @pytest.fixture
@@ -61,7 +61,7 @@ async def installation(tmp_path):
     fake.add_routes([web.get("/api/states", states), web.get("/api/services", services),
                      web.get("/api/states/{entity}", entity_state),
                      web.post("/api/services/{domain}/{service}", service)])
-    store = Store(tmp_path / "runtime.sqlite")
+    store = open_store(tmp_path / "runtime")
     async with TestServer(fake) as endpoint:
         data["home_assistant_url"] = str(endpoint.make_url("/api"))
         path.write_text(json.dumps(data), encoding="utf-8")
@@ -111,7 +111,7 @@ async def test_ess_matches_the_signed_watt_target_even_on_first_dispatch(ess_dis
     report(setting)
     await dispatch(kw)
     assert not calls and app.actuator.ess_sent_at is None
-    assert not any(e["kind"] == "actuator_service" for e in app.store.events())
+    assert not any(e["kind"] == "actuator_service" for e in archived(app.store).events())
 
 
 async def test_ess_corrects_a_reset_within_the_same_ha_connection(ess_dispatch):
@@ -129,7 +129,7 @@ async def test_ess_corrects_a_reset_within_the_same_ha_connection(ess_dispatch):
     report("-1000")
     await dispatch()
     assert calls == [{"service": "set_value", "entity_id": "number.ess_setpoint", "value": -1000}] * 3
-    assert len([e for e in app.store.events() if e["kind"] == "actuator_service"]) == len(calls)
+    assert len([e for e in archived(app.store).events() if e["kind"] == "actuator_service"]) == len(calls)
 
 
 async def test_ess_lag_suppresses_only_a_current_match(ess_dispatch):
@@ -324,7 +324,7 @@ async def test_missing_ess_actuator_surfaces_on_dispatch_and_clears_on_success(i
     await app.dispatch("ess", app.actuator)
     assert app.actuator.ess_ack and "ess" not in app.actuator.errors
     assert any(e["kind"] == "actuator_error" and e["body"]["scope"] == "ess"
-               and "HTTP 404" in e["body"]["reason"] for e in app.store.events())
+               and "HTTP 404" in e["body"]["reason"] for e in archived(app.store).events())
 
 
 async def test_disable_revokes_inflight_commands_before_the_next_hardware_write(installation):
@@ -599,7 +599,7 @@ async def test_incomplete_saved_settings_keep_the_editor_available_without_plann
     document = json.loads(path.read_bytes())
     document["capabilities"].pop("ev_capacity_kwh")
     path.write_text(json.dumps(document), encoding="utf-8")
-    store = Store(tmp_path / "runtime.sqlite")
+    store = open_store(tmp_path / "runtime")
     application = configured_application(path, store)
     assert application.configuration_error and application.observation.quality == "unknown"
     assert application.ha is None

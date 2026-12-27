@@ -3,7 +3,7 @@ from datetime import timedelta
 
 
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from test_first_slice import tiny
 
 
@@ -54,7 +54,7 @@ async def test_revocation_between_service_writes_blocks_force_start_and_phase_ca
 async def test_rejecting_a_proposed_extension_preserves_an_existing_grant(tmp_path):
     from contextlib import closing
     s=tiny(hours=2)
-    with closing(Store(tmp_path/"reject.sqlite")) as store:
+    with closing(open_store(tmp_path/"reject")) as store:
         app=Application(store,snapshot=s)
         for limit,state in [(5,"granted"),(6,"rejected")]:
             offer=dict(id=str(limit),members=["ev"],state="review",limit_kw=limit,expiry=s.intervals[-1].end.isoformat())

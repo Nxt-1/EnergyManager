@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.trip_events import description_with_origin, drive_from_google, google_event, read_origin
 from energymanager.trip_store import TripStore
 
@@ -54,8 +54,8 @@ def test_origin_and_distance_only_validation():
 
 
 def test_outbox_restart_and_stale_ack(tmp_path):
-    path = tmp_path / "synthetic.sqlite"
-    store = Store(path)
+    path = tmp_path / "synthetic"
+    store = open_store(path)
     trips = TripStore(store)
     at = datetime(2026, 11, 12, tzinfo=UTC)
     first = trips.edit(drive(), at, identity="a" * 32)
@@ -63,7 +63,7 @@ def test_outbox_restart_and_stale_ack(tmp_path):
     assert not trips.acknowledge(first["id"], first["revision"])
     assert trips.notice(first["id"], second["revision"], "duration")
     store.close()
-    store = Store(path)
+    store = open_store(path)
     trips = TripStore(store)
     assert trips.pending()[0]["manual_km"] == 55
     assert not trips.notice(first["id"], second["revision"], "duration")

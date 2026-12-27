@@ -9,7 +9,8 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from energymanager.appliance_profiles import ApplianceProfiles, power_reading
 from energymanager.service import Application
-from energymanager.store import Store
+from energymanager.store import StorageUnavailable
+from pg_fixture import database_rows, open_store, reject_writes
 from energymanager.web import create_web
 from test_first_slice import tiny
 
@@ -18,7 +19,7 @@ AT = datetime(2026, 10, 25, 12, tzinfo=UTC)
 
 @pytest.fixture
 def profiles(tmp_path):
-    store = Store(tmp_path / "synthetic-profiles.sqlite")
+    store = open_store(tmp_path / "synthetic-profiles")
     app = SimpleNamespace(store=store, demo=False, ha=object(), now=lambda: AT)
     library = ApplianceProfiles(app)
     library.configure({"revision": 1, "machine": "dishwasher", "entity_id": "sensor.synthetic_dishwasher",
@@ -184,7 +185,7 @@ def test_kw_conversion():
 
 
 async def test_profile_api_security_revision_validation_and_native_asset(tmp_path):
-    application = Application(Store(tmp_path / "synthetic-api.sqlite"), snapshot=tiny())
+    application = Application(open_store(tmp_path / "synthetic-api"), snapshot=tiny())
     async with TestClient(TestServer(create_web(application))) as client:
         headers = {"X-EnergyManager": "1"}
         response = await client.get("/api/profiles")
@@ -257,15 +258,15 @@ def test_capture_limit_and_sensor_remapping_guards(profiles):
 
 
 def test_existing_database_upgrade_preserves_household_state(tmp_path):
-    import json
-    import sqlite3
-    path = tmp_path / "synthetic-previous-version.sqlite"
+    path = tmp_path / "synthetic-previous-version"
     original = {"revision": 42, "goals": [{"id": "synthetic-existing-goal"}],
                 "accepted": {"id": "synthetic-existing-plan"}, "hardware_requested": False}
-    with sqlite3.connect(path) as connection:
-        connection.execute("CREATE TABLE state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        connection.executemany("INSERT INTO state VALUES (?,?)", [(key, json.dumps(value)) for key, value in original.items()])
-    store = Store(path)
+    from test_first_slice import tiny
+    store = open_store(path)
+    store.put_states({key: value for key, value in original.items() if key != "accepted"})
+    store.record(tiny(), original["accepted"], "accepted")
+    store.close()
+    store = open_store(path)
     profiles = ApplianceProfiles(SimpleNamespace(store=store, demo=False, ha=object(), now=lambda: AT))
     profiles.configure({"revision": 1, "machine": "dishwasher", "entity_id": "sensor.synthetic_dishwasher",
                         "start_threshold_w": 10, "idle_timeout_minutes": 1})
@@ -273,7 +274,7 @@ def test_existing_database_upgrade_preserves_household_state(tmp_path):
     profiles.accept(identity, {"reviewed": True, "revision": 2})
     assert {key: store.get(key) for key in original} == original
     store.close()
-    store = Store(path)
+    store = open_store(path)
     restored = ApplianceProfiles(SimpleNamespace(store=store, demo=False, ha=object(), now=lambda: AT))
     assert restored.library()["selected"]["dishwasher/eco"] == identity
     assert {key: store.get(key) for key in original} == original
@@ -281,13 +282,9 @@ def test_existing_database_upgrade_preserves_household_state(tmp_path):
 
 
 def test_failed_profile_save_rolls_back_selection_and_memory(profiles):
-    import sqlite3
     identity = complete_cycle(profiles)
-    profiles.store.connection.executescript("""
-        CREATE TRIGGER synthetic_profile_write_failure BEFORE UPDATE ON appliance_recordings
-        WHEN NEW.status='saved' BEGIN SELECT RAISE(FAIL,'SYNTHETIC write failure'); END;
-    """)
-    with pytest.raises(sqlite3.IntegrityError, match="SYNTHETIC"):
+    reject_writes(profiles.store, "UPDATE ON appliance_recordings")
+    with pytest.raises(StorageUnavailable, match="P0001"):
         profiles.accept(identity, {"reviewed": True, "revision": 2})
     assert profiles.settings["revision"] == 2
     assert profiles.settings["selected"] == {}
@@ -392,7 +389,7 @@ async def test_average_rejects_changed_revision_and_corrupt_contributor(profiles
     recording["interrupted"] = True
     profiles._save(recording)
     with pytest.raises(ValueError, match="complete reviewed"):
-        average_recordings(profiles.store.path, profiles.mode, "dishwasher", "eco", [identity])
+        average_recordings(profiles.store, profiles.mode, "dishwasher", "eco", [identity])
 
 
 async def test_average_endpoint_asset_and_inclusion_revision_security(profiles):
@@ -460,15 +457,11 @@ def test_saved_retrim_keeps_review_revision_and_complete_coverage_guards(profile
 
 
 def test_failed_trim_update_rolls_back_statistics_revision_and_membership(profiles):
-    import sqlite3
     original = short_saved_cycle(profiles, 1000, 10)
     before = profiles.detail(original)
     revision = profiles.settings["revision"]
-    profiles.store.connection.executescript("""
-        CREATE TRIGGER synthetic_retrim_failure BEFORE UPDATE ON appliance_recordings
-        BEGIN SELECT RAISE(FAIL,'SYNTHETIC selection-write failure'); END;
-    """)
-    with pytest.raises(sqlite3.IntegrityError, match="selection-write failure"):
+    reject_writes(profiles.store, "UPDATE ON appliance_recordings")
+    with pytest.raises(StorageUnavailable, match="P0001"):
         profiles.revise(original, {"reviewed": True, "revision": revision,
                                   "start_seconds": 1, "end_seconds": 6})
     assert profiles.settings["revision"] == revision
@@ -509,9 +502,9 @@ def legacy_trim_copy(profiles, original, identity, start, end, saved_seconds):
               "trimmed_from": original, "summary": summary,
               "saved_at": (AT+timedelta(seconds=saved_seconds)).isoformat()}
     with profiles.store.connection:
-        profiles.store.connection.execute("INSERT INTO appliance_recordings VALUES (?,?,?,?)",
+        profiles.store.connection.execute("INSERT INTO appliance_recordings VALUES (%s,%s,%s,%s)",
             (identity, profiles.mode, "saved", json.dumps(copied)))
-        profiles.store.connection.execute("INSERT INTO appliance_samples SELECT ?,at,power_w,error FROM appliance_samples WHERE recording_id=?",
+        profiles.store.connection.execute("INSERT INTO appliance_samples SELECT %s,at,power_w,error FROM appliance_samples WHERE recording_id=%s",
             (identity, original))
     return copied
 
@@ -553,19 +546,15 @@ async def test_consolidation_preserves_excluded_capture_and_alias_actions_use_ca
 
 
 def test_failed_consolidation_rolls_back_samples_rows_membership_and_revision(profiles):
-    import sqlite3
     original = short_saved_cycle(profiles, 1000, 10)
     legacy_trim_copy(profiles, original, "SYNTHETIC-rollback", 1, 5, 200)
-    before = list(profiles.store.connection.iterdump())
-    profiles.store.connection.executescript("""
-        CREATE TRIGGER synthetic_consolidation_failure BEFORE DELETE ON appliance_recordings
-        BEGIN SELECT RAISE(FAIL,'SYNTHETIC consolidation failure'); END;
-    """)
-    with pytest.raises(sqlite3.IntegrityError, match="consolidation failure"):
+    before = database_rows(profiles.store)
+    reject_writes(profiles.store, "DELETE ON appliance_recordings")
+    with pytest.raises(StorageUnavailable, match="P0001"):
         ApplianceProfiles(profiles.app)
-    profiles.store.connection.execute("DROP TRIGGER synthetic_consolidation_failure")
-    profiles.store.connection.commit()
-    assert list(profiles.store.connection.iterdump()) == before
+    profiles.store.connection.execute("DROP TRIGGER synthetic_failure ON appliance_recordings")
+
+    assert database_rows(profiles.store) == before
     assert profiles.members("dishwasher/eco") == [original]
     migrated = ApplianceProfiles(profiles.app)
     assert len(migrated.library()["recordings"]) == 1
@@ -574,13 +563,13 @@ def test_failed_consolidation_rolls_back_samples_rows_membership_and_revision(pr
 def test_consolidation_rejects_conflicting_raw_evidence_without_partial_changes(profiles):
     original = short_saved_cycle(profiles, 1000, 10)
     legacy_trim_copy(profiles, original, "SYNTHETIC-conflicting-copy", 1, 5, 200)
-    profiles.store.connection.execute("UPDATE appliance_samples SET power_w=77 WHERE recording_id=?",
+    profiles.store.connection.execute("UPDATE appliance_samples SET power_w=77 WHERE recording_id=%s",
                                      ("SYNTHETIC-conflicting-copy",))
-    profiles.store.connection.commit()
-    before = list(profiles.store.connection.iterdump())
+
+    before = database_rows(profiles.store)
     with pytest.raises(ValueError, match="Conflicting raw"):
         ApplianceProfiles(profiles.app)
-    assert list(profiles.store.connection.iterdump()) == before
+    assert database_rows(profiles.store) == before
 
 
 def test_consolidation_retains_surviving_raw_evidence_when_the_original_was_deleted(profiles):
@@ -604,7 +593,7 @@ def test_recording_library_keeps_older_records_and_does_not_consolidate_equal_da
     with profiles.store.connection:
         for index in range(110):
             identity = f"SYNTHETIC-distinct-capture-{index}"
-            profiles.store.connection.execute("INSERT INTO appliance_recordings VALUES (?,?,?,?)",
+            profiles.store.connection.execute("INSERT INTO appliance_recordings VALUES (%s,%s,%s,%s)",
                 (identity, profiles.mode, "saved", json.dumps({**row, "id": identity})))
     migrated = ApplianceProfiles(profiles.app)
     assert len(migrated.library()["recordings"]) == 111
@@ -654,7 +643,7 @@ def test_new_washing_program_has_stable_identity_no_invented_profile_and_is_imme
                                     "program": identity, "name": "Wool & silk 30"}, create=False)
     assert renamed["program"]["id"] == identity
     from contextlib import closing
-    with closing(Store(profiles.store.path)) as restarted_store:
+    with closing(open_store(profiles.store.directory)) as restarted_store:
         restored = ApplianceProfiles(SimpleNamespace(store=restarted_store, demo=False, ha=object(), now=lambda: AT))
         assert restored.programs()["washing_machine"] == {**defaults, identity: "Wool & silk 30"}
         restored.configure({"revision": restored.settings["revision"], "machine": "washing_machine",
@@ -690,17 +679,13 @@ def test_duplicate_normalization_unknown_programs_bosch_and_stale_edits_are_reje
 
 
 def test_program_write_failure_is_atomic_and_demo_catalogue_is_independent(profiles):
-    import sqlite3
     before = profiles.library()
-    profiles.store.connection.executescript("""
-        CREATE TRIGGER synthetic_program_failure BEFORE INSERT ON state
-        BEGIN SELECT RAISE(FAIL,'SYNTHETIC program write failure'); END;
-    """)
-    with pytest.raises(sqlite3.IntegrityError, match="program write failure"):
+    reject_writes(profiles.store, "INSERT ON state")
+    with pytest.raises(StorageUnavailable, match="P0001"):
         profiles.save_program({"revision": profiles.settings["revision"], "machine": "washing_machine", "name": "Silk"}, create=True)
     assert profiles.library() == before
-    profiles.store.connection.execute("DROP TRIGGER synthetic_program_failure")
-    profiles.store.connection.commit()
+    profiles.store.connection.execute("DROP TRIGGER synthetic_failure ON state")
+
     demo = ApplianceProfiles(SimpleNamespace(store=profiles.store, demo=True, ha=None, now=lambda: AT))
     demo.save_program({"revision": demo.settings["revision"], "machine": "washing_machine", "name": "Silk"}, create=True)
     assert "Silk" not in profiles.programs()["washing_machine"].values()

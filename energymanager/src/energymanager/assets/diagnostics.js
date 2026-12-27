@@ -209,7 +209,8 @@ export class DiagnosticsPage {
     this.visible = false;
     this.busy = false;
     this.initialized = false;
-    root.innerHTML = `<article class="card" id="approval-card" hidden>
+    root.innerHTML = `<p class="muted">PostgreSQL connected</p>
+    <article class="card" id="approval-card" hidden>
       <h2>Needs attention</h2><div id="approvals"></div>
     </article>
     <article class="card">

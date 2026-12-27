@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from hashlib import sha256
-import sqlite3
-import zlib
 from typing import TYPE_CHECKING, Any
 
 from .control import GuardedActuator
@@ -41,11 +39,11 @@ class PlanRecovery:
     async def read_archive(self, plan_id: str) -> None:
         while self.pending:
             try:
-                self.archive_decision = await asyncio.to_thread(self.app.store.decision, plan_id, separate_connection=True)
-            except (StorageUnavailable, TimeoutError, sqlite3.OperationalError) as exc:
+                self.archive_decision = await asyncio.to_thread(self.app.store.decision, plan_id)
+            except (StorageUnavailable, TimeoutError) as exc:
                 self.reason = f"Waiting for saved plan history: {exc}"
                 await asyncio.sleep(5)
-            except (KeyError, ValueError, zlib.error) as exc:
+            except (KeyError, ValueError) as exc:
                 self.finish("incompatible", str(exc))
                 return
             else:
@@ -193,7 +191,7 @@ class PlanRecovery:
         except StorageUnavailable as exc:
             self.reason = str(exc)
             return False
-        except (ValueError, TypeError, KeyError, IndexError, sqlite3.Error, zlib.error) as exc:
+        except (ValueError, TypeError, KeyError, IndexError) as exc:
             self.cancel(str(exc))
             return False
         app.snapshot = runtime

@@ -12,7 +12,8 @@ from test_v6_service import search
 from energymanager.domain import Policy, Snapshot, encode, json_data
 from energymanager.forecasts import demo_snapshot
 from energymanager.service import Application
-from energymanager.store import Store, StorageUnavailable
+from energymanager.store import StorageUnavailable
+from pg_fixture import archived, open_store
 from energymanager.publication import admit, check_execution_context
 from energymanager.ess_delivery import EssDelivery, windows
 from energymanager.v6.archive import pack, unpack
@@ -25,7 +26,7 @@ from energymanager.diagnostics import safe_content, supported_snapshot
 
 @pytest.fixture
 def app(tmp_path):
-    store = Store(tmp_path / "local.db")
+    store = open_store(tmp_path / "local")
     try:
         yield Application(store, policy=Policy(planning_budget_seconds=40))
     finally:
@@ -108,7 +109,7 @@ def test_first_snapshot_captures_low_soc_before_control_tick(app):
     s = app.build_snapshot()
     event = s.execution["ess_reserve_recovery"]
     assert event["measured_deficit_kwh"] == pytest.approx(.42)
-    restarted = Application(app.store, policy=app.policy)
+    restarted = Application(archived(app.store), policy=app.policy)
     restarted.demo_origin = s.intervals[0].start + timedelta(hours=1)
     restarted.observation = replace(app.observation, at=restarted.now(), ess_kwh=2.73)
     resumed = restarted.build_snapshot().execution["ess_reserve_recovery"]
@@ -117,7 +118,7 @@ def test_first_snapshot_captures_low_soc_before_control_tick(app):
     assert resumed["measured_deficit_kwh"] == pytest.approx(.07)
     restarted.observation = replace(restarted.observation, ess_kwh=2.8)
     assert "ess_reserve_recovery" not in restarted.build_snapshot().execution
-    assert app.store.get("ess_reserve_used_at") is None
+    assert archived(app.store).get("ess_reserve_used_at") is None
 
 
 def test_01_02_freeze(app):
@@ -346,7 +347,7 @@ async def test_10_16_20_changed_evidence_withdraws_offer(app):
     assert app.visible_choices(app.now())[0]["question"] == question
     assert app.visible_choices(app.now())[0]["state"] == "pending"
     await app.notifications.send_pending(app)
-    assert len([e for e in app.store.events() if e["kind"] == "local_notification"]) == 1
+    assert len([e for e in archived(app.store).events() if e["kind"] == "local_notification"]) == 1
     with pytest.raises(ValueError):
         app.approve("p", "granted", 4.5, 1)
     app.approve("p2", "granted", 4.5, 1)

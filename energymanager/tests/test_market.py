@@ -1,19 +1,17 @@
-"""Synthetic Elia publications. The opt-in integration case creates a disposable loopback database."""
+"""Synthetic Elia publications. Each integration case uses a private loopback database."""
 
 import io
 import json
-import os
 from datetime import date, timedelta
 from urllib.error import HTTPError
-from uuid import uuid4
 
-import psycopg
 import pytest
 
 from energymanager import elia, market
 from energymanager.configuration import configured_application, create_configuration_if_missing
 from energymanager.forecasts import demo_snapshot
-from energymanager.postgres import PostgresSession, PostgresStore
+from energymanager.postgres import PostgresSession
+from energymanager.store import Store
 
 
 def auction(day, source="auctionresultsqh"):
@@ -97,36 +95,11 @@ def test_provider_failures(monkeypatch):
         elia.fetch("synthetic")
 
 
-@pytest.fixture
-def database():
-    port = os.getenv("EM_SYNTHETIC_PG_PORT")
-    if not port:
-        pytest.skip("Set EM_SYNTHETIC_PG_PORT on the isolated local PostgreSQL fixture")
-    name = "synthetic_market_" + uuid4().hex
-    params = dict(host="127.0.0.1", port=int(port), user="fixture", autocommit=True)
-    with psycopg.connect(dbname="postgres", **params) as admin:
-        admin.execute(psycopg.sql.SQL("CREATE DATABASE {}").format(psycopg.sql.Identifier(name)))
-        try:
-            with psycopg.connect(dbname=name, **params) as conn:
-                conn.execute("""
-                    CREATE SCHEMA energy_manager;
-                    CREATE SCHEMA energy_analysis;
-                    CREATE SCHEMA ha_recorder;
-                    CREATE TABLE ha_recorder.states_meta (entity_id text,metadata_id int);
-                    CREATE TABLE ha_recorder.states (last_updated_ts float,state_id bigint,state text,
-                                                      metadata_id int,attributes_id int);
-                    CREATE TABLE ha_recorder.state_attributes (attributes_id int,shared_attrs text);
-                """)
-            yield f"host=127.0.0.1 port={int(port)} user=fixture dbname={name}"
-        finally:
-            admin.execute(psycopg.sql.SQL("DROP DATABASE {} WITH (FORCE)").format(psycopg.sql.Identifier(name)))
-
-
-def test_postgres_replay_and_recovery(database, tmp_path, monkeypatch):
+def test_postgres_replay_and_recovery(database_dsn, tmp_path, monkeypatch):
     day = date(2026, 10, 27)
     start, end = elia.bounds(day)
-    store = PostgresStore(database, tmp_path / "synthetic")
-    db = PostgresSession(database, 5)
+    store = Store(database_dsn, tmp_path / "synthetic")
+    db = PostgresSession(database_dsn, 5)
     config = tmp_path / "synthetic.json"
     create_configuration_if_missing(config)
     settings = json.loads(config.read_text(encoding="utf-8"))
@@ -140,7 +113,7 @@ def test_postgres_replay_and_recovery(database, tmp_path, monkeypatch):
     assert not app.archive_meters
     market.migrate(db)
     market.schedule(db, day)
-    collector = market.Collector(database)
+    collector = market.Collector(database_dsn)
     raw = auction(day)
     monkeypatch.setattr(elia, "fetch", lambda url: raw)
     assert collector.collect(db, "price", day, "current")["changed"] == 96
@@ -152,7 +125,7 @@ def test_postgres_replay_and_recovery(database, tmp_path, monkeypatch):
     store.record(snapshot, {"id": "synthetic"}, "rejected")
     cutoff, frozen = db.execute("SELECT recorded_at,decision_input FROM energy_analysis.decisions_v1").fetchone()
     assert frozen["capabilities"]["ess_capacity_kwh"] and frozen["goals"] and frozen["policy"]["billing_floor_kw"]
-    assert db.execute("SELECT house_kw,pv_ac_kw FROM energy_analysis.forecasts_v1 WHERE forecast_id=?",
+    assert db.execute("SELECT house_kw,pv_ac_kw FROM energy_analysis.forecasts_v1 WHERE forecast_id=%s",
                       (snapshot.forecast_id,)).fetchall()
     raw = auction(day)
     raw[0]["price"] = -5
@@ -166,7 +139,7 @@ def test_postgres_replay_and_recovery(database, tmp_path, monkeypatch):
     collector.collect(db, "load", day, "backfill")
 
     def as_of(at):
-        return dict(db.execute("SELECT dataset,payload FROM energy_analysis.market_v1(?,?,?) WHERE starts_at=?",
+        return dict(db.execute("SELECT dataset,payload FROM energy_analysis.market_v1(%s,%s,%s) WHERE starts_at=%s",
                                (start, end, at, start)).fetchall())
 
     then = as_of(cutoff)
@@ -182,7 +155,7 @@ def test_postgres_replay_and_recovery(database, tmp_path, monkeypatch):
     raw = auction(previous)[:-1]
     market.save(db, "price", previous, "backfill", elia.parse("auctionresultsqh", previous, raw), start)
     db.close()
-    db = PostgresSession(database, 5)
+    db = PostgresSession(database_dsn, 5)
     market.migrate(db)
     market.schedule(db, day)
     assert market.next_day(db, "price", day)[0] < previous
@@ -222,7 +195,7 @@ def test_synthetic_current_worker_backoff_and_isolation(monkeypatch):
     assert collector.status["current_wind"]["state"] == "complete"
 
 
-def test_heat_pump_units_archive_independent_changes(database, tmp_path):
+def test_heat_pump_units_archive_independent_changes(database_dsn, tmp_path):
     config = tmp_path / "synthetic.json"
     create_configuration_if_missing(config)
     settings = json.loads(config.read_bytes())
@@ -233,7 +206,7 @@ def test_heat_pump_units_archive_independent_changes(database, tmp_path):
     settings["measurements"].update(meters)
     config.write_text(json.dumps(settings), encoding="utf-8")
     at = elia.bounds(date(2026, 12, 19))[0]
-    store = PostgresStore(database, tmp_path / "synthetic")
+    store = Store(database_dsn, tmp_path / "synthetic")
     old_readings = {"heat_pump_kwh": {"value": 89, "entity_id": "sensor.heat_pump_kwh"}}
     try:
         store.event("meter_readings", {"at": at - timedelta(days=1), "source_readings": old_readings})
@@ -256,7 +229,7 @@ def test_heat_pump_units_archive_independent_changes(database, tmp_path):
         assert not app.control_changed.is_set()
     finally:
         store.close()
-    db = PostgresSession(database, 5)
+    db = PostgresSession(database_dsn, 5)
     try:
         previous, first, second = [row[0] for row in db.execute(
             "SELECT readings FROM energy_analysis.meters_v1 ORDER BY event_id").fetchall()]
@@ -278,10 +251,10 @@ async def test_synthetic_market_settings_are_independent_and_revisioned(tmp_path
 
     from energymanager.market_view import PRESET, TARIFF_KEY
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import open_store
     from energymanager.web import create_web
 
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     application = Application(store)
     policy, revision = application.policy, application.revision
 
@@ -313,12 +286,12 @@ async def test_synthetic_market_settings_are_independent_and_revisioned(tmp_path
         assert application.policy == policy and application.revision == revision
 
 
-def test_synthetic_market_display_archive(database, tmp_path):
+def test_synthetic_market_display_archive(database_dsn, tmp_path):
     from datetime import UTC, datetime
 
     from energymanager.market_view import PRESET, market_view, meter_evidence, save_tariff
 
-    store = PostgresStore(database, tmp_path / "synthetic")
+    store = Store(database_dsn, tmp_path / "synthetic")
     store.enable_market()
     try:
         db = store.connection
@@ -345,7 +318,7 @@ def test_synthetic_market_display_archive(database, tmp_path):
         for entity, value in [("sensor.p1", 42), ("sensor.old", 99)]:
             readings = {"grid_import_kwh": {"entity_id": entity, "value": value},
                         "heat_pump_outdoor_kw": {"entity_id": "sensor.outdoor", "value": 0}}
-            db.execute("INSERT INTO events(at,kind,body) VALUES (?, 'meter_readings', ?)",
+            db.execute("INSERT INTO events(at,kind,body) VALUES (%s, 'meter_readings', %s)",
                        (now, json.dumps({"source_readings": readings})))
         meters = meter_evidence(store, mappings)["meters"]
         assert len(meters) == 3 and meters[0]["reading"]["value"] == 42

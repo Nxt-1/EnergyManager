@@ -6,13 +6,13 @@ from datetime import timedelta
 from energymanager.domain import Goal
 from energymanager.ev_progress import EVProgress, progress_warning
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from test_ev_progress import AT, C, P, meter, sample
 from test_first_slice import tiny
 
 
 def test_one_current_source_warning_recovers_without_replanning_or_changing_other_issues(tmp_path):
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     s = tiny()
     app = Application(store, snapshot=replace(s, observation=sample()))
     app.now = lambda: AT
@@ -54,7 +54,7 @@ def test_one_current_source_warning_recovers_without_replanning_or_changing_othe
 
 
 def test_failure_stall_and_true_return_have_different_source_causes_and_actions(tmp_path):
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     progress = EVProgress(store)
     progress.update(sample(), meter(0, 100), 'sensor.synthetic_eto', C, P)
     failed = progress.update(sample(31), None, 'sensor.synthetic_eto', C, P)
@@ -77,7 +77,7 @@ def test_failure_stall_and_true_return_have_different_source_causes_and_actions(
 
 
 def test_read_watchdog_updates_operational_warning_without_a_new_observation(tmp_path):
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     o = EVProgress(store).update(sample(), meter(0, 100), 'sensor.synthetic_eto', C, P)
     assert progress_warning(o, AT, ()) is None
     assert progress_warning(o, AT + timedelta(seconds=31), ())['cause'] == 'counter_unavailable'
@@ -89,7 +89,7 @@ def test_read_watchdog_updates_operational_warning_without_a_new_observation(tmp
 
 def test_usable_stock_reconciliation_keeps_authority_and_requests_one_replan(tmp_path):
     from types import SimpleNamespace
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     s = tiny()
     ha = SimpleNamespace(entities={'ev_total_kwh': 'sensor.synthetic_eto'},
                          inputs=SimpleNamespace(readings={'ev_total_kwh': meter(0, 100)}))
@@ -104,7 +104,7 @@ def test_usable_stock_reconciliation_keeps_authority_and_requests_one_replan(tmp
     assert app.revision == revision + 1 and app.requested.is_set()
     assert app.ev_valid and app.ess_valid
     assert app.accepted == {'id': 'SYNTHETIC preserved result'}
-    assert any(e['kind'] == 'invalidation' and e['body']['reason'] == 'ev_stock_reconciled' for e in store.events())
+    assert any(e['kind'] == 'invalidation' and e['body']['reason'] == 'ev_stock_reconciled' for e in archived(store).events())
     app.observe(sample(10, soc=7.956))
     assert app.revision == revision + 1
     store.close()

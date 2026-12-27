@@ -84,10 +84,7 @@ class InstallationForecast:
     async def record_live(self, observation: Observation) -> None:
         if not self.last_sample or (observation.at - self.last_sample[0].observed_at_utc).total_seconds() >= 300:
             sample = LoadSample(observation.at.astimezone(UTC), observation.house_kw * 1000)
-            if self.store.postgres:
-                await asyncio.to_thread(self.store.record_load, sample)
-            else:
-                self.store.record_load(sample)
+            await asyncio.to_thread(self.store.record_load, sample)
             self.last_sample = (sample,)
         await self.background.record(observation)
 
@@ -111,8 +108,7 @@ class InstallationForecast:
         if (self.data is None or self.data.get("background_meter") != self.background.meter
                 or (at - datetime.fromisoformat(self.data["load_generated_at"])).total_seconds() >= 1800):
             since = at - timedelta(days=35)
-            samples = (await asyncio.to_thread(self.store.load_samples, since)
-                       if self.store.postgres else self.store.load_samples(since))
+            samples = await asyncio.to_thread(self.store.load_samples, since)
             while True:
                 pv = self.pv
                 try:

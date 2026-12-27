@@ -10,7 +10,7 @@ from energymanager.control import FastControl
 from energymanager.domain import json_data
 from energymanager.replanning import ReplanningEvidence
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from test_first_slice import tiny
 
 
@@ -122,7 +122,7 @@ def test_correction_is_local_fades_preserves_inputs_and_expires_when_reads_stop(
 
 def test_ordinary_resource_progress_does_not_invalidate_control_or_replan(tmp_path):
     s = tiny(hours=2, ess=5)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=s)
     app.accepted = flat_plan(s)
     app.ev_valid = app.ess_valid = True
@@ -135,7 +135,7 @@ def test_ordinary_resource_progress_does_not_invalidate_control_or_replan(tmp_pa
 
 def test_expected_ess_discharge_is_not_a_resource_shortfall(tmp_path):
     s = tiny(hours=2, ess=5)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=s)
     app.accepted = flat_plan(s)
     app.accepted["flows"]["ess_solar"] = [5 - s.capabilities.ess_min_kwh
@@ -150,7 +150,7 @@ def test_expected_ess_discharge_is_not_a_resource_shortfall(tmp_path):
 @pytest.mark.parametrize("resource", ["ev", "ess"])
 def test_large_inventory_drift_does_not_invalidate_or_request_extra_work(tmp_path, resource):
     s = tiny(hours=2, ess=5)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=s)
     app.accepted = flat_plan(s)
     app.ev_valid = app.ess_valid = app.conditional_valid = True
@@ -161,7 +161,7 @@ def test_large_inventory_drift_does_not_invalidate_or_request_extra_work(tmp_pat
         ))
     assert app.revision == 1 and not app.requested.is_set()
     assert app.ev_valid and app.ess_valid and app.conditional_valid
-    assert not any(e["kind"] == "resource_shortfall" for e in store.events())
+    assert not any(e["kind"] == "resource_shortfall" for e in archived(store).events())
     store.close()
 
 
@@ -179,7 +179,7 @@ def test_peak_protection_remains_immediate_without_continuous_solver_requests():
 
 async def test_forecast_loop_queues_correction_without_replanning_or_revoking_authority(tmp_path, monkeypatch):
     s = tiny(hours=169)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     clock = [s.observation.at + timedelta(seconds=895)]
     data = {"issued_at": s.forecast_at.isoformat(), "revision": s.forecast_id,
             "provenance": "SYNTHETIC", "intervals": json_data(s.intervals)}
@@ -207,7 +207,7 @@ async def test_forecast_loop_queues_correction_without_replanning_or_revoking_au
 
     monkeypatch.setattr(asyncio, "sleep", advance)
     await app.forecast_loop()
-    events = [event for event in store.events() if event["kind"] == "forecast_bias"]
+    events = [event for event in archived(store).events() if event["kind"] == "forecast_bias"]
     assert len(events) == 1 and events[0]["body"]["queued_for_planning"]
     assert app.revision == 1 and not app.requested.is_set()
     assert app.ev_valid and app.ess_valid and app.conditional_valid
@@ -217,14 +217,14 @@ async def test_forecast_loop_queues_correction_without_replanning_or_revoking_au
     assert data["intervals"][0]["house_kw"] == .4
     assert "measured near-term forecast correction" in prepared.provenance
     assert prepared.forecast_id == app.snapshot.forecast_id != s.forecast_id
-    assert not any(event["kind"] == "input_error" for event in store.events())
+    assert not any(event["kind"] == "input_error" for event in archived(store).events())
     await asyncio.gather(*app.protective_tasks)
     store.close()
 
 
 async def test_expired_control_instruction_requests_once_without_a_retry_loop(tmp_path, monkeypatch):
     s = tiny()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=s, demo=False)
     app.accepted = dict(flat_plan(s), format=6)
     clock = [s.intervals[-1].end + timedelta(seconds=1)]
@@ -242,7 +242,7 @@ async def test_expired_control_instruction_requests_once_without_a_retry_loop(tm
 
     monkeypatch.setattr(asyncio, "sleep", advance)
     await app.control_loop()
-    assert len([event for event in store.events() if event["kind"] == "planning_requested"]) == 1
+    assert len([event for event in archived(store).events() if event["kind"] == "planning_requested"]) == 1
     assert app.planning_activity["reason"] == "control_unavailable"
     store.close()
 
@@ -260,7 +260,7 @@ async def test_new_forecast_is_queued_without_replacing_an_active_plan(tmp_path,
         async def read(self, observation, at):
             return new
 
-    app = Application(Store(tmp_path / "synthetic-issuance.sqlite"), snapshot=s,
+    app = Application(open_store(tmp_path / "synthetic-issuance"), snapshot=s,
                       forecast=SyntheticForecast(), demo=False)
     app.now = lambda: clock[0]
     app.forecast_data = old
@@ -282,13 +282,13 @@ async def test_new_forecast_is_queued_without_replacing_an_active_plan(tmp_path,
     assert app.accepted is accepted
     assert app.revision == 1 and not app.requested.is_set()
     assert app.ev_valid and app.ess_valid and app.conditional_valid
-    assert any(e["kind"] == "forecast_updated" and e["body"]["queued_for_planning"] for e in app.store.events())
+    assert any(e["kind"] == "forecast_updated" and e["body"]["queued_for_planning"] for e in archived(app.store).events())
     app.store.close()
 
 
 def test_a_new_measured_monthly_peak_does_not_launch_an_extra_solve(tmp_path):
     s = tiny()
-    app = Application(Store(tmp_path / "synthetic-peak.sqlite"), snapshot=s)
+    app = Application(open_store(tmp_path / "synthetic-peak"), snapshot=s)
     app.ev_valid = app.ess_valid = app.conditional_valid = True
     app.observe(replace(s.observation, at=s.observation.at + timedelta(seconds=1), monthly_peak_kw=6))
     assert app.observation.monthly_peak_kw == 6

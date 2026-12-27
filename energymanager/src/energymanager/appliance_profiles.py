@@ -366,7 +366,7 @@ class ApplianceProfiles:
                 raise ValueError("No recordings are included in this profile")
             raise ValueError("No reviewed recordings are included in this profile")
         revision = self.settings["revision"]
-        # The read-only worker has its own SQLite connection; large curves cannot block control.
+        # Read large curves on a separate connection outside the control loop.
         detail = await asyncio.to_thread(average_recordings, self.store, self.mode,
                                          machine, program, identities)
         if revision != self.settings["revision"]:
@@ -442,14 +442,14 @@ class ApplianceProfiles:
         return recording["id"]
 
     def interrupt(self, identity: str, reason: str) -> None:
-        rows = self._rows("id=?", (identity,))
+        rows = self._rows("id=%s", (identity,))
         if rows and rows[0]["status"] == "recording":
             recording = rows[0]
             recording.update(interrupted=True, interruption_reason=reason)
             self._save(recording)
 
     def end_automatic(self, identity: str, at: datetime, reason: str | None) -> None:
-        rows = self._rows("id=?", (identity,))
+        rows = self._rows("id=%s", (identity,))
         if not rows or rows[0]["status"] != "recording":
             return
         recording = rows[0]
@@ -495,7 +495,7 @@ class ApplianceProfiles:
 
     def get(self, identity: str) -> dict[str, Any]:
         identity = self.settings.get("recording_aliases", {}).get(identity, identity)
-        rows = self._rows("id=?", (identity,))
+        rows = self._rows("id=%s", (identity,))
         if not rows:
             raise ValueError("Unknown recording")
         return rows[0]
@@ -534,7 +534,7 @@ class ApplianceProfiles:
 
     def ingest(self, identity: str, at: datetime, power_w: float | None, error: str | None = None) -> None:
         """Persist one read, including explicit failures; repeated HA states remain valid."""
-        rows = self._rows("id=?", (identity,))
+        rows = self._rows("id=%s", (identity,))
         if not rows:
             return  # A deletion during an HA read cannot resurrect samples.
         recording = rows[0]

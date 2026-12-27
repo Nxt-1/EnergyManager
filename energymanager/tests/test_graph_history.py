@@ -12,22 +12,22 @@ from energymanager.domain import json_data
 from energymanager.energy import measurements
 from energymanager.graph_history import graph_history
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, measurement, open_store
 from energymanager.web import create_web
 from test_first_slice import tiny
 
 
 def archive(store, start, end, now=None, points=100, demo=False):
-    return graph_history(store.path, start, end, now or end, points, 30, 60, 14, demo)
+    return graph_history(archived(store), start, end, now or end, points, 30, 60, 14, demo)
 
 
 def test_history_loads_beyond_ring_buffer_and_bounds_output_without_hiding_peak(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime(2026, 10, 20, tzinfo=UTC)
     for second in range(7201):
         sample = replace(tiny().observation, at=at + timedelta(seconds=second),
                          house_kw=100 if second == 123 else 0.4)
-        store.event("measurement", sample)
+        measurement(store, sample)
     # The range is days old; no in-memory Application history is involved.
     result = archive(store, at, at + timedelta(hours=2), at + timedelta(days=4))
     assert result["sample_count"] == 7201
@@ -36,16 +36,15 @@ def test_history_loads_beyond_ring_buffer_and_bounds_output_without_hiding_peak(
     assert result["series"]["house"][0][0] == at.timestamp() * 1000
     assert result["series"]["house"][-1][0] == (at + timedelta(hours=2)).timestamp() * 1000
     plan = store.connection.execute(
-        "EXPLAIN QUERY PLAN SELECT body FROM events WHERE kind='measurement' "
-        "AND julianday(json_extract(body,'$.at')) BETWEEN julianday(?) AND julianday(?) "
-        "ORDER BY julianday(json_extract(body,'$.at')), sequence", (at.isoformat(), at.isoformat())
+        "EXPLAIN SELECT body FROM events WHERE kind='measurement' "
+        "AND observed_at BETWEEN %s AND %s ORDER BY observed_at, sequence", (at, at)
     ).fetchall()
-    assert any("SEARCH" in row[3] and "measurement_time" in row[3] for row in plan)
+    assert any("measurement_time" in row[0] for row in plan)
     store.close()
 
 
 def test_history_preserves_quality_gaps_unknown_ev_and_recorded_capacities(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime(2026, 10, 24, tzinfo=UTC)
     sample = tiny().observation
     for second in (0, 5, 10, 20, 60, 65, 70):
@@ -68,7 +67,7 @@ def test_history_preserves_quality_gaps_unknown_ev_and_recorded_capacities(tmp_p
 
 
 def test_independent_power_and_local_house_gap_in_same_archive_bucket(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime(2026, 10, 24, tzinfo=UTC)
     for second, house in [(0, .4), (5, None), (10, .6)]:
         instant = at + timedelta(seconds=second)
@@ -86,27 +85,29 @@ def test_independent_power_and_local_house_gap_in_same_archive_bucket(tmp_path):
 
 
 def test_history_returns_empty_future_and_missing_ranges_and_rejects_unbounded_queries(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime(2026, 10, 24, tzinfo=UTC)
     assert all(not rows for rows in archive(store, at, at + timedelta(days=1), at)["series"].values())
     with pytest.raises(ValueError, match="eight"):
         archive(store, at, at + timedelta(days=9))
     with pytest.raises(ValueError, match="points"):
         archive(store, at, at + timedelta(days=1), points=10000)
-    store.event("measurement", replace(tiny().observation, at=at))
+    measurement(store, replace(tiny().observation, at=at))
+    archived(store)
     with pytest.raises(TimeoutError):
-        list(measurements(store.path, at, at + timedelta(hours=1), timeout_seconds=1e-9))
+        list(measurements(store, at, at + timedelta(hours=1), timeout_seconds=1e-9))
     store.close()
 
 
 async def test_history_api_is_validated_and_worker_does_not_block_state(tmp_path, monkeypatch):
     from energymanager import web as module
 
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     application = Application(store, snapshot=tiny())
     at = application.now()
-    store.event("measurement", replace(application.observation, quality="SYNTHETIC"))
+    measurement(store, replace(application.observation, quality="SYNTHETIC"))
     query = {"start": (at - timedelta(hours=6)).isoformat(), "end": at.isoformat()}
+    archived(store)
     async with TestClient(TestServer(create_web(application))) as client:
         response = await client.get("/api/history", params=query)
         assert response.status == 200
@@ -146,7 +147,7 @@ async def test_history_api_is_validated_and_worker_does_not_block_state(tmp_path
 
 
 def test_monthly_peak_keeps_exact_steps_reset_zero_and_independent_missing_values(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime(2026, 10, 31, 22, 59, tzinfo=UTC)
     for second, value in ((0, 3.5), (10, 3.5), (17, 4), (21, 4.1), (60, 0), (70, 1.2), (80, None), (90, 2.7)):
         store.event("measurement", {"at": at + timedelta(seconds=second), "quality": "unknown",
@@ -167,7 +168,7 @@ def test_monthly_peak_keeps_exact_steps_reset_zero_and_independent_missing_value
 
 
 def test_peak_history_coarse_buckets_never_shift_or_invent_steps_and_gaps(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime(2026, 11, 7, tzinfo=UTC)
     for second in range(120):
         store.event("measurement", {"at": at + timedelta(seconds=second), "quality": "measured",

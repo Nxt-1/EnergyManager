@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from .domain import instant
 from .live_inputs import Reading
 from .store import StorageUnavailable
 
@@ -70,14 +69,7 @@ class GridEnergy:
             identity = f"grid_energy:{app.policy.timezone}:{midnight.isoformat()}:{entity}"
             baseline = app.store.get(identity)
             if baseline is None:
-                if app.store.postgres:
-                    initial = await asyncio.to_thread(app.store.recorder_state_at, entity, midnight)
-                else:
-                    history = await app.ha.entity_history(entity, midnight, midnight + timedelta(seconds=1))
-                    candidates = [item for group in history for item in group
-                                  if isinstance(item, dict) and item.get("entity_id") == entity
-                                  and instant(item["last_changed"]) <= midnight]
-                    initial = max(candidates, key=lambda item: instant(item["last_changed"]), default=None)
+                initial = await asyncio.to_thread(app.store.recorder_state_at, entity, midnight)
                 if initial is None:
                     raise ValueError("Midnight P1 reading unavailable in HA history; no power fallback")
                 start = float(Reading.parse(entity, initial, at, "kWh",

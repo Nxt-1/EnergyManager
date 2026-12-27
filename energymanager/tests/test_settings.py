@@ -12,7 +12,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from energymanager.configuration import configured_application, create_configuration_if_missing
 from energymanager.service import Application
 from energymanager.settings import ConfigurationConflict, ConfigurationFile, SettingsValidationError
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.web import create_web
 from test_first_slice import tiny
 
@@ -48,7 +48,7 @@ def test_editor_covers_template_and_preserves_future_fields_and_backup(tmp_path)
     assert json.loads(editor.path.read_bytes())["future_version"] == data["future_version"]
     restarted = ConfigurationFile(editor.path)
     assert not restarted.read()["restart_required"]
-    store = Store(tmp_path / "restart.sqlite")
+    store = open_store(tmp_path / "restart")
     try:
         application = configured_application(editor.path, store)
         assert application.ha.entities["ev_soc"] == "sensor.car_battery"
@@ -70,7 +70,7 @@ def test_retired_phase_cooldown_is_optional_hidden_and_old_configuration_remains
     loaded = editor.read()
     assert "capabilities.phase_dwell_seconds" not in loaded["values"]
     editor.validate(data)
-    store = Store(tmp_path / "configuration.sqlite")
+    store = open_store(tmp_path / "configuration")
     try:
         app = configured_application(editor.path, store)
         assert app.ha is not None
@@ -116,7 +116,7 @@ def test_existing_installation_gets_recovery_default_and_accepts_fractional_band
     assert loaded["values"]["capabilities." + key] == 2
     assert editor.path.read_bytes() == original
     editor.save(loaded["revision"], {"capabilities." + key: .5})
-    store = Store(tmp_path / "restart.sqlite")
+    store = open_store(tmp_path / "restart")
     try:
         assert configured_application(editor.path, store).snapshot.capabilities.ess_recovery_hysteresis_pp == .5
     finally:
@@ -174,7 +174,7 @@ def test_failed_atomic_replace_keeps_original_and_backup(tmp_path, monkeypatch):
 async def test_settings_round_trip_http_conflict_validation_and_same_origin(tmp_path):
     editor = configuration_file(tmp_path)
     snapshot = tiny()
-    application = Application(Store(tmp_path / "state.sqlite"), snapshot=snapshot, policy=snapshot.policy)
+    application = Application(open_store(tmp_path / "state"), snapshot=snapshot, policy=snapshot.policy)
     async with TestClient(TestServer(create_web(application, configuration=editor))) as client:
         response = await client.get("/api/settings")
         assert response.headers["Cache-Control"] == "no-store"
@@ -295,7 +295,7 @@ async def test_discovery_outage_does_not_block_editing_or_expose_error_body(tmp_
         document["home_assistant_url"] = str(server.make_url("/api"))
         editor.path.write_text(json.dumps(document), encoding="utf-8")
         snapshot = tiny()
-        application = Application(Store(tmp_path / "state.sqlite"), snapshot=snapshot, policy=snapshot.policy)
+        application = Application(open_store(tmp_path / "state"), snapshot=snapshot, policy=snapshot.policy)
         async with TestClient(TestServer(create_web(application, configuration=editor))) as client:
             response = await client.get("/api/settings/entities")
             assert response.status == 503
@@ -315,7 +315,7 @@ def test_optional_vehicle_charging_sensor_round_trips_and_reaches_configured_sam
     assert loaded["values"]["ev_diagnostics.vehicle_charging"] == ""
     saved = editor.save(loaded["revision"], {"ev_diagnostics.vehicle_charging": "sensor.synthetic_ford_charging"})
     assert saved["restart_required"]
-    store = Store(tmp_path / "vehicle.sqlite")
+    store = open_store(tmp_path / "vehicle")
     try:
         app = configured_application(editor.path, store)
         assert app.actuator.charger.vehicle.entity == "sensor.synthetic_ford_charging"
@@ -337,7 +337,7 @@ def test_p1_energy_mapping_save_restart_and_old_configuration_upgrade(tmp_path):
         "measurements.grid_export_kwh": "sensor.synthetic_cumulative_export"})
     assert saved["restart_required"]
     assert (editor.path.parent / saved["backup"]).is_file()
-    store = Store(tmp_path / "restart.sqlite")
+    store = open_store(tmp_path / "restart")
     try:
         app = configured_application(editor.path, store)
         assert app.ha.entities["grid_import_kwh"] == "sensor.synthetic_cumulative_import"
@@ -365,7 +365,7 @@ def test_retired_calendar_configuration_opens_and_saves_without_validating_old_l
     old["calendars"] = [{"url": "invalid formerly stored subscription", "routing": True}]
     original = json.dumps(old).encode()
     editor.path.write_bytes(original)
-    store = Store(tmp_path / "upgrade.sqlite")
+    store = open_store(tmp_path / "upgrade")
     try:
         # The starter file can report missing installation entities but never validates old subscriptions.
         app = configured_application(editor.path, store)
@@ -406,10 +406,12 @@ def test_heat_pump_settings_upgrade_keeps_only_unit_power(tmp_path):
     assert retired.isdisjoint(mapped) and mapped["future_sensor"] == "sensor.future"
     assert mapped["heat_pump_indoor_kw"] == "sensor.inside"
     assert mapped["heat_pump_outdoor_kw"] == "sensor.outside"
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     try:
         app = configured_application(editor.path, store)
-        assert not app.archive_meters
+        assert app.archive_meters == {
+            "heat_pump_indoor_kw": "sensor.inside", "heat_pump_outdoor_kw": "sensor.outside",
+        }
         assert not any(key.startswith("heat_pump_") for key in app.ha.entities)
     finally:
         store.close()

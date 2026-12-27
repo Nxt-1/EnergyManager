@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.adapters import HomeAssistantAdapter
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import alter_evidence, archived, open_store
 from test_first_slice import tiny
 
 
@@ -25,7 +25,7 @@ async def test_overlapping_alerts_keep_each_receipt_and_failed_delivery_can_retr
             if len(calls) == 3:
                 raise TimeoutError
 
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     notices = Notifications(store, Phone(), NotificationTarget("notify.synthetic", "action"))
     body = {"kind": "peak_precharge", "peak_kw": 3.1, "avoided_peak_kw": 5.0, "day": "2026-10-23"}
     app = Application(store, snapshot=tiny())
@@ -51,7 +51,7 @@ async def test_peak_notice_is_deduplicated_through_real_local_ha_notify_action(t
 
     fake = web.Application()
     fake.router.add_post("/services/notify/mobile_app_phone", receive)
-    store = Store(tmp_path / "notices.sqlite")
+    store = open_store(tmp_path / "notices")
     async with TestServer(fake) as server:
         ha = HomeAssistantAdapter(str(server.make_url("")), {})
         await ha.__aenter__()
@@ -67,16 +67,16 @@ async def test_peak_notice_is_deduplicated_through_real_local_ha_notify_action(t
         assert len(delivered) == 2
         assert delivered[0]["message"].startswith("Battery charging")
         await ha.__aexit__()
-        assert sum(e["kind"] == "notification_delivered" for e in store.events()) == 2
+        assert sum(e["kind"] == "notification_delivered" for e in archived(store).events()) == 2
     store.close()
 
 
 def test_decision_replay_detects_snapshot_corruption(tmp_path):
     s = tiny()
-    store = Store(tmp_path / "evidence.sqlite")
+    store = open_store(tmp_path / "evidence")
     store.record(s, {"id": "decision", "summary": {}}, "rejected")
     assert store.decision("decision")["snapshot"]["id"] == s.id
-    store.connection.execute("UPDATE decisions SET snapshot='{}' WHERE id='decision'")
+    alter_evidence(store, "UPDATE decisions SET snapshot='{}' WHERE id='decision'")
     with pytest.raises(ValueError, match="checksum"):
         store.decision("decision")
     store.close()

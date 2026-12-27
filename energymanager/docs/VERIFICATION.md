@@ -2,6 +2,12 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.15
+
+[Connection and recovery tests](../tests/test_database_recovery.py) used private PostgreSQL 18.7 databases, loopback HTTP and simulated devices. They blocked a read-only server with saved master On, terminated one connection and suspended all connections to a test database. Both permitted stops ran independently. With EV hands-off only the ESS clear ran. Retry and restart left master Off until explicit enable. [Startup checks](../tests/test_configuration_bootstrap.py) also covered missing, invalid and unreachable logins, redaction and blocked actions.
+
+Local headless Edge loaded the standalone page and native card with simulated HA, saved a file setting and recovered into a private demo. The installed wheel opened an archive written by 6.2.14 without changing saved controls, activation, evidence or events. The [synthetic benchmark](../tools/diagnostics_benchmark.py) exported 2,000,000 events in 52.8 seconds. An independent count matched all selected events. The largest interval between simulated control ticks during export was 1.018 seconds and the export caused no replans. These checks do not qualify installed hardware or production load. See `checkpoints/postgres-6215.md`.
+
 ## 6.2.14
 
 The 27 December export from 6.2.12 recorded 70 control decisions with 131 W of import over 121 seconds. The inverter initially supplied 374 W. The requested setting climbed from 500 to 1,840 W. With the recorded device readings, accepted plans and reconstructed P1 updates, 6.2.14 held 500 W across all 70 decisions and requested zero on the next grid reading (2,673 W export). EV requests matched throughout. The 6.2.13 comparison matched the original ESS target at 70 of 71 decisions, with one difference during the brief increase hold. This replay checks control output under fixed inputs. It cannot predict the physical response or establish why the P1 reading stopped changing.
@@ -10,7 +16,7 @@ The 27 December export from 6.2.12 recorded 70 control decisions with 131 W of i
 
 ## 6.2.13
 
-[Synthetic SQLite checks](../tests/test_daily_energy.py) compare incremental readings to a fresh read across duplicates, late arrivals, midnight and gaps. [Fake P1 checks](../tests/test_grid_energy.py) cover timeout, recovery and invalidation. [Estimate tests](../tests/test_energy_prediction.py) exclude stale readings from new estimates. [Frontend checks](../tools/frontend.test.mjs) cover independent row status and local timestamps. A local browser test on both dashboards retained values across an archive timeout and a failed HTTP request. Successful recovery cleared the warning except for the deliberately missing DC PV reading.
+[Synthetic daily energy checks](../tests/test_daily_energy.py) compare incremental readings to a fresh read across duplicates, late arrivals, midnight and gaps. [Fake P1 checks](../tests/test_grid_energy.py) cover timeout, recovery and invalidation. [Estimate tests](../tests/test_energy_prediction.py) exclude stale readings from new estimates. [Frontend checks](../tools/frontend.test.mjs) cover independent row status and local timestamps. A local browser test on both dashboards retained values across an archive timeout and a failed HTTP request. Successful recovery cleared the warning except for the deliberately missing DC PV reading.
 
 On a local PostgreSQL 18 fixture, 331,200 synthetic readings over 23 hours exceeded the previous five-second deadline. The new reader rebuilt the day in four reads (6.2 s total). Five subsequent 30-second updates read 240 rows each and took 24 ms at the median. A fresh rebuild exactly matched the updated totals and coverage. These are local timings. Evidence in `runs/ui-overhaul/release-6.2.13`.
 

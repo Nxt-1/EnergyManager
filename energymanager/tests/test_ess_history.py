@@ -6,13 +6,13 @@ from energymanager.control import Command
 from energymanager.domain import encode, json_data
 from energymanager.ess_history import StrategyHistory, ess_history
 from energymanager.graph_history import graph_history
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from energymanager.v6.activities import Intervention
 from energymanager.v6.archive import pack
 
 
 def test_legacy_intent_ignores_meter_direction_but_stops_at_expiry_and_supersession(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     origin = datetime(2026, 12, 16, 10, tzinfo=UTC)
 
     def at(seconds):
@@ -21,9 +21,9 @@ def test_legacy_intent_ignores_meter_direction_but_stops_at_expiry_and_supersess
     def command(second, power, override=True, kind="command_intent", **peak):
         body = dict(at=at(second), plan_id="past", ess_kw=power, valid_until=at(second+10),
                     peak_protection=dict(plan_id="past", ess_peak_override=override, **peak))
-        store.connection.execute("INSERT INTO events(at,kind,body) VALUES(?,?,?)",
+        store.connection.execute("INSERT INTO events(at,kind,body) VALUES(%s,%s,%s)",
                                  (at(second).isoformat(), kind, encode(body)))
-        store.connection.commit()
+
 
     def sample(second, power, received=None):
         source = dict(entity_id="sensor.test_ess", received_at=at(received if received is not None else second))
@@ -57,7 +57,7 @@ def test_legacy_intent_ignores_meter_direction_but_stops_at_expiry_and_supersess
     sample(27, 2)
     command(28, 2)
     sample(29, 2)
-    result = graph_history(store.path, at(0), at(50), at(50), 100, 5, 60, 14, False)
+    result = graph_history(archived(store), at(0), at(50), at(50), 100, 5, 60, 14, False)
     history = result["ess_history"]
     assert [(s["start"] / 1000 - origin.timestamp(), s["end"] / 1000 - origin.timestamp(),
              s["evidence"]["mode"]) for s in history["spans"]] == [
@@ -68,12 +68,12 @@ def test_legacy_intent_ignores_meter_direction_but_stops_at_expiry_and_supersess
     assert len(review["rows"]) == 1
     assert review["rows"][0]["purposes"] == ("quarter_protection", "tariff_shift")
     assert "private" not in str(history)
-    assert graph_history(store.path, at(0), at(50), at(50), 100, 5, 60, 14, True)["ess_history"] == {}
+    assert graph_history(archived(store), at(0), at(50), at(50), 100, 5, 60, 14, True)["ess_history"] == {}
     store.close()
 
 
 def test_expiry_and_incomplete_reviews_do_not_create_normal_coverage(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     at = datetime.now(UTC)
     store.put("v6.details.past", pack(dict(status="incomplete", rows=[])))
     store.event("command_intent", dict(at=at, plan_id="past", ess_kw=0, valid_until=at+timedelta(seconds=5),
@@ -82,13 +82,13 @@ def test_expiry_and_incomplete_reviews_do_not_create_normal_coverage(tmp_path):
         store.event("measurement", dict(at=at+timedelta(seconds=second), quality="measured",
                                         source_readings={}, ess_power_kw=0))
     end = at + timedelta(minutes=1)
-    history = graph_history(store, at, end, end, 100, 30, 60, 14, False)["ess_history"]
+    history = graph_history(archived(store), at, end, end, 100, 30, 60, 14, False)["ess_history"]
     assert len(history["spans"]) == 1
     assert history["spans"][0]["end"] == (at+timedelta(seconds=5)).timestamp()*1000
     assert history["reviews"]["past"] == dict(status="incomplete", rows=[])
     coverage = [(at, at+timedelta(seconds=2)), (at+timedelta(seconds=3), end)]
     store.put("v6.details.past", pack(dict(status="incomplete", rows=[], coverage=coverage)))
-    history = graph_history(store, at, end, end, 100, 30, 60, 14, False)["ess_history"]
+    history = graph_history(archived(store), at, end, end, 100, 30, 60, 14, False)["ess_history"]
     assert history["reviews"]["past"]["coverage"] == [[a.isoformat(), b.isoformat()] for a, b in coverage]
     store.close()
 
@@ -113,17 +113,17 @@ def ranges(spans):
 
 
 def test_restart_replacements_and_renewals_are_independent_of_meter_and_details(tmp_path, monkeypatch):
-    path = tmp_path / "synthetic.sqlite"
-    store = Store(path)
+    path = tmp_path / "synthetic"
+    store = open_store(path)
     archive = StrategyHistory(store)
     for i in range(18):
         archive.review(dict(plan_id=str(i), status="complete", rows=[]))
         for second in range(i*5, i*5+5):
             tick(archive, second, str(i))
     assert len(archive.recent) == 1
-    assert store.connection.execute("SELECT count(*) FROM state WHERE key LIKE 'ess.strategy.%'").fetchone() == (1,)
+    assert archived(store).connection.execute("SELECT count(*) FROM state WHERE key LIKE 'ess.strategy.%'").fetchone() == (1,)
     store.close()
-    store = Store(path)
+    store = open_store(path)
     archive = StrategyHistory(store)
     archive.review(dict(plan_id="later", status="complete", rows=[
         dict(purposes=["tariff_shift"], start=clock(-60), end=clock(120))]))
@@ -140,7 +140,7 @@ def test_restart_replacements_and_renewals_are_independent_of_meter_and_details(
 
     monkeypatch.setattr("energymanager.ess_history._commands", unexpected)
     monkeypatch.setattr("energymanager.ess_history._reviews", unexpected)
-    graph = graph_history(path, clock(20), clock(130), clock(111), 100, 30, 60, 14, False)
+    graph = graph_history(open_store(path), clock(20), clock(130), clock(111), 100, 30, 60, 14, False)
     assert graph["sample_count"] == 0
     assert ranges(graph["ess_history"]["spans"]) == [
         (20, 90, "tracking", []), (90, 91, "tracking", ["tariff_shift"]),
@@ -150,7 +150,7 @@ def test_restart_replacements_and_renewals_are_independent_of_meter_and_details(
 
 
 def test_delayed_matching_review_preserves_constituent_periods_and_unreviewed_gaps(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     history = StrategyHistory(store)
     tick(history, 0)
     tick(history, 5)
@@ -159,7 +159,7 @@ def test_delayed_matching_review_preserves_constituent_periods_and_unreviewed_ga
         coverage=[(clock(0), clock(6)), (clock(9), clock(12))], rows=[
             dict(purposes=["forecast_pv_capture"], intervention=Intervention(
                 "room", ((clock(1), clock(2)), (clock(4), clock(6))), 1.5))])))
-    spans = ess_history(store, clock(0), clock(12), 30)["spans"]
+    spans = ess_history(archived(store), clock(0), clock(12), 30)["spans"]
     assert ranges(spans) == ranges(history.recent) == [
         (0, 1, "tracking", []), (1, 2, "tracking", ["forecast_pv_capture"]),
         (2, 4, "tracking", []), (4, 6, "tracking", ["forecast_pv_capture"]),
@@ -178,7 +178,7 @@ async def test_live_strategy_changes_on_peak_override_with_unchanged_setpoint(tm
 
     snapshot = tiny(hours=.25)
     plan = result_for(snapshot, scheduled_flows(snapshot, [0.] * len(snapshot.intervals)))
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     store.put("v6.strategic", dict(plan_id=plan["id"], status="complete", rows=[]))
     app = Application(store, snapshot=snapshot, demo=False)
     app.accepted = plan
@@ -198,7 +198,7 @@ async def test_live_strategy_changes_on_peak_override_with_unchanged_setpoint(tm
     monkeypatch.setattr(asyncio, "sleep", advance)
     await app.control_loop()
     assert [c.ess_kw for c in app.actuator.commands] == [0, 0, 1, 0]
-    spans = ess_history(store, start, app.now(), 30)["spans"]
+    spans = ess_history(archived(store), start, app.now(), 30)["spans"]
     assert [s["evidence"]["mode"] for s in spans] == ["tracking", "paused", "protection", "tracking"]
     assert [s["evidence"] for s in app.state()["ess_strategies"]] == [s["evidence"] for s in spans]
     store.close()

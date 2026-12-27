@@ -5,7 +5,7 @@ from datetime import timedelta
 import pytest
 
 from energymanager.background import constant_estimate
-from energymanager.store import Store
+from pg_fixture import open_store
 from test_first_slice import tiny
 
 
@@ -17,23 +17,23 @@ def task(snapshot, **changes):
 
 
 def test_background_requires_real_coverage_and_does_not_treat_unmatched_history_as_zero(tmp_path):
-    store=Store(tmp_path/'SYNTHETIC-background.sqlite')
+    store=open_store(tmp_path/'SYNTHETIC-background')
     now=tiny().observation.at
     for index in range(13):
         at=(now-timedelta(minutes=5*(12-index))).timestamp()
-        store.connection.execute("INSERT INTO load_samples VALUES (?,?)",(at,2400))
-    store.connection.commit()
-    estimate=constant_estimate(store.path,now,None)
+        store.connection.execute("INSERT INTO load_samples VALUES (%s,%s)",(at,2400))
+
+    estimate=constant_estimate(store,now,None)
     assert estimate["power_w"]==2400 and estimate["covered_seconds"]==3600
     with pytest.raises(ValueError,match="Insufficient"):
-        constant_estimate(store.path,now,"sensor.synthetic_dishwasher")
+        constant_estimate(store,now,"sensor.synthetic_dishwasher")
     for index in range(13):
         at=(now-timedelta(minutes=5*(12-index))).timestamp()
-        store.connection.execute("INSERT INTO background_samples VALUES (?,?,?,?,?,?)",(at,2400,2000,400,"sensor.synthetic_dishwasher","SYNTHETIC matched"))
-    store.connection.commit()
-    assert constant_estimate(store.path,now,"sensor.synthetic_dishwasher")["power_w"]==400
-    store.connection.execute("DELETE FROM background_samples WHERE at=?",((now-timedelta(minutes=30)).timestamp(),))
-    store.connection.commit()
+        store.connection.execute("INSERT INTO background_samples VALUES (%s,%s,%s,%s,%s,%s)",(at,2400,2000,400,"sensor.synthetic_dishwasher","SYNTHETIC matched"))
+
+    assert constant_estimate(store,now,"sensor.synthetic_dishwasher")["power_w"]==400
+    store.connection.execute("DELETE FROM background_samples WHERE at=%s",((now-timedelta(minutes=30)).timestamp(),))
+
     with pytest.raises(ValueError,match="Insufficient"):
-        constant_estimate(store.path,now,"sensor.synthetic_dishwasher")
+        constant_estimate(store,now,"sensor.synthetic_dishwasher")
     store.close()

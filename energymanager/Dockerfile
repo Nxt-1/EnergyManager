@@ -1,5 +1,5 @@
 FROM public.ecr.aws/docker/library/python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
-ARG BUILD_VERSION=6.2.14
+ARG BUILD_VERSION=6.2.15
 ARG BUILD_ARCH=amd64
 LABEL io.hass.version="${BUILD_VERSION}" \
       io.hass.type="app" \
@@ -15,4 +15,4 @@ RUN pip install --no-cache-dir -r requirements.lock \
     && pip install --no-cache-dir --no-deps . \
     && pip check \
     && test "$(python -I -m energymanager --version)" = "EnergyManager ${BUILD_VERSION}"
-CMD ["python", "-m", "energymanager", "--addon", "--ingress", "--port", "8099", "--data", "/data/energymanager-v4.sqlite3"]
+CMD ["python", "-m", "energymanager", "--addon", "--ingress", "--port", "8099", "--data", "/data"]

@@ -8,13 +8,13 @@ from energymanager.control import Command, FastControl
 from energymanager.domain import Goal, Policy, Snapshot, json_data
 from energymanager.forecasts import background_sample, daily_goals, demo_snapshot
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 
 
 def test_snapshot_round_trip_and_goal_revision(tmp_path):
     s = demo_snapshot(hours=4, goals=())
     assert Snapshot.from_dict(json_data(s)).digest == s.digest
-    store = Store(tmp_path / "test.sqlite")
+    store = open_store(tmp_path / "test")
     app = Application(store, snapshot=s)
     goal = app.upsert_goal(
         {
@@ -45,7 +45,7 @@ def test_snapshot_round_trip_and_goal_revision(tmp_path):
     with pytest.raises(ValueError):
         app.approve(goal.id, "granted", 7, 1)
     store.close()
-    reopened = Store(tmp_path / "test.sqlite")
+    reopened = open_store(tmp_path / "test")
     assert reopened.get("goals")[0]["revision"] == 2
     reopened.close()
 

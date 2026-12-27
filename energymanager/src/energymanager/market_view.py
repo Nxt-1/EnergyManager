@@ -34,14 +34,14 @@ def save_tariff(store: Store, body: dict[str, Any], now: datetime) -> dict[str, 
     # Compare and swap the complete dated record so concurrent editors cannot overwrite one another.
     conflict = "The tariff has changed. Reopen settings to review the saved values."
     with store.decision_writer(5) as db, db:
-        row = db.execute("SELECT value FROM state WHERE key=?", (TARIFF_KEY,)).fetchone()
+        row = db.execute("SELECT value FROM state WHERE key=%s", (TARIFF_KEY,)).fetchone()
         history = json.loads(row[0]) if row else []
         if type(body.get("revision")) is not int or body["revision"] != len(history):
             raise ValueError(conflict)
         history.append({"saved_at": now.isoformat(), "values": values})
         written = db.execute(
-            "INSERT INTO state(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value "
-            "WHERE state.value=?",
+            "INSERT INTO state(key,value) VALUES (%s,%s) ON CONFLICT(key) DO UPDATE SET value=excluded.value "
+            "WHERE state.value=%s",
             (TARIFF_KEY, json.dumps(history), row[0] if row else None),
         )
         if written.rowcount != 1:
@@ -61,7 +61,7 @@ def market_view(store: Store, now: datetime, selected: str | None) -> dict[str, 
     if tomorrow.get("day") == str(today + elia.DAY) or tomorrow.get("failed_day") == str(today + elia.DAY):
         result["publication"] = tomorrow.get("state")
     with store.history(5) as db:
-        row = db.execute("SELECT value FROM state WHERE key=?", (TARIFF_KEY,)).fetchone()
+        row = db.execute("SELECT value FROM state WHERE key=%s", (TARIFF_KEY,)).fetchone()
         result["tariff"] = tariff(json.loads(row[0]) if row else [])
         if not collector:
             return result
@@ -72,8 +72,8 @@ def market_view(store: Store, now: datetime, selected: str | None) -> dict[str, 
             # Restrict the revision index to one price dataset and local day. Ignore unacknowledged writes.
             rows = db.execute(
                 "SELECT DISTINCT ON (r.starts) r.starts,r.payload FROM market_revisions r "
-                "JOIN market_batches b ON b.id=r.batch WHERE r.dataset=? AND r.area='Belgium' "
-                "AND r.starts>=? AND r.starts<? AND r.minutes=? AND b.available_at<=? AND b.retrieved_at<=? "
+                "JOIN market_batches b ON b.id=r.batch WHERE r.dataset=%s AND r.area='Belgium' "
+                "AND r.starts>=%s AND r.starts<%s AND r.minutes=%s AND b.available_at<=%s AND b.retrieved_at<=%s "
                 "ORDER BY r.starts,r.batch DESC",
                 (elia.dataset("price", delivery, False), start, end, minutes, now, now),
             ).fetchall()
@@ -92,7 +92,7 @@ def meter_evidence(store: Store, mappings: dict[str, str]) -> dict[str, Any]:
     with store.history(5) as db:
         rows = db.execute("""
             SELECT target.key, target.value, latest.recorded_at, latest.reading
-              FROM jsonb_each_text(?::jsonb) target
+              FROM jsonb_each_text(%s::jsonb) target
               LEFT JOIN LATERAL (
                   SELECT recorded_at, readings -> target.key AS reading
                     FROM energy_analysis.meters_v1

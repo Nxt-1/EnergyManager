@@ -18,7 +18,7 @@ from energymanager.execution import freeze_execution
 from energymanager.plan_recovery import PlanRecovery
 from energymanager.publication import admit
 from energymanager.settings import ConfigurationFile, SETTING_FIELDS
-from energymanager.store import Store
+from pg_fixture import open_store, alter_evidence
 from test_first_slice import tiny
 from test_goe import ChargerFixture
 from energymanager.publication import publish
@@ -60,8 +60,8 @@ class RecoveryFixture:
         config["actuators"].update(self.charger.actuators)
         config["ev_diagnostics"].update(self.charger.diagnostics)
         self.path.write_text(json.dumps(config), encoding="utf-8")
-        self.database = directory / "synthetic.sqlite"
-        store = Store(self.database)
+        self.database = directory / "synthetic"
+        store = open_store(self.database)
         store.put("hardware_control_enabled", True)
         source_app = configured_application(self.path, store)
         source_app.hardware = HardwareControl(source_app, ConfigurationFile(self.path, mode="configured"))
@@ -97,7 +97,7 @@ class RecoveryFixture:
         self.app = None
 
     def restart(self):
-        app = configured_application(self.path, Store(self.database))
+        app = configured_application(self.path, open_store(self.database))
         app.now = lambda: self.charger.at
         app.observation = replace(self.snapshot.observation, at=self.charger.at, ev_power_kw=1.38)
         app.actuator = GuardedActuator(self.charger, self.charger.actuators, app.snapshot.capabilities,
@@ -160,16 +160,16 @@ async def test_retired_original_archive_is_ineligible_even_with_a_current_effect
              "effective_snapshot": json_data(f.snapshot)}
     saved["execution_context"] = {**f.plan["execution_context"], "result_digest": PlanRecovery.digest(
         {key: value for key, value in saved.items() if key != "execution_context"})}
-    store = Store(f.database)
+    store = open_store(f.database)
     saved.pop("activation")
     with pytest.raises(ValueError,match="activation"):
         store.record(obsolete,saved,"accepted")
     # Simulate damaged historical storage, bypassing normal activation only in this fixture.
-    from energymanager.store import archive_json
+    from energymanager.domain import encode
     with store.connection:
-        store.connection.execute("INSERT INTO decisions(id,at,disposition,digest,snapshot,result) VALUES (?,?,?,?,?,?)",
-           (saved["id"],f.charger.at.isoformat(),"accepted",obsolete.digest,archive_json(obsolete),archive_json(saved)))
-    store.put("accepted",saved)
+        store.connection.execute("INSERT INTO decisions(id,at,disposition,digest,snapshot,result,evidence_version,producer_version) VALUES (%s,%s,%s,%s,%s,%s,6,\'synthetic\')",
+           (saved["id"],f.charger.at.isoformat(),"accepted",obsolete.digest,encode(obsolete),encode(saved)))
+        store.connection.execute("UPDATE accepted_decision SET decision_id=%s", (saved["id"],))
     store.close()
     app = f.restart()
     try:
@@ -241,7 +241,7 @@ async def test_restart_resumes_before_a_blocked_optimizer_and_shutdown_still_sto
 
 @pytest.mark.parametrize("problem", ["legacy", "changed_goal", "changed_permission", "changed_settings",
                                     "changed_capability", "changed_policy", "tampered_flow", "corrupt_archive",
-                                    "compressed_corruption", "invalid_context", "elapsed", "stale_forecast", "disconnected", "fault", "hardware_off"])
+                                    "invalid_archive_json", "invalid_context", "elapsed", "stale_forecast", "disconnected", "fault", "hardware_off"])
 async def test_incompatible_or_revoked_work_never_regains_authority(tmp_path, problem):
     f = RecoveryFixture(tmp_path)
     app = f.restart()
@@ -263,11 +263,9 @@ async def test_incompatible_or_revoked_work_never_regains_authority(tmp_path, pr
     elif problem == "tampered_flow":
         app.accepted["flows"]["ev_kw"][0] += 1
     elif problem == "corrupt_archive":
-        with app.store.connection:
-            app.store.connection.execute("UPDATE decisions SET snapshot='{}'")
-    elif problem == "compressed_corruption":
-        with app.store.connection:
-            app.store.connection.execute("UPDATE decisions SET snapshot=?", (b"SYNTHETIC corrupt compressed data",))
+        alter_evidence(app.store, "UPDATE decisions SET snapshot='{}'")
+    elif problem == "invalid_archive_json":
+        alter_evidence(app.store, "UPDATE decisions SET snapshot=%s", ("invalid synthetic JSON",))
     elif problem == "invalid_context":
         app.accepted["execution_context"] = None
     elif problem in ("elapsed", "stale_forecast"):

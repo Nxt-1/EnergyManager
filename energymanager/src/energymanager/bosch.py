@@ -172,7 +172,7 @@ class BoschDishwasher:
             return
         self.capture_error = None
         if self.capture:
-            rows = self.profiles._rows("id=?", (self.capture,))
+            rows = self.profiles._rows("id=%s", (self.capture,))
             if not rows or rows[0]["status"] != "recording":
                 self.capture = None  # User finished/deleted it; do not recapture the same run.
             elif program and program != rows[0]["program"] and operation == "run":

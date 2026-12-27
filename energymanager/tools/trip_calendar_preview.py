@@ -230,11 +230,13 @@ class TripPreviewProviders(SyntheticProviders):
 
 
 async def run(port: int) -> None:
+    from postgres_lab import database, server as lab_server
+
     fake = TripPreviewProviders()
     async with TestServer(fake.app()) as endpoint:
-        with TemporaryDirectory(prefix="energymanager-synthetic-trips-") as temporary:
+        with TemporaryDirectory(prefix="energymanager-synthetic-trips-") as temporary, lab_server() as admin, database(admin) as dsn:
             application = Application(
-                Store(Path(temporary) / "synthetic.sqlite"), snapshot=demo_snapshot(start=datetime.now(UTC))
+                Store(dsn, Path(temporary)), snapshot=demo_snapshot(start=datetime.now(UTC))
             )
             # UI fixture only. Full-horizon solver verification runs separately;
             # never compete with its serial timing checks or imply a checked plan.

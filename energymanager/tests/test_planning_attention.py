@@ -6,7 +6,7 @@ from dataclasses import replace
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.service import Application
 from energymanager.publication import admit
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from test_first_slice import tiny,week
 
 
@@ -22,7 +22,7 @@ class FakePhone:
 
 
 async def test_rejected_plan_retries_once_then_escalates_without_inventing_permission(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
@@ -58,12 +58,12 @@ async def test_rejected_plan_retries_once_then_escalates_without_inventing_permi
     assert restarted.state()["issues"][0]["id"] == issue["id"]
     app.resolve_planning_issue("accepted-recovery")
     assert app.state()["issues"] == []
-    assert any(e["kind"] == "planning_recovered" for e in store.events())
+    assert any(e["kind"] == "planning_recovered" for e in archived(store).events())
     store.close()
 
 
 async def test_failed_phone_delivery_remains_retryable_and_local_only_is_honest(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     phone = FakePhone()
     phone.fail = True
@@ -89,7 +89,7 @@ async def test_failed_phone_delivery_remains_retryable_and_local_only_is_honest(
 
 
 async def test_real_permission_proposals_get_materially_deduplicated_phone_notices(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
@@ -108,7 +108,7 @@ async def test_real_permission_proposals_get_materially_deduplicated_phone_notic
 
 async def test_moving_meter_limits_review_to_one_follow_up(tmp_path, monkeypatch):
     s = tiny()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=s, policy=s.policy)
     app.now = lambda: app.observation.at
     app.build_snapshot = lambda: replace(s, observation=app.observation)
@@ -143,7 +143,7 @@ async def test_moving_meter_limits_review_to_one_follow_up(tmp_path, monkeypatch
 
 async def test_publication_loop_recovers_once_and_clears_attention_without_phone_alert(tmp_path, monkeypatch):
     s=week(tiny(planning_budget_seconds=6))
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=s, policy=s.policy)
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))

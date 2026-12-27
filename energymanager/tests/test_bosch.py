@@ -9,7 +9,7 @@ import pytest
 
 from energymanager.appliance_profiles import ApplianceProfiles
 from energymanager.bosch import FIELDS
-from energymanager.store import Store
+from pg_fixture import open_store
 
 AT = datetime(2026, 11, 2, 12, tzinfo=UTC)
 ECO, INTENSIVE = "synthetic_eco_50", "synthetic_intensive_70"
@@ -48,7 +48,7 @@ class FakeBoschHA:
 
 @pytest.fixture
 def bosch(tmp_path):
-    store = Store(tmp_path / "SYNTHETIC-bosch.sqlite")
+    store = open_store(tmp_path / "SYNTHETIC-bosch")
     entities = {key: domains[0] + ".synthetic_bosch_" + key for key, (_, domains) in FIELDS.items()}
     ha = FakeBoschHA(entities)
     hardware = SimpleNamespace(epoch=1, lock=asyncio.Lock(), enabled=True)
@@ -310,9 +310,11 @@ async def test_delete_transaction_rolls_back_membership_and_samples(bosch):
     profiles = bosch.profiles
     assert profiles.get(identity)["status"] == "saved"
     before = deepcopy(profiles.library())
-    profiles.store.connection.execute("CREATE TRIGGER synthetic_delete_failure BEFORE DELETE ON appliance_recordings BEGIN SELECT RAISE(ABORT,'synthetic'); END")
-    import sqlite3
-    with pytest.raises(sqlite3.IntegrityError):
+    from energymanager.store import StorageUnavailable
+    from pg_fixture import reject_writes
+
+    reject_writes(profiles.store, "DELETE ON appliance_recordings")
+    with pytest.raises(StorageUnavailable, match="P0001"):
         profiles.delete(identity, {"revision": profiles.settings["revision"], "confirmed": True})
     assert profiles.library() == before
     assert len(profiles.detail(identity)["points"]) == 6

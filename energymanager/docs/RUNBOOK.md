@@ -124,12 +124,20 @@ does not select another checkout's source automatically. On a fresh machine, cre
 external environment with Python 3.13 and install `energymanager/requirements.lock` and
 `energymanager/requirements-dev.lock`; keep interpreter and dependency paths outside Git.
 
+Install PostgreSQL server tools locally for database tests and application fixtures.
+Put `initdb`, `postgres` and `pg_ctl` on PATH (on Linux use the directory from
+`pg_config --bindir`). Run as a regular user. These checks start a private loopback
+server, create fresh databases with separate application logins and remove them at
+shutdown. Do not supply installation credentials or an existing server.
+
 From `energymanager/`, `python tools/offline_e2e.py` and
 `python tools/benchmark.py --case mixed --budget 120` create unique external runs and
 print their paths. `--artifacts-dir` overrides their external parent directory.
-Each run contains its synthetic databases/configuration and report. Promote compact useful reports into versioned evidence only when appropriate. CI uses the same
+Keep the synthetic configuration and report in the run directory. Promote compact useful reports into versioned evidence only when appropriate. CI uses the same
 external defaults without a machine-specific path. Use explicit external `--data`,
-`--config`, `--solve` and replay `--output` paths for local application runs. Build with
+`--config`, `--solve` and replay `--output` paths for local application runs.
+From 6.2.15 `--data` names a directory for configuration, control inhibition and
+exports. If an earlier command named a database file, use its parent directory. Build with
 `--outdir` outside Git; setuptools may create temporary build metadata in the checkout,
 which must be removed after the build completes.
 
@@ -311,34 +319,29 @@ Linux CI runs `bash energymanager/tools/verify_image.sh` on the release Dockerfi
 
 ## Backup, recovery and rollback
 
-Installation access requires its own authorization. Before an authorized operation,
-identify the exact image/revision, selected JSON and SQLite files and a restorable
-backup. Default add-on paths are `/config/energymanager.json` and
-`/data/energymanager-v4.sqlite3`; custom configuration paths may differ. Preserve
-original installation evidence under the external workspace's `evidence/`, outside
-disposable worktrees and runs.
+Installation access requires its own authorization. Record the exact image, app
+options, JSON configuration (normally `/config/energymanager.json`), data directory
+(`/data` in the add-on), database name, roles, grants and schema versions. Keep
+credentials private. Preserve original backups separately from disposable runs.
+Existing file databases and older add-ons are left in place. This release neither
+reads nor migrates them. Decide how to retain or migrate their data before switching.
 
-Use SQLite's backup API for a consistent snapshot, or stop the application before
-copying the database and WAL files. Copying only a live main database file is insufficient.
-Preserve source files, timestamps and provenance; do not initialize Store, vacuum,
-checkpoint or rewrite an original database merely to inspect it. An existing consistent
-copy can be inspected read-only. Original backups and supplied evidence are not subject
-to routine run-output cleanup.
+Before handover, disable EnergyManager authority, independently verify physical
+EV and ESS state, inhibit outputs and stop the app. The [EV hands-off veto](specifications/EV.md#ev-specific-hands-off-control)
+can prevent a stop command. Never run two controllers. Use a consistent PostgreSQL
+backup, such as a matching-major `pg_dump -Fc`, including Recorder dependencies.
+Save roles separately. Rehearse `pg_restore --exit-on-error` into an isolated copy
+with the correct owners and database settings. Verify the decision pointer, original
+evidence and permissions. Never overwrite newer Recorder data to roll back the app.
+Restore the previous image, options, configuration and compatible data together.
+Keep outputs inhibited until the operator verifies actual device state and ownership.
 
-Before handover, disable EnergyManager authority and independently verify physical EV/
-ESS state. The [EV hands-off contract](specifications/EV.md#ev-specific-hands-off-control)
-can veto EV stop writes, so a switch acknowledgement is not a physical-stop guarantee.
-Establish the reviewed safe state and sole controller before enabling a replacement.
-Keep the V4 configuration/database/logs for diagnosis. V3 options and databases are not
-automatically migrated; never point V3 at the V4 SQLite database.
-
-For rollback to V4 before4.0.6, the SQLite master-switch state is not used: those
-releases use JSON control/commissioning flags. Restore an explicitly disabled earlier
-JSON backup and review the flags before starting that image. Automatic HA connection
-and phone-destination configuration differ in older releases. Preserve both current
-and earlier backups rather than constructing an assumed compatible configuration.
-Current [configuration/authority contracts](specifications/INPUTS.md#settings-and-connections)
-and archived release metadata govern the actual versions involved.
+If PostgreSQL is unavailable, open or reload the dashboard. Review the error, connection
+option, login, schema permissions and server availability. File settings remain editable.
+Correct the connection, restart if changing add-on options, or choose **Retry connection**.
+During an outage keep the configured data directory and its `hardware-off` marker.
+After recovery verify readings and device state before manually turning on the master.
+An ordinary restart with a healthy database can restore a previously enabled master.
 
 ## V6 transition and recovery
 
@@ -348,13 +351,13 @@ Use the [approved F8 gates](research/V6_F8_WORK_PLAN.md) and [current authority]
 |---|---|
 | Before publication | Identify the installed repository, slug, version, architecture, digest and all managed instances. Confirm Supervisor automatic updates are off for this app. Check HA automations, scheduled updates, external management and restart policies. Confirm a repository refresh cannot trigger installation or restart. Record the operator and timestamp, then reconfirm immediately before publication. Manual boot alone gives no such assurance. |
 | Compatibility | Record HA OS, Supervisor and Core versions, Proxmox guest limits and free disk. Record actual mode, selected JSON path and checksum, options, environment overrides, paths, permissions, ingress, dashboard resource versions and callback configuration. Confirm credential availability through the operator without exporting secrets. |
-| Storage | Identify the effective backend using [selection precedence](specifications/PERSISTENCE.md#backend-selection-and-ownership). Record SQLite path, WAL mode and database size, or PostgreSQL major version, database, schema version, owner, grants, Recorder separation, connectivity and backup tooling. No backend switch. |
+| Storage | Check [connection precedence](specifications/PERSISTENCE.md#backend-selection-and-ownership). Record PostgreSQL major version, database, schema version, owner, grants, Recorder separation, connectivity and backup tooling. A move from another store requires its own migration decision. |
 | Installation | Compare policy, timezone, tariff, measured monthly peak, P1 quarter sensors, forecast mappings, EV and ESS capacity, limits and stock, charger protocol and hands-off, inverter sign and fallback, appliances, calendars, notification actions and phone destinations. Identify all controllers and independent inhibition methods. |
 | Handover | Name the operator, window, acceptable downtime and recovery point. Check master state, in-flight commands, running appliances, deadlines, measured progress, reserve state, outstanding approvals, alerts and fresh meter evidence. Check again after restart. |
 
 Before any installation change keep an **accessible offline rollback set**. Export the exact running V5 image by verified local image ID with matching architecture and registry provenance. Keep the corresponding app metadata and a supported reinstall route. Store the image archive, cryptographic checksum, configuration, options, secret recovery references, dashboard files and consistent backup together outside the installation. Verify the archive can be loaded on an isolated compatible host without a registry, then test startup with outputs blocked and a restored copy. A tag, a digest alone or an untested cache is insufficient. If the platform cannot export or restore that image, block the transition until an equivalent verified recovery route exists.
 
-Use the [backup procedure](#backup-recovery-and-rollback). Include PostgreSQL ownership, grants and dependent schema definitions. Restore into an isolated destination and protect unrelated Recorder data. For SQLite, open a working copy for integrity checks so WAL sidecars cannot change the preserved set. Repeat the consistent backup after quiescing V5 before the first V6 store open. Reconfirm master off, physical state and independent output and notification inhibition. Never allow two writers.
+Use the [backup procedure](#backup-recovery-and-rollback). Include PostgreSQL ownership, grants and dependent schema definitions. Restore into an isolated destination and protect unrelated Recorder data. Repeat the consistent backup after quiescing V5 before the first V6 store open. Reconfirm master off, physical state and independent output and notification inhibition. Never allow two writers.
 
 On a failed check, stop progression, inhibit outputs independently, preserve the failed state and account for post-backup changes. With recovery authority restore the matching V5 image, settings and pre-transition store together. Check the actual controller, master state, stocks, elapsed work, measured peak, outstanding commands and permissions before authorizing control. Never roll back by pointing V5 at a changed V6 database.
 
@@ -407,7 +410,7 @@ Review Recorder include/exclude rules, `auto_purge`, `purge_keep_days` and sched
 
 Synthetic PostgreSQL sizing with indexes gave about 210 bytes per price and 450–760 bytes per forecast interval and component. Allow roughly 2 GB for initial historical observations at December 2026 coverage. A 1% change rate across the rolling forecast windows adds about 1.8 GB per year, 10% about 18 GB. These scenarios exclude local events, WAL, backups and database overhead. Measure the actual rate from Diagnostics after backfill. One additional 500-byte local event per second would add about 16 GB per year before indexes.
 
-For the optional integration test set `EM_SYNTHETIC_PG_PORT` only for an isolated loopback PostgreSQL lab with a `fixture` role allowed to create databases. Run `python -m pytest tests/test_market.py` from the application directory. The test creates and removes its own randomized synthetic database.
+Run `python -m pytest tests/test_market.py` from the application directory. The private fixture creates a read-only synthetic Recorder and verifies app-owned writes.
 
 ## Shared PostgreSQL fixture (ARCH-029)
 
@@ -435,10 +438,8 @@ raw history. Installation-specific retention policy belongs to the cutover.
 
 Set `ENERGYMANAGER_POSTGRES_DSN` to the app login's connection string and start
 EnergyManager with the usual command. Keep using an explicit external `--data` path
-for standalone lab runs because its parent holds the generated configuration and
-Diagnostics artifacts. The app creates version 1 of its schema transactionally.
-Unset the environment variable for an existing SQLite run. Schema bootstrap
-expects Recorder's tables to be present.
+for standalone lab runs. Pass `--config` for configured mode. The app creates
+version 1 of its schema transactionally after Recorder creates its tables.
 
 After the first app start, populate the analysis allowlist and grant access through
 the analysis schema only. The reader needs neither app-state access nor direct
@@ -464,17 +465,40 @@ reapply database-specific login settings when restoring into a differently named
 database. Compare source rows and the accepted decision against the archive before
 considering any installation procedure.
 
-## Prepare a shared PostgreSQL database for V5
+## Demo database
 
-Historical procedure for V5. A V6 upgrade preserves the selected backend. Any separate database move needs its own review.
+For a running demo, create a separate PostgreSQL database and login. Keep that
+login separate from the configured app and Recorder. As an administrator in
+`psql`, use a fresh password and give the demo login only its own schemas.
+
+~~~sql
+CREATE ROLE em_demo LOGIN;
+\password em_demo
+CREATE DATABASE energymanager_demo TEMPLATE template0 ENCODING 'UTF8';
+\connect energymanager_demo
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+CREATE SCHEMA energy_manager AUTHORIZATION em_demo;
+CREATE SCHEMA energy_analysis AUTHORIZATION em_demo;
+~~~
+
+Use this login in **Demo PostgreSQL connection string** (`demo_postgres_dsn`),
+or `ENERGYMANAGER_DEMO_POSTGRES_DSN` for standalone runs. The demo needs no
+Recorder. Without this login the app still opens settings and connection diagnostics.
+Local `--solve` runs need no server.
+
+## Prepare a shared PostgreSQL database
+
+Existing PostgreSQL installations keep their database and schema. The app login
+needs write access to its own state and the database's `TEMPORARY` privilege for
+diagnostic exports. Keep Recorder access read-only. A separate database move
+requires its own backup, verification and cutover decision.
 
 Use one database with separate logins for HA Recorder and EnergyManager.
 On Proxmox, a separate Debian guest is one way to host it. Give it a stable
 private address reachable from the HA VM and enable its startup with Proxmox.
 Run the Linux and SQL commands in the **database guest**. Use its address for
 `DB_IP` and the HA VM's address for `HA_VM_IP`. This preparation leaves both
-applications using their existing databases. V5 continues to use SQLite
-when no PostgreSQL connection string is configured.
+applications using their existing databases until cutover.
 
 ### Install PostgreSQL and create the database
 
@@ -544,8 +568,8 @@ This completes database preparation.
 ### Connect HA and EnergyManager during cutover
 
 Before switching, save a restorable HA backup and consistent copies of the
-Recorder database and EnergyManager JSON and SQLite files. Retain the
-InfluxDB stores. Rehearse rollback using copies and decide how to retain or
+Recorder database, EnergyManager configuration and previous data. Keep
+historical archives. Rehearse rollback using copies and decide how to retain or
 import old history. HA does not provide a supported automatic Recorder
 migration between database engines. EnergyManager's PostgreSQL state also
 starts fresh unless populated by a separate migration. Keep hardware control
@@ -567,13 +591,14 @@ recorder:
   db_url: !secret energy_manager_recorder_url
 ~~~
 
-Validate the HA configuration and restart Core. Stop the Energy Manager V5 app.
+Validate the HA configuration and restart Core. Stop the EnergyManager app.
 Open **Settings → Apps → Energy Manager → Configuration**, enter the following
 value in **PostgreSQL connection string** and save. The YAML key is `postgres_dsn`.
 For standalone EnergyManager, set `ENERGYMANAGER_POSTGRES_DSN` to this value.
 If both are set in an HA app environment, the nonempty app option takes
-precedence. An unset or empty option uses the environment setting. If neither
-is set, EnergyManager uses SQLite. A configured connection that fails prevents startup until corrected.
+precedence. An unset or empty option uses the environment setting. If the login
+is missing or the database unavailable, EnergyManager opens connection diagnostics
+with control off. Use the [recovery procedure](#backup-recovery-and-rollback).
 
 ~~~text
 postgresql://em_app:APP_PASSWORD@DB_IP:5432/energy_manager
@@ -594,8 +619,7 @@ ORDER BY s.state_id DESC LIMIT 5;
 
 For rollback, disable control and stop EnergyManager. Restore the original
 Recorder configuration and restart HA against its original database. Restore
-the previous app options, including an empty PostgreSQL field when returning
-to SQLite. Restore the pre-cutover EnergyManager version, configuration and
+the previous app options and pre-cutover EnergyManager version, configuration and
 database before resuming control. Preserve the PostgreSQL data for diagnosis
 and history.
 

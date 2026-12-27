@@ -6,7 +6,6 @@ import asyncio
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta
-from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -16,7 +15,7 @@ import aiohttp
 
 from .control import Command, GuardedActuator
 from .domain import Observation, instant, json_data
-from .store import StorageUnavailable, Store, read_history, recorded_at
+from .store import StorageUnavailable, Store
 
 if TYPE_CHECKING:
     from .service import Application
@@ -236,27 +235,24 @@ class EVFaults:
             self.app.changed("goe_current_limits", ev=True)
 
 
-def incident_report(path: Path | Store, incident: dict[str, Any], now: datetime) -> dict[str, Any]:
+def incident_report(store: Store, incident: dict[str, Any], now: datetime) -> dict[str, Any]:
     """Read from five minutes before onset through ten minutes after detection, if recorded."""
     detected = instant(incident["detected_at"])
     started = instant(incident.get("started_at") or incident["detected_at"])
     start = min(started, detected) - timedelta(minutes=5)
     end = min(now, detected + timedelta(minutes=10))
     deadline = monotonic() + 5
-    postgres = isinstance(path, Store) and path.postgres
-    order = "at" if postgres else "julianday(at)"
-    instant_param = "?" if postgres else "julianday(?)"
-    with read_history(path) as connection:
+    with store.history(5) as connection:
         rows = connection.execute(
-            f"SELECT at,kind,body FROM events WHERE {order} BETWEEN {instant_param} AND {instant_param} "
+            "SELECT at,kind,body FROM events WHERE at BETWEEN %s AND %s "
             "AND kind IN ('measurement','command_intent','commanded_dry_run',"
-            f"'actuator_service','actuator_error','ev_diagnostics','ev_incident') ORDER BY {order},sequence LIMIT 10001",
+            "'actuator_service','actuator_error','ev_diagnostics','ev_incident') ORDER BY at,sequence LIMIT 10001",
             (start.isoformat(), end.isoformat()))
         events = []
         for at, kind, body in rows:
             if monotonic() > deadline:
                 raise TimeoutError("EV incident archive read exceeded five seconds")
-            events.append({"at": recorded_at(at), "kind": kind, "body": json.loads(body)})
+            events.append({"at": at.isoformat(), "kind": kind, "body": json.loads(body)})
         truncated = len(events) > 10000
         note = ("Only actually recorded data is included. Additional go-e states are available only after "
                 "diagnostic collection was installed/configured.")

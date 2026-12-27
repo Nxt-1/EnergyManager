@@ -20,9 +20,18 @@ from aiohttp.test_utils import TestClient, TestServer
 from energymanager import __version__, service as service_module, store as store_module
 from energymanager.execution import freeze_execution
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from energymanager.web import create_web
 from test_first_slice import tiny
+
+
+def seed_previous(store, snapshot):
+    previous = {"id": "synthetic-previous", "format": 6, "request_id": "prior-request"}
+    candidate = dict(previous, id="prior-candidate", candidate_for=previous["id"])
+    store.record(snapshot, candidate, "adoption_candidate")
+    previous["activation"] = {"candidate_id": candidate["id"], "request_id": previous["request_id"]}
+    store.record(snapshot, previous, "accepted")
+    return previous
 
 
 @pytest.mark.parametrize(
@@ -42,10 +51,9 @@ async def test_one_request_budget_controls_admission_and_reporting(tmp_path, mon
     clock = [started]
     monkeypatch.setattr(service_module, "monotonic", lambda: clock[0])
     monkeypatch.setattr(store_module, "monotonic", lambda: clock[0])
-    store = Store(tmp_path / "synthetic-budget.sqlite")
+    store = open_store(tmp_path / "synthetic-budget")
     snapshot = tiny(hours=0.25, planning_budget_seconds=budget)
-    previous = {"id": "synthetic-previous", "format": 6}
-    store.put("accepted", previous)
+    previous = seed_previous(store, snapshot)
     app = Application(store, policy=snapshot.policy, snapshot=snapshot, demo=False)
     request = app.request_plan("synthetic_budget")["planning_activity"]
     request_id = request["request_id"]
@@ -115,7 +123,7 @@ async def test_one_request_budget_controls_admission_and_reporting(tmp_path, mon
     try:
         await asyncio.wait_for(app.planning_loop(), 2)
         assert app.planning_activity["budget_seconds"] == budget
-        events = {event["kind"]: event["body"] for event in store.events()}
+        events = {event["kind"]: event["body"] for event in archived(store).events()}
         assert events["planning_requested"]["request_id"] == request_id
         assert events["planning_requested"]["budget_seconds"] == budget
         if expiry:
@@ -140,10 +148,9 @@ async def test_one_request_budget_controls_admission_and_reporting(tmp_path, mon
 
 
 async def test_superseding_pending_archive_keeps_replacement_and_prior_authority(tmp_path, monkeypatch):
-    store = Store(tmp_path / "synthetic-superseded-archive.sqlite")
+    store = open_store(tmp_path / "synthetic-superseded-archive")
     snapshot = tiny(hours=0.25, planning_budget_seconds=600)
-    previous = {"id": "synthetic-previous", "format": 6}
-    store.put("accepted", previous)
+    previous = seed_previous(store, snapshot)
     app = Application(store, policy=snapshot.policy, snapshot=snapshot)
     loop = asyncio.get_running_loop()
     archiving, finished = asyncio.Event(), asyncio.Event()
@@ -190,7 +197,7 @@ async def test_default_worker_publishes_joint_results(tmp_path, monkeypatch, mod
     from energymanager.ev_progress import EVProgress
 
     if mode in ("unavailable", "stuck"):
-        store = Store(tmp_path / "feedback.sqlite")
+        store = open_store(tmp_path / "feedback")
         progress = EVProgress(store)
         update(progress, 0, 100)
         if mode == "stuck":
@@ -212,7 +219,7 @@ async def test_default_worker_publishes_joint_results(tmp_path, monkeypatch, mod
             intervals=tuple(replace(i, start=i.start + shift, end=i.end + shift) for i in base.intervals),
         )
     else:
-        store = Store(tmp_path / "bosch.sqlite")
+        store = open_store(tmp_path / "bosch")
         snapshot = tiny(
             hours=2,
             house=2 if mode == "bosch_conflict" else 0.4,
@@ -291,7 +298,7 @@ async def test_default_worker_publishes_joint_results(tmp_path, monkeypatch, mod
 
 async def test_manual_http_replaces_work_coalesces_clicks_and_retains_valid_control(tmp_path, monkeypatch):
     snapshot = tiny()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=snapshot)
     app.accepted = {"id": "synthetic-previous"}
     app.ev_valid = app.ess_valid = app.conditional_valid = True
@@ -346,14 +353,14 @@ async def test_manual_http_replaces_work_coalesces_clicks_and_retains_valid_cont
         app.revision += 1
         assert app.request_plan("goal_changed")["requested"]
         assert await asyncio.wait_for(replacement, 2) is None
-        assert len([e for e in store.events() if e["kind"] == "planning_cancelled"]) == 2
+        assert len([e for e in archived(store).events() if e["kind"] == "planning_cancelled"]) == 2
     store.close()
 
 
 async def test_crashed_worker_retains_automatic_recovery(tmp_path, monkeypatch):
     from energymanager.worker import WorkerExited
 
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     calls = []
 
@@ -372,7 +379,7 @@ async def test_crashed_worker_retains_automatic_recovery(tmp_path, monkeypatch):
     app.request_plan("synthetic")
     await asyncio.wait_for(app.planning_loop(), 5)
     assert len(calls) == 2 and calls[0] != calls[1]
-    assert any(e["kind"] == "worker_restarted" for e in store.events())
+    assert any(e["kind"] == "worker_restarted" for e in archived(store).events())
     store.close()
 
 
@@ -413,8 +420,8 @@ async def prior_activation(store, snapshot, checked):
 
 @pytest.mark.parametrize("after_commit", [False, True])
 async def test_late_candidate_archive_keeps_previous_durable_authority(tmp_path, monkeypatch, after_commit):
-    path = tmp_path / "deadline-archive.sqlite"
-    store = Store(path)
+    path = tmp_path / "deadline-archive"
+    store = open_store(path)
     snapshot = week(tiny(hours=0.25))
     at = snapshot.intervals[0].start
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()})
@@ -435,7 +442,10 @@ async def test_late_candidate_archive_keeps_previous_durable_authority(tmp_path,
     def stalled_writer(timeout):
         with original_writer(timeout) as connection:
 
-            def stall_after_insert(operation):
+            execute = connection.execute
+
+            def stall_after_insert(operation, *params):
+                result = execute(operation, *params)
                 if (
                     not after_commit
                     and operation.startswith("INSERT INTO decisions")
@@ -443,8 +453,9 @@ async def test_late_candidate_archive_keeps_previous_durable_authority(tmp_path,
                 ):
                     loop.call_soon_threadsafe(inserted.set)
                     assert release.wait(4)
+                return result
 
-            connection.set_trace_callback(stall_after_insert)
+            connection.execute = stall_after_insert
             yield connection
 
     def record(*args):
@@ -473,7 +484,7 @@ async def test_late_candidate_archive_keeps_previous_durable_authority(tmp_path,
         release.set()
         await asyncio.wait_for(finished.wait(), 4.0)
     store.close()
-    reopened = Store(path)
+    reopened = open_store(path)
     assert reopened.get("accepted")["id"] == previous["id"]
     expired = reopened.decision(candidate_ids[0])
     assert expired["disposition"] == ("adoption_candidate" if after_commit else "expired")
@@ -483,8 +494,8 @@ async def test_late_candidate_archive_keeps_previous_durable_authority(tmp_path,
 
 @pytest.mark.parametrize("commits", [False, True])
 async def test_lost_activation_acknowledgement_can_recover_durable_authority(tmp_path, monkeypatch, commits):
-    path = tmp_path / "activation-ack.sqlite"
-    store = Store(path)
+    path = tmp_path / "activation-ack"
+    store = open_store(path)
     snapshot = week(tiny(hours=0.25))
     at = snapshot.intervals[0].start
     snapshot = freeze_execution(
@@ -508,7 +519,7 @@ async def test_lost_activation_acknowledgement_can_recover_durable_authority(tmp
     monkeypatch.setattr(store, "activate_admission", lost_ack)
     assert await app.record_admission(snapshot, checked, monotonic() + 2.0, None) is commits
     store.close()
-    reopened = Store(path)
+    reopened = open_store(path)
     accepted = reopened.get("accepted")
     assert accepted == (checked if commits else previous)
     staged = reopened.decision(activity[0]["candidate_id"])
@@ -521,7 +532,7 @@ async def test_lost_activation_acknowledgement_can_recover_durable_authority(tmp
 
 
 async def test_superseded_generation_cannot_commit_activation(tmp_path, monkeypatch):
-    store = Store(tmp_path / "superseded-activation.sqlite")
+    store = open_store(tmp_path / "superseded-activation")
     snapshot = week(tiny(hours=0.25))
     at = snapshot.intervals[0].start
     snapshot = freeze_execution(snapshot, None, {"phase": 1, "ready_at": at.isoformat()})
@@ -593,7 +604,7 @@ async def test_cancel_during_spawn_reaps_worker_without_blocking_event_loop(monk
 
 
 async def test_shutdown_cancels_active_spawned_solver(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     app.worker = PlanningWorker(synthetic_calculation)
     started = asyncio.Event()
@@ -616,7 +627,7 @@ async def test_shutdown_during_spawn_drains_repeated_cancellation(tmp_path, monk
     """Both runtime supersession and the application loop can cancel the same launch."""
     import energymanager.worker as module
 
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     worker = PlanningWorker(synthetic_calculation)
     app.worker = worker

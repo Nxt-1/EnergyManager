@@ -5,15 +5,14 @@ from __future__ import annotations
 import json
 import math
 from collections import defaultdict
-from pathlib import Path
 from time import monotonic
 from typing import Any
 
 from .domain import instant
-from .store import Store, read_history
+from .store import Store
 
 
-def average_recordings(path: Path | Store, mode: str, machine: str, program: str,
+def average_recordings(store: Store, mode: str, machine: str, program: str,
                        identities: list[str], *, traces: list[list[tuple[float, float]]] | None = None) -> dict[str, Any]:
     """Average real-time sample holds; completed cycles contribute zero in the tail."""
     changes: dict[float, float] = defaultdict(float)
@@ -21,9 +20,9 @@ def average_recordings(path: Path | Store, mode: str, machine: str, program: str
     durations: list[float] = []
     energies: list[float] = []
     deadline = monotonic() + 10
-    with read_history(path, 10) as connection:
+    with store.history(10) as connection:
         for identity in identities:
-            row = connection.execute("SELECT body FROM appliance_recordings WHERE id=? AND mode=?",
+            row = connection.execute("SELECT body FROM appliance_recordings WHERE id=%s AND mode=%s",
                                      (identity, mode)).fetchone()
             if not row:
                 raise ValueError("A profile contributor is unavailable")
@@ -38,8 +37,8 @@ def average_recordings(path: Path | Store, mode: str, machine: str, program: str
                 raise ValueError("A profile contributor has incomplete coverage")
             origin = instant(recording["started_at"]).timestamp()
             points = connection.execute(
-                "SELECT at,power_w FROM appliance_samples WHERE recording_id=? "
-                "AND at BETWEEN ? AND ? ORDER BY at",
+                "SELECT at,power_w FROM appliance_samples WHERE recording_id=%s "
+                "AND at BETWEEN %s AND %s ORDER BY at",
                 (identity, origin + start - 15, origin + end + 15))
             previous: tuple[float, float | None] | None = None
             trace: list[tuple[float, float]] = []

@@ -7,7 +7,7 @@ import pytest
 
 from energymanager.google_calendar import GoogleCalendarClient
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.web import create_web
 from tools.trip_calendar_preview import SyntheticProviders
 
@@ -16,7 +16,7 @@ from tools.trip_calendar_preview import SyntheticProviders
 async def test_context_never_becomes_ev_requirement_and_public_push_requires_token(tmp_path):
     fake = SyntheticProviders()
     async with TestServer(fake.app()) as provider:
-        store = Store(tmp_path / "synthetic.sqlite")
+        store = open_store(tmp_path / "synthetic")
         app = Application(store)
         app.goals = ()
         app.request_plan = lambda reason, **kwargs: {"requested": False}

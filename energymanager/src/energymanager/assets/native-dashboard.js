@@ -90,6 +90,15 @@ export function generateDashboard(config, manifest, connection) {
         if (!runtime) throw new Error('Open EnergyManager through its managed dashboard strategy');
         const manifest = runtime.manifest;
         if (this.currentHass.user && !this.currentHass.user.is_admin) throw new Error('EnergyManager requires an HA administrator');
+        if (manifest.diagnostic) {
+          const {mountRecovery} = await import('./recovery.js');
+          if (!this.isConnected || generation !== (this.generation || 0)) return;
+          root.innerHTML = `<link rel="stylesheet" href="${runtime.assets}style.css"><link rel="stylesheet" href="${runtime.assets}native-dashboard.css"><main></main>`;
+          this.liveEvents = new AbortController();
+          this.controller = {dispose() {}, updateLive() {}};
+          await mountRecovery(root.querySelector('main'), runtime.request, this.liveEvents.signal);
+          return;
+        }
         const cache = dashboardCache(runtime, this.currentHass);
         if (!cache.markup) {
           const response = await fetch(runtime.assets + 'view.html', {
@@ -223,7 +232,7 @@ export function generateDashboard(config, manifest, connection) {
   };
   return {
     title: config.title || 'EnergyManager',
-    views: [
+    views: manifest.diagnostic ? [view('Database', 'diagnostics', 'mdi:database-alert')] : [
       view('Overview', 'overview', 'mdi:home-lightning-bolt'),
       view('EV', 'ev', 'mdi:car-electric'), view('Appliances', 'profiles', 'mdi:washing-machine'), view('Market', 'market', 'mdi:chart-line'),
       view('Diagnostics', 'diagnostics', 'mdi:database-export'), view('Settings', 'settings', 'mdi:cog')

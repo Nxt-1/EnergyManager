@@ -9,7 +9,7 @@ from energymanager.domain import Goal, Observation
 from energymanager.forecasts import demo_snapshot
 from energymanager.planner import Planner
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from test_first_slice import tiny,week
 
 
@@ -57,7 +57,7 @@ async def test_real_solve_does_not_block_control_and_disconnect_cannot_be_resurr
         policy=replace(short.policy, planning_budget_seconds=4, control_period_seconds=0.02),
         goals=(),
     )
-    store = Store(tmp_path / "events.sqlite")
+    store = open_store(tmp_path / "events")
     app = Application(store, policy=full.policy, snapshot=full)
     actuator = ProtectiveActuator()
     app.actuator = actuator

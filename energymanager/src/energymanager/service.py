@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import sqlite3
 from hashlib import sha256
 import aiohttp
 from dataclasses import replace
@@ -176,6 +175,7 @@ class Application:
         return self.ha if isinstance(self.ha, HomeAssistantAdapter) and self.ha.subscribed else None
 
     async def start(self) -> None:
+        issue = self.store.get("planning_issue") if not self.configuration_error else None
         self.trips.start()
         self.daily_estimates.start()
         if self.hardware:
@@ -202,7 +202,6 @@ class Application:
         self.appliance_profiles.start()
         self.measured_peaks.start()
         if not self.configuration_error:
-            issue = self.store.get("planning_issue")
             if issue and issue.get("notification") == "retrying":
                 self.queue_planning_notice(issue)
             self.notification_task = asyncio.create_task(self.notifications.run(self))
@@ -256,8 +255,6 @@ class Application:
             await self.forecast.close()
         if self.ha:
             await self.ha.__aexit__()
-        if not self.store.postgres:
-            self.store.put("observed", self.observed)
         if self.worker:
             await self.worker.close()
 
@@ -503,8 +500,7 @@ class Application:
         if self.shutdown or not self.ha:
             return
         self.ha.update_inputs(entities, received_at)
-        if self.store.postgres:
-            self.archive_meter_changes(entities, received_at)
+        self.archive_meter_changes(entities, received_at)
         if not self.ha.subscription.ready:
             self.ev_valid = self.ess_valid = self.conditional_valid = False
             self.observation = replace(self.observation, quality="unknown")
@@ -536,7 +532,7 @@ class Application:
                 or (subscription.ready and self.ha_lost_at)):
             try:
                 self.connection_notice(subscription.ready, received_at)
-            except (StorageUnavailable, sqlite3.Error) as exc:
+            except StorageUnavailable as exc:
                 self.error = f"Connection notice could not be saved: {exc}"
 
     def connection_notice(self, restored: bool, at: datetime) -> None:
@@ -789,7 +785,7 @@ class Application:
             failure["decision_id"] = attempt["id"]
             self.store.put("planning_failure", failure)
             self.store.event("planning_failure", failure)
-        except (StorageUnavailable, sqlite3.Error) as exc:
+        except StorageUnavailable as exc:
             self.error = f"Unable to save planning failure evidence ({type(exc).__name__})"
             if disposition in ("rejected", "expired") or result is not None:
                 self.status = "storage_unavailable"

@@ -6,11 +6,10 @@ import asyncio
 import bisect
 import math
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .domain import Observation, instant
-from .store import Store, read_history
+from .store import Store
 
 if TYPE_CHECKING:
     from .bosch import BoschDishwasher
@@ -60,30 +59,24 @@ class MeasuredBackground:
         sample = (observation.at.timestamp(), observation.house_kw * 1000, meter,
                   background * 1000 if background is not None else None, self.meter or "unseparated",
                   "matched successful reads" if background is not None else "meter missing/mismatched")
-        if self.store.postgres:
-            await asyncio.to_thread(self.store.record_background, sample)
-        else:
-            self.store.record_background(sample)
+        await asyncio.to_thread(self.store.record_background, sample)
         self.last_at = observation.at
 
 
-def constant_estimate(path: Path | Store, at: datetime, meter: str | None) -> dict[str, Any]:
+def constant_estimate(store: Store, at: datetime, meter: str | None) -> dict[str, Any]:
     """Use retained measured points from a consistent history read."""
     end = at.timestamp()
     start = end - timedelta(days=7).total_seconds()
-    with read_history(path, 10) as connection:
-        rows = connection.execute("SELECT at,house_w,meter_w,background_w,source FROM background_samples WHERE at>=? AND at<=? ORDER BY at", (start, end)).fetchall()
+    with store.history(10) as connection:
+        rows = connection.execute("SELECT at,house_w,meter_w,background_w,source FROM background_samples WHERE at>=%s AND at<=%s ORDER BY at", (start, end)).fetchall()
         eligible = {time: background for time, _, _, background, source in rows
                     if source == (meter or "unseparated") and background is not None}
-        historical = connection.execute("SELECT at,power_w FROM load_samples WHERE at>=? AND at<=? ORDER BY at", (start, end)).fetchall()
+        historical = connection.execute("SELECT at,power_w FROM load_samples WHERE at>=%s AND at<=%s ORDER BY at", (start, end)).fetchall()
         if meter:
-            postgres = isinstance(path, Store) and path.postgres
-            machine = "r.body::jsonb ->> 'machine'" if postgres else "json_extract(r.body,'$.machine')"
-            entity = "r.body::jsonb ->> 'entity_id'" if postgres else "json_extract(r.body,'$.entity_id')"
             readings = connection.execute(
                 "SELECT DISTINCT s.at,s.power_w,s.error FROM appliance_samples s JOIN appliance_recordings r ON r.id=s.recording_id "
-                f"WHERE r.mode='configured' AND ({machine})='dishwasher' "
-                f"AND ({entity})=? AND s.at>=? AND s.at<=? ORDER BY s.at", (meter, start-15, end+15)).fetchall()
+                "WHERE r.mode='configured' AND (r.body::jsonb ->> 'machine')='dishwasher' "
+                "AND (r.body::jsonb ->> 'entity_id')=%s AND s.at>=%s AND s.at<=%s ORDER BY s.at", (meter, start-15, end+15)).fetchall()
             grouped: dict[float,list[tuple[Any,...]]] = {}
             for row in readings:
                 grouped.setdefault(row[0],[]).append(row)

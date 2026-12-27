@@ -15,7 +15,7 @@ from energymanager.calendar_oauth import AuthorizedCalendar, CalendarOAuth
 from energymanager.domain import instant
 from energymanager.google_calendar import GoogleCalendarClient
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.trip_sync import TripSync
 from energymanager.web import create_web
 from tools.trip_calendar_preview import SyntheticProviders
@@ -51,7 +51,7 @@ async def test_connect_endpoint_switches_writer_and_preserves_saved_context(tmp_
         return web.json_response({"access_token": "synthetic-access", "expires_in": 3600})
 
     provider.router.add_post("/token", token)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store)
     async with TestServer(provider) as endpoint, TestClient(TestServer(create_web(app))) as client:
         owner = app.trips
@@ -86,7 +86,7 @@ async def test_connect_endpoint_switches_writer_and_preserves_saved_context(tmp_
 
 @pytest.mark.asyncio
 async def test_switch_prevents_a_delayed_authorized_write_from_reaching_old_http_endpoint(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     fake = SwitchCalendars()
     old, new = fake.destinations.values()
     now = datetime(2026, 11, 12, 9, tzinfo=UTC)
@@ -126,7 +126,7 @@ async def test_switch_prevents_a_delayed_authorized_write_from_reaching_old_http
 
 @pytest.mark.asyncio
 async def test_switch_publishes_future_trips_and_series_to_new_calendar(tmp_path, monkeypatch):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store)
     app.goals = ()
     app.request_plan = lambda reason, **kwargs: {"requested": False}
@@ -227,7 +227,7 @@ async def test_switch_publishes_future_trips_and_series_to_new_calendar(tmp_path
 
 @pytest.mark.asyncio
 async def test_native_weekly_master_instance_edit_and_delete(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store)
     app.now = lambda: datetime(2026, 11, 12, 9, tzinfo=UTC)
     owner = app.trips
@@ -307,7 +307,7 @@ async def test_oauth_state_pkce_refresh_and_secrets_stay_server_side(tmp_path):
         return web.json_response({"nextSyncToken": "synthetic-empty-complete"})
 
     fake.router.add_get("/empty/calendars/{calendar}/events", empty_calendar)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     async with TestServer(fake) as endpoint, aiohttp.ClientSession() as session:
         empty = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/empty")))
         assert await empty.changes("synthetic") == ([], "synthetic-empty-complete")
@@ -349,7 +349,7 @@ async def test_calendar_reports_export_failure_for_the_attempted_revision_only(t
             return await super().calendar(request)
 
     fake = RejectExport()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store)
     app.now = lambda: datetime(2026, 12, 8, 8, tzinfo=UTC)
     owner = app.trips

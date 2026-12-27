@@ -16,7 +16,8 @@ from energymanager.configuration import configured_application, create_configura
 from energymanager.domain import Goal
 from energymanager.ev_consumption import DAY, Consumption, estimates
 from energymanager.ev_learning import events, replay, vehicle_entities
-from energymanager.store import Store, StorageUnavailable
+from energymanager.store import StorageUnavailable
+from pg_fixture import archived, open_store
 from energymanager.web import create_web
 from test_trip_calendar import SyntheticRoutes, SyntheticHome, drive
 
@@ -210,13 +211,14 @@ def test_split_poll_delayed_end_and_charging_signals():
 
 
 def test_postgres_isolated_learning_write(monkeypatch):
-    from energymanager import postgres
+    from energymanager import store as postgres
     from unittest.mock import Mock
 
-    store = object.__new__(postgres.PostgresStore)
+    store = object.__new__(postgres.Store)
     store._dsn = "synthetic"
+    store._on_disconnect = None
     worker = Mock()
-    monkeypatch.setattr(postgres, "PostgresSession", lambda *args: worker)
+    monkeypatch.setattr(postgres, "PostgresSession", lambda *args, **kwargs: worker)
     worker.execute.side_effect = StorageUnavailable("Synthetic failure")
     with pytest.raises(StorageUnavailable):
         store.save_ev_learning("shadow", {"cursor": 12})
@@ -247,7 +249,7 @@ async def configured(tmp_path):
         data["measurements"].update(ev_soc=FORD + "soc", connected=IDS["connected"], ev_total_kwh=IDS["counter"])
         data["capabilities"]["ev_capacity_kwh"] = 40
         path.write_text(json.dumps(data))
-        store = Store(tmp_path / "synthetic.sqlite")
+        store = open_store(tmp_path / "synthetic")
         app = configured_application(path, store)
         app.now = lambda: NOW
         assert app.ev_learning and app.ev_learning.mapping == MAPPING
@@ -258,13 +260,14 @@ async def configured(tmp_path):
 
 
 def authority(app):
+    archived(app.store)
     return deepcopy((app.revision, app.planning_request_id, app.requested.is_set(), app.planning_activity,
                      app.snapshot, app.goals, app.observation, app.ev_progress.state, app.controller.ev_task,
                      app.ev_valid, app.current_command, app.last_command, app.actuator.enabled,
                      app.trips.data, app.trips.trips.state,
                      [(g.withdrawal(app.policy), g.target(app.snapshot.capabilities, app.policy)) for g in app.goals],
-                     app.store.connection.execute("SELECT * FROM state WHERE key NOT LIKE 'ev_consumption%'").fetchall(),
-                     app.store.connection.execute("SELECT * FROM events").fetchall()))
+                     app.store.connection.execute("SELECT * FROM state WHERE key NOT LIKE 'ev_consumption%' ORDER BY key").fetchall(),
+                     app.store.connection.execute("SELECT * FROM events ORDER BY sequence").fetchall()))
 
 
 async def test_capacity_upgrade_without_new_frames_is_atomic_and_passive(configured, monkeypatch):
@@ -482,7 +485,7 @@ async def test_same_routes_targets_and_control_with_and_without_learning(configu
     await app.trips.refresh_routes()
     assert routes == app.trips.router.calls
     assert before == authority(app)
-    control_store = Store(tmp_path / "without-learning.sqlite")
+    control_store = open_store(tmp_path / "without-learning")
     try:
         control = configured_application(path, control_store)
         control.ev_learning = None

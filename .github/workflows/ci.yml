@@ -109,12 +109,22 @@ jobs:
           mypy energymanager/src/energymanager
           python -m energymanager --version
 
+      - &postgres_tools
+        name: Locate PostgreSQL test binaries
+        run: |
+          if ! command -v pg_config >/dev/null || [[ ! -x "$(pg_config --bindir)/initdb" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql libpq-dev
+          fi
+          echo "$(pg_config --bindir)" >> "$GITHUB_PATH"
+
       - name: Run tests
         run: pytest
 
       - name: Check dashboard JavaScript
         run: |
           node --check energymanager/src/energymanager/assets/diagnostics.js
+          node --check energymanager/src/energymanager/assets/recovery.js
           node --check energymanager/src/energymanager/assets/trip-calendar.js
           node --check energymanager/src/energymanager/assets/app.js
           node --check energymanager/src/energymanager/assets/native-dashboard.js
@@ -158,6 +168,7 @@ jobs:
         uses: actions/checkout@v7
       - *setup_python
       - *install_dependencies
+      - *postgres_tools
       - name: Verify offline application
         working-directory: energymanager
         env:

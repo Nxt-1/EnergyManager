@@ -45,7 +45,7 @@ export function userMessage(value, fallback = 'Something went wrong. Check Diagn
     return `${reason}. Check ${sensor} in Home Assistant.`;
   }
   if (/^(\w*(Error|Exception)|StorageUnavailable|Traceback|HTTP \d{3})\b|^<(!doctype|html)|^['"]\w+['"]$/i.test(text)
-      || /[A-Z]:\\|https?:\/\/|\/(?:config|data|usr|tmp)\/|sqlite3\.|JSON object|invalid JSON/i.test(text)) return fallback;
+      || /[A-Z]:\\|https?:\/\/|\/(?:config|data|usr|tmp)\/|psycopg\.|JSON object|invalid JSON/i.test(text)) return fallback;
   return powerText(text);
 }
 

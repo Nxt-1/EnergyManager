@@ -4,13 +4,13 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from energymanager.domain import json_data
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.web import create_web
 from test_first_slice import tiny
 
 
 async def test_compact_poll_reuses_plan_without_shipping_decision_evidence(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny())
     plan = {"id": "synthetic-1", "revision": 1, "valid": True, "status": "Optimal", "forecast_at": "2026-10-25T00:00Z",
             "intervals": [{"start": "2026-10-25T00:00Z", "end": "2026-10-25T00:05Z"}],

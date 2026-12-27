@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Any
@@ -68,7 +67,7 @@ class DailyEstimates:
             try:
                 result = await asyncio.to_thread(daily_energy, app.store, at, app.policy.timezone,
                                                  age, app.demo, checkpoint)
-            except (TimeoutError, sqlite3.OperationalError, StorageUnavailable) as exc:
+            except (TimeoutError, StorageUnavailable) as exc:
                 result = dict(previous) if previous is not None else {
                     "date": at.astimezone(ZoneInfo(app.policy.timezone)).date().isoformat(),
                     "timezone": app.policy.timezone, "demo": app.demo, "as_of": at.isoformat(),
@@ -144,7 +143,7 @@ class DailyEstimates:
                 await self.capture()
                 await self.power(self.application.now())
                 self.error = None
-            except (OSError, sqlite3.Error, StorageUnavailable, TimeoutError, ValueError, KeyError) as exc:
+            except (OSError, StorageUnavailable, TimeoutError, ValueError, KeyError) as exc:
                 message = f"Daily estimate unavailable: {type(exc).__name__}: {exc}"
                 if message != self.error:
                     self.application.store.event("daily_estimate_error", {"reason": message})

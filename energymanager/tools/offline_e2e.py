@@ -6,6 +6,9 @@ import argparse
 import asyncio
 import json
 import socket
+from zoneinfo import ZoneInfo
+
+import psycopg
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from operator import itemgetter
@@ -14,6 +17,7 @@ from time import monotonic
 from unittest.mock import patch
 
 from dev_workspace import create_run
+from postgres_lab import database, server
 
 import aiohttp
 from aiohttp import web
@@ -89,7 +93,21 @@ async def verify_hardware_switch(application, client, calls, values) -> None:
     assert application.ev_faults.current is None
 
 
-async def run(*, serve: bool = False, preview_fault: str | None = None,
+def copy_archive(store: Store, recovered: Store) -> None:
+    """Copy one consistent synthetic archive while its source app continues to run."""
+    with store.history(30) as source, recovered.connection as target:
+        with source.connect().cursor() as reader, target.connect().cursor() as writer:
+            for table in ("state", "events", "decisions", "forecasts", "accepted_decision", "ev_incidents",
+                          "appliance_recordings", "appliance_samples", "load_samples", "background_samples"):
+                with reader.copy(f"COPY {table} TO STDOUT") as outgoing, writer.copy(f"COPY {table} FROM STDIN") as incoming:
+                    for data in outgoing:
+                        incoming.write(data)
+            for table, field in (("events", "sequence"), ("appliance_recordings", "recording_order")):
+                writer.execute(f"SELECT setval(pg_get_serial_sequence('{table}', '{field}'), "
+                               f"coalesce(max({field}), 1), count(*)>0) FROM {table}")
+
+
+async def run(admin: str, dsn: str, recovery_dsn: str, *, serve: bool = False, preview_fault: str | None = None,
               history_fixture: bool = False, routing_fixture: bool = False,
               ev_fault_fixture: bool = False, planner_failure_fixture: bool = False,
               profiles_fixture: bool = False,
@@ -247,14 +265,6 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
             return web.json_response({"attributes": {"latitude": 50, "longitude": 4}})
         return web.json_response(state_row(request.match_info["key"]))
 
-    async def meter_history(request: web.Request) -> web.Response:
-        assert request.headers.get("Authorization") == "Bearer synthetic-supervisor-credential"
-        entity = request.query["filter_entity_id"]
-        row = state_row(entity)
-        row["state"] = str(float(row["state"]) - (2.5 if "import" in entity else .75))
-        row["last_changed"] = request.match_info["start"]
-        return web.json_response([[row]])
-
     async def weather(request: web.Request) -> web.Response:
         weather_queries.append(dict(request.query))
         beginning = issued.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -325,7 +335,6 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         [
             web.get("/core/websocket", websocket),
             web.get("/core/api/states/{key}", state),
-            web.get("/core/api/history/period/{start}", meter_history),
             web.get("/core/api/states", states),
             web.get("/core/api/services", services),
             web.get("/weather", weather),
@@ -357,7 +366,18 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
             config["maps"] = {"api_key": "synthetic-routing-key"}
         path = stem.with_suffix(".json")
         path.write_text(json.dumps(config), encoding="utf-8")
-        store = Store(stem.with_suffix(".sqlite"))
+        store = Store(dsn, run_directory)
+        # Recorder owns the midnight P1 evidence. The application login can only read it.
+        midnight = issued.astimezone(ZoneInfo(config["policy"]["timezone"])).replace(
+            hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with psycopg.connect(admin, dbname=store.connection.connect().info.dbname) as recorder:
+            for key, direction, value in [(1, "import", 10023), (2, "export", 513)]:
+                entity = f"sensor.grid_{direction}_kwh"
+                recorder.execute("INSERT INTO ha_recorder.states_meta VALUES (%s,%s)", (entity, key))
+                recorder.execute("INSERT INTO ha_recorder.state_attributes VALUES (%s,%s)",
+                                 (key, json.dumps({"unit_of_measurement": "kWh"})))
+                recorder.execute("INSERT INTO ha_recorder.states VALUES (%s,%s,%s,%s,%s,%s)",
+                                 (midnight, midnight, key, str(value), key, key))
         # Explicit deterministic one-hour measurement coverage for the constant model.
         for index in range(13):
             store.record_load(LoadSample(issued-timedelta(minutes=5*(12-index)),400))
@@ -370,7 +390,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
         def local_calendar(oauth):
             return GoogleCalendarClient(oauth.session, "synthetic", str(endpoint.make_url("/calendar/v3")))
 
-        with patch("energymanager.routing.ROUTES_URL", str(endpoint.make_url("/synthetic-google-routes"))), patch(
+        with patch.object(Store, "enable_market"), patch("energymanager.routing.ROUTES_URL", str(endpoint.make_url("/synthetic-google-routes"))), patch(
             "aiohttp.ClientSession", local_session
         ), patch("energymanager.trip_calendar.AuthorizedCalendar", local_calendar), patch.dict("os.environ", {
             "SUPERVISOR_TOKEN": "synthetic-supervisor-credential"
@@ -470,7 +490,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 # A full routed solve can outlive the recent-event display window.
                 cancelled = store.connection.execute(
                     "SELECT 1 FROM events WHERE kind='planning_cancelled' "
-                    "AND json_extract(body,'$.request_id')=? LIMIT 1", (cancelled_request,)).fetchone()
+                    "AND body::jsonb->>'request_id'=%s LIMIT 1", (cancelled_request,)).fetchone()
                 assert cancelled is not None
                 if routing_fixture:
                     matches = current["trip_calendar"]["matches"]
@@ -521,9 +541,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 check_execution_context(frozen, frozen, accepted)
                 assert "adoption_snapshot" not in accepted and "publication_repair" not in accepted
                 # Reconcile a cloned synthetic archive without starting an input, solver or actuator task.
-                recovery_store = Store(stem.with_name(stem.name + "-recovery").with_suffix(".sqlite"))
+                recovery_store = Store(recovery_dsn, run_directory / "recovery")
                 try:
-                    store.connection.backup(recovery_store.connection)
+                    await asyncio.to_thread(copy_archive, store, recovery_store)
                     recovery_store.put("hardware_control_enabled", True)
                     recovered = configured_application(path, recovery_store, addon=True, weather_url=str(endpoint.make_url("/weather")))
                     recovered.hardware = HardwareControl(recovered, ConfigurationFile(path, addon=True, mode="configured"))
@@ -580,7 +600,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         "built-in Open-Meteo pipeline with four original planes and correction tables",
                         "persisted measured household baseline; no prepared forecast endpoint",
                         "separate P1 powers, kW quarter demand and go-e selector readback",
-                        "daily import/export use synthetic cumulative P1 counters and midnight HA history",
+                        "daily import/export use synthetic cumulative P1 counters and midnight Recorder history",
                         "the initial state has three-hour-old HA metadata; current push deltas drive updates",
                         "go-e numeric states, advancing seconds heartbeat and current/force/phase readbacks on fake HA",
                         "configured optional vehicle status and bounded attributes from fake HA; vehicle measurement age remains unknown",
@@ -648,7 +668,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         profiles.configure_bosch({"revision": profiles.settings["revision"], "entities": bosch_entities})
                         with store.connection:
                             for index in range(13):
-                                store.connection.execute("INSERT INTO background_samples VALUES (?,?,?,?,?,?)",(
+                                store.connection.execute("INSERT INTO background_samples VALUES (%s,%s,%s,%s,%s,%s)",(
                                     (issued-timedelta(minutes=5*(12-index))).timestamp(),400,0,400,
                                     "sensor.synthetic_dishwasher","SYNTHETIC matched idle measurements"))
                         profiles._persist_settings({**profiles.settings, "bosch_programs": {
@@ -674,7 +694,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                                     "entities": {"sensor.ev_kw": {"state": "0", "unit": "kW"},
                                                  "select.force": {"state": "2"}}}
                             with store.connection:
-                                store.connection.execute("INSERT INTO events(at,kind,body) VALUES (?,'ev_diagnostics',?)",
+                                store.connection.execute("INSERT INTO events(at,kind,body) VALUES (%s,'ev_diagnostics',%s)",
                                                          (at.isoformat(), json.dumps(body)))
                         application.ev_faults.capture(incident_command, application.observation,
                                                       detected - timedelta(seconds=90))
@@ -703,6 +723,7 @@ if __name__ == "__main__":
                         help="Enable local-only SYNTHETIC vehicle feedback preview controls")
     parser.add_argument("--input-fault", choices=("quarter", "stale", "unavailable", "read_failure", "charger", "progress"),
                         help="Inject old metadata, unavailability or HA read failure after local verification")
+    parser.add_argument("--container-postgres", action="store_true", help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     if arguments.feedback_fixture and not arguments.serve:
         parser.error("--feedback-fixture requires --serve")
@@ -714,7 +735,8 @@ if __name__ == "__main__":
         parser.error("--ev-fault-fixture requires --serve")
     if arguments.planner_failure_fixture and not arguments.serve:
         parser.error("--planner-failure-fixture requires --serve")
-    asyncio.run(run(serve=arguments.serve, preview_fault=arguments.input_fault,
+    with server(container=arguments.container_postgres) as admin, database(admin) as dsn, database(admin) as recovery:
+        asyncio.run(run(admin, dsn, recovery, serve=arguments.serve, preview_fault=arguments.input_fault,
                     history_fixture=arguments.history_fixture,
                     routing_fixture=arguments.routing_fixture,
                     ev_fault_fixture=arguments.ev_fault_fixture,

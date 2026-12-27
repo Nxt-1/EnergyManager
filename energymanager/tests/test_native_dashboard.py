@@ -12,14 +12,14 @@ from energymanager.control import GuardedActuator
 from energymanager.dashboard import dashboard_manifest
 from energymanager.goe import GoEReadings
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.web import create_web
 from test_first_slice import tiny
 
 
 def test_manifest_uses_active_entities_and_never_exposes_credentials(tmp_path):
     snapshot = tiny()
-    application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=snapshot)
+    application = Application(open_store(tmp_path / "synthetic"), snapshot=snapshot)
     application.ha = SimpleNamespace(entities={"ev_soc": "sensor.synthetic_car"}, token="PRIVATE")
     assert dashboard_manifest(application)["entities"] == {}  # Never mix HA with demo inputs.
     application.demo = False
@@ -32,7 +32,7 @@ def test_manifest_uses_active_entities_and_never_exposes_credentials(tmp_path):
 
 def test_manifest_exposes_only_configured_ev_history_sources_without_control_or_private_settings(tmp_path):
     snapshot = tiny()
-    application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=snapshot)
+    application = Application(open_store(tmp_path / "synthetic"), snapshot=snapshot)
     application.ha = SimpleNamespace(entities={"ev_kw": "sensor.synthetic_power"}, token="PRIVATE")
     actuators = {"force": "select.synthetic_force", "phase": "select.synthetic_phase",
                  "current": "number.synthetic_current", "ess_setpoint": "number.private_ess"}
@@ -55,7 +55,7 @@ def test_manifest_exposes_only_configured_ev_history_sources_without_control_or_
 
 
 async def test_versioned_native_bundle_is_complete_and_rejects_stale_versions(tmp_path):
-    application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=tiny())
+    application = Application(open_store(tmp_path / "synthetic"), snapshot=tiny())
     async with TestClient(TestServer(create_web(application))) as client:
         response = await client.get("/api/dashboard")
         assert response.headers["Cache-Control"] == "no-store"
@@ -75,7 +75,7 @@ async def test_versioned_native_bundle_is_complete_and_rejects_stale_versions(tm
 
 
 async def test_dashboard_compression_preserves_compact_state_history_and_versioned_assets(tmp_path, monkeypatch):
-    application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=tiny())
+    application = Application(open_store(tmp_path / "synthetic"), snapshot=tiny())
     monkeypatch.setattr(application, "start", AsyncMock())
     plan = dict(id="synthetic", intervals=[{"house_kw": 1.0}] * 200)
     monkeypatch.setattr(application, "state", lambda: dict(accepted=plan, observed=[]))
@@ -117,7 +117,7 @@ def test_manifest_phase_selector_uses_actuator_mapping_and_is_hidden_in_demo(tmp
     from energymanager.control import FakeActuator, GuardedActuator
 
     snapshot = tiny()
-    application = Application(Store(tmp_path / "synthetic.sqlite"), snapshot=snapshot)
+    application = Application(open_store(tmp_path / "synthetic"), snapshot=snapshot)
     application.ha = SimpleNamespace(entities={"ev_phases": "sensor.phase_measurement"})
     application.actuator = GuardedActuator(SimpleNamespace(), {"phase": "select.synthetic_phase"},
                                            snapshot.capabilities)
@@ -131,7 +131,7 @@ def test_manifest_phase_selector_uses_actuator_mapping_and_is_hidden_in_demo(tmp
 
 def test_history_groups_follow_the_configured_house_measurement_source(tmp_path):
     from energymanager.measurements import MeasurementOptions
-    app = Application(Store(tmp_path / "sources.sqlite"), snapshot=tiny(), demo=False)
+    app = Application(open_store(tmp_path / "sources"), snapshot=tiny(), demo=False)
     keys = ("house_kw", "ev_kw", "pv_ac_kw", "ess_kw", "grid_import_kw", "grid_export_kw")
     entities = {key: "sensor.synthetic_" + key for key in keys}
     expected = {

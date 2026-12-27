@@ -1,4 +1,4 @@
-"""Synthetic washer traces, fake clock and isolated SQLite. No device or HA access."""
+"""Synthetic washer traces, fake clock and isolated PostgreSQL. No device or HA access."""
 
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -7,7 +7,7 @@ import pytest
 
 from energymanager.appliance_profiles import ApplianceProfiles
 from energymanager.notifications import Notifications, NotificationTarget
-from energymanager.store import Store
+from pg_fixture import open_store
 from test_first_slice import tiny
 from test_planning_attention import FakePhone
 
@@ -19,7 +19,7 @@ SPIN = 2400
 
 @pytest.fixture
 def recorder(tmp_path):
-    store = Store(tmp_path / "synthetic-washer.sqlite")
+    store = open_store(tmp_path / "synthetic-washer")
     profiles = ApplianceProfiles(SimpleNamespace(store=store, demo=False, ha=object(), now=lambda: START))
     profiles.configure(dict(revision=1, machine="washing_machine", entity_id="sensor.synthetic_washer",
                             start_threshold_w=10, idle_timeout_minutes=1))

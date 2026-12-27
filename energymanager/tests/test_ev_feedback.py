@@ -11,7 +11,7 @@ from energymanager.domain import Goal
 from energymanager.ev_progress import EVProgress, progress_warning
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from test_ev_progress import AT, C, P, meter, sample, update
 from test_first_slice import tiny
 
@@ -27,7 +27,7 @@ def missing(progress, seconds, total):
 
 @pytest.mark.parametrize("crossing", [10, 1800, 7200])
 def test_three_points_then_fifteen_minutes_survives_pauses_polls_and_restart(tmp_path, crossing):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     o = update(progress, crossing, 101.56)
@@ -36,7 +36,7 @@ def test_three_points_then_fifteen_minutes_survives_pauses_polls_and_restart(tmp
     for t in (crossing + 100, crossing + 899):
         assert not update(progress, t, 101.56).ev_progress["feedback_incident"]
     store.close()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     warned = update(progress, crossing + 900, 101.56)
     assert warned.ev_state_known and warned.ev_progress["usable"] and warned.ev_progress["uncertain"]
@@ -53,7 +53,7 @@ def test_three_points_then_fifteen_minutes_survives_pauses_polls_and_restart(tmp
 
 @pytest.mark.parametrize("soc,total", [(22.932, 100), (22.932, 100.52), (46.332, 110)])
 def test_parked_small_topup_and_near_full_saturation_are_not_stuck_feedback(tmp_path, soc, total):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100, soc=soc)
     for t in (60, 960, 7200):
@@ -64,7 +64,7 @@ def test_parked_small_topup_and_near_full_saturation_are_not_stuck_feedback(tmp_
 
 @pytest.mark.parametrize("recovered_soc", [7.956, 30.0])
 def test_changed_report_corrects_any_disagreement_and_resets_grace_without_convergence(tmp_path, recovered_soc):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 10, 101.56)
@@ -79,7 +79,7 @@ def test_changed_report_corrects_any_disagreement_and_resets_grace_without_conve
 
 
 def test_counter_gaps_resets_and_source_changes_never_manufacture_threshold_energy(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 101)
@@ -94,7 +94,7 @@ def test_counter_gaps_resets_and_source_changes_never_manufacture_threshold_ener
 
 
 def test_return_cannot_reset_delivery_grace_or_clear_a_stuck_soc_warning(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     threshold = update(progress, 10, 101.56).ev_progress["feedback_threshold_at"]
@@ -112,7 +112,7 @@ def test_return_cannot_reset_delivery_grace_or_clear_a_stuck_soc_warning(tmp_pat
 
 
 def test_unavailable_vehicle_on_return_still_requires_feedback_recovery(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 100, connected=False)
@@ -130,7 +130,7 @@ def test_unavailable_vehicle_on_return_still_requires_feedback_recovery(tmp_path
 
 @pytest.mark.parametrize("restart", [False, True])
 def test_same_value_after_outage_never_suspends_or_reanchors_measured_charging(tmp_path, restart):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     initial = .43 * C.ev_capacity_kwh
     update(progress, 0, 100, soc=initial)
@@ -142,7 +142,7 @@ def test_same_value_after_outage_never_suspends_or_reanchors_measured_charging(t
     assert during.ev_kwh == pytest.approx(initial + .09)
     if restart:
         store.close()
-        store = Store(tmp_path / "synthetic.sqlite")
+        store = open_store(tmp_path / "synthetic")
         progress = EVProgress(store)
     back = update(progress, 10, 100.2, soc=initial)
     assert back.ev_state_known and back.ev_kwh == pytest.approx(initial + .18)
@@ -154,7 +154,7 @@ def test_same_value_after_outage_never_suspends_or_reanchors_measured_charging(t
 
 
 def test_stale_first_report_cannot_establish_stock_and_pre_trip_change_cannot_restore_it(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     assert not update(progress, 0, 100, vehicle_at=AT - timedelta(hours=1)).ev_state_known
     assert update(progress, 5, 100).ev_state_known
@@ -165,7 +165,7 @@ def test_stale_first_report_cannot_establish_stock_and_pre_trip_change_cannot_re
 
 
 def test_stuck_warning_is_independent_of_meter_reset_and_missing_reports(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 101.56)
@@ -178,7 +178,7 @@ def test_stuck_warning_is_independent_of_meter_reset_and_missing_reports(tmp_pat
 
 
 def test_no_vehicle_baseline_until_first_report_without_crediting_prior_energy(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     for t in (0, 60):
         unknown = missing(progress, t, 100 + t / 60)
@@ -191,11 +191,11 @@ def test_no_vehicle_baseline_until_first_report_without_crediting_prior_energy(t
 
 
 def test_upgrade_discards_override_and_pending_notices_but_keeps_automatic_ledger(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     missing(progress, 5, 100.1)
-    old = store.get("ev_feedback")
+    old = archived(store).get("ev_feedback")
     old.update(manual={"enabled": True, "reference_kwh": 2}, automatic_reference_suspended=True,
                refresh={"id": "obsolete"}, counter={"source": "sensor.synthetic_eto", "kwh": 100.1})
     old["notices"] = {"ev-manual-refresh:obsolete": {"message": "Enter Manual SoC"}}
@@ -211,7 +211,7 @@ def test_upgrade_discards_override_and_pending_notices_but_keeps_automatic_ledge
 
 
 async def test_feedback_alert_recovery_notifications_are_durable_and_deduplicated(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 101.56)
@@ -220,7 +220,7 @@ async def test_feedback_alert_recovery_notifications_are_durable_and_deduplicate
     class FakePhone:
         async def service(self, domain, service, data):
             calls.append((domain, service, data))
-    app = Application(store, snapshot=tiny(), demo=False)
+    app = Application(archived(store), snapshot=tiny(), demo=False)
     app.notifications = Notifications(store, FakePhone(), NotificationTarget("notify.synthetic_phone", "action"))
     await app.notifications.send_pending(app)
     await app.notifications.send_pending(app)
@@ -242,7 +242,7 @@ async def test_feedback_alert_recovery_notifications_are_durable_and_deduplicate
 async def test_retired_manual_route_cannot_change_vehicle_stock(tmp_path, monkeypatch):
     from aiohttp.test_utils import TestClient, TestServer
     from energymanager.web import create_web
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     s = replace(tiny(), observation=sample())
     ha = SimpleNamespace(entities={"ev_total_kwh":"sensor.synthetic_eto"},
                          inputs=SimpleNamespace(readings={"ev_total_kwh":meter(0, 100)}, view=lambda *_: {}))

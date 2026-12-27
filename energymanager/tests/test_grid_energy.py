@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import json
+import psycopg
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
@@ -13,7 +15,7 @@ from energymanager.daily_estimates import DailyEstimates
 from energymanager.energy import end_of_day_energy
 from energymanager.service import Application
 from energymanager.settings import SETTING_FIELDS
-from energymanager.store import Store
+from pg_fixture import archived, measurement, open_store
 from test_energy_prediction import prediction_fixture
 from test_first_slice import tiny
 
@@ -24,7 +26,7 @@ def meter_row(entity, value, at, unit="kWh"):
 
 
 @pytest.fixture
-async def meter_app(tmp_path):
+async def meter_app(tmp_path, postgres, monkeypatch):
     now = datetime(2026, 10, 31, 12, tzinfo=UTC)
     data = {"now": now, "import": 10025.5, "export": 513750,
             "start_import": 10023.0, "start_export": 513000,
@@ -36,24 +38,30 @@ async def meter_app(tmp_path):
         data["reads"].append(direction)
         return web.json_response(meter_row("sensor." + direction, data[direction],
                                            data["now"], data["units"][direction]))
-    async def history(request):
-        assert request.query["filter_entity_id"] in ("sensor.import", "sensor.export")
-        assert request.query["significant_changes_only"] == "0"
-        at = datetime.fromisoformat(request.match_info["start"])
-        assert at.hour == 23 and at.day == 30
-        assert datetime.fromisoformat(request.query["end_time"]) - at == timedelta(seconds=1)
-        direction = request.query["filter_entity_id"].split(".")[-1]
-        data["history"].append(direction)
-        if data["missing_history"]:
-            return web.json_response([])
-        value = "unavailable" if data["invalid_history"] else data["start_" + direction]
-        if data["late_history"]:
-            at += timedelta(microseconds=1)
-        return web.json_response([[meter_row("sensor." + direction, value, at, data["units"][direction])]])
     fake = web.Application()
     fake.router.add_get("/api/states/{entity}", state)
-    fake.router.add_get("/api/history/period/{start}", history)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
+    dbname = store.connection.connect().info.dbname
+    read = store.recorder_state_at
+
+    def history(entity, at):
+        direction = entity.split(".")[-1]
+        data["history"].append(direction)
+        stamp = data.get("fixture_midnight", midnight)
+        if data["late_history"]:
+            stamp += timedelta(microseconds=1)
+        if not data["missing_history"]:
+            value = "unavailable" if data["invalid_history"] else data["start_" + direction]
+            attrs = json.dumps({"unit_of_measurement": data["units"][direction]})
+            key = len(data["history"])
+            with psycopg.connect(postgres, dbname=dbname) as recorder:
+                recorder.execute("INSERT INTO ha_recorder.states_meta VALUES (%s,%s)", (entity, key))
+                recorder.execute("INSERT INTO ha_recorder.state_attributes VALUES (%s,%s)", (key, attrs))
+                recorder.execute("INSERT INTO ha_recorder.states VALUES (%s,%s,%s,%s,%s,%s)",
+                                 (stamp.timestamp(), stamp.timestamp(), key, str(value), key, key))
+        return read(entity, at)
+
+    monkeypatch.setattr(store, "recorder_state_at", history)
     async with TestServer(fake) as server:
         ha = HomeAssistantAdapter(str(server.make_url("/api")),
               {"grid_import_kwh": "sensor.import", "grid_export_kwh": "sensor.export"})
@@ -65,6 +73,7 @@ async def meter_app(tmp_path):
 
 
 async def refresh(app):
+    archived(app.store)
     app.daily_estimates.grid.read_at = 0
     app.daily_estimates.read_at = 0
     return await app.daily_estimates.recorded(app.now())
@@ -80,9 +89,9 @@ async def test_counters_work_without_any_power_archive_and_survive_restart_and_o
     assert first["channels"]["import"]["baseline_at"] == midnight.isoformat()
     assert first["partial"]
     assert sorted(data["history"]) == ["export", "import"]
-    path = app.store.path
+    path = app.store.directory
     app.store.close()
-    app.store = Store(path)
+    app.store = open_store(path)
     app.daily_estimates = DailyEstimates(app)
     try:
         data.update(missing_history=True, now=data["now"] + timedelta(hours=2), **{"import": 10028.0})
@@ -98,7 +107,7 @@ async def test_counters_work_without_any_power_archive_and_survive_restart_and_o
 async def test_no_midnight_evidence_never_substitutes_first_read_or_power_integral(meter_app, problem):
     app, data, _ = meter_app
     data[problem] = True
-    app.store.event("measurement", replace(tiny().observation, at=app.now() - timedelta(seconds=5),
+    measurement(app.store, replace(tiny().observation, at=app.now() - timedelta(seconds=5),
                                           house_kw=100))
     result = await refresh(app)
     assert result["kwh"]["import"] is None and result["kwh"]["export"] is None
@@ -152,12 +161,8 @@ async def test_midnight_rollover_uses_new_local_baselines(meter_app, monkeypatch
     app, data, _ = meter_app
     await refresh(app)
     data["now"] = datetime(2026, 11, 1, 0, 30, tzinfo=UTC)
-    async def new_midnight(entity, start, end):
-        assert start == datetime(2026, 10, 31, 23, tzinfo=UTC)
-        assert end - start == timedelta(seconds=1)
-        direction = entity.split(".")[-1]
-        return [[meter_row(entity, data[direction], start, data["units"][direction])]]
-    monkeypatch.setattr(app.ha, "entity_history", new_midnight)
+    data.update(fixture_midnight=datetime(2026, 10, 31, 23, tzinfo=UTC),
+                start_import=data["import"], start_export=data["export"])
     result = await refresh(app)
     assert result["date"] == "2026-11-01"
     assert result["kwh"]["import"] == result["kwh"]["export"] == 0
@@ -168,11 +173,8 @@ async def test_midnight_rollover_uses_new_local_baselines(meter_app, monkeypatch
 async def test_dst_midnight_is_installation_local(meter_app, monkeypatch, day, expected):
     app, data, _ = meter_app
     data["now"] = datetime.fromisoformat(day + "T12:00:00+00:00")
-    async def initial(entity, start, end):
-        assert start.isoformat() == expected
-        direction = entity.split(".")[-1]
-        return [[meter_row(entity, data[direction], start, data["units"][direction])]]
-    monkeypatch.setattr(app.ha, "entity_history", initial)
+    data.update(fixture_midnight=datetime.fromisoformat(expected),
+                start_import=data["import"], start_export=data["export"])
     assert (await refresh(app))["kwh"]["import"] == 0
 
 
@@ -216,7 +218,7 @@ async def test_counter_requests_coalesce_and_http_failure_does_not_fabricate_zer
 
 
 def test_old_integrated_fallback_prediction_is_not_reused_as_meter_evidence(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny(), demo=False)
     now = datetime(2026, 10, 31, 12, tzinfo=UTC)
     key = app.daily_estimates.key(now)
@@ -244,7 +246,7 @@ async def test_failed_refresh_keeps_dated_power_only_and_recovery_counts_once(me
     app, data, midnight = meter_app
     data["now"] = midnight + timedelta(seconds=60)
     for second in range(0, 131, 10):
-        app.store.event("measurement", replace(tiny().observation, at=midnight + timedelta(seconds=second)))
+        measurement(app.store, replace(tiny().observation, at=midnight + timedelta(seconds=second)))
     first = await refresh(app)
     assert not first["channels"]["house"]["partial"]
     assert first["kwh"]["house"] == pytest.approx(.4 * 60 / 3600)
@@ -279,7 +281,8 @@ async def test_failed_refresh_keeps_dated_power_only_and_recovery_counts_once(me
 @pytest.mark.parametrize("change", ["midnight", "timezone", "demo", "max_age", "rewind"])
 async def test_failed_refresh_never_reuses_incompatible_power_totals(meter_app, monkeypatch, change):
     app, data, _ = meter_app
-    app.store.event("measurement", replace(tiny().observation, at=data["now"] - timedelta(seconds=20)))
+    measurement(app.store, replace(tiny().observation, at=data["now"] - timedelta(seconds=20)))
+    archived(app.store)
     assert (await app.daily_estimates.power(data["now"]))["kwh"]["house"] > 0
     if change == "midnight":
         data["now"] += timedelta(days=1)

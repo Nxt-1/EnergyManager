@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from .domain import instant
@@ -132,7 +131,7 @@ class StepBucket:
         return points
 
 
-def graph_history(path: Path | Store, start: datetime, end: datetime, now: datetime, points: int,
+def graph_history(store: Store, start: datetime, end: datetime, now: datetime, points: int,
                   max_age_seconds: float, ev_capacity: float, ess_capacity: float,
                   demo: bool) -> dict[str, Any]:
     start, end, now = instant(start), instant(end), instant(now)
@@ -158,7 +157,7 @@ def graph_history(path: Path | Store, start: datetime, end: datetime, now: datet
     previous: datetime | None = None
     empty: dict[str, float | None] = dict.fromkeys(SERIES)
     if stop >= start:
-        for sample in measurements(path, start - timedelta(seconds=max_age_seconds), stop,
+        for sample in measurements(store, start - timedelta(seconds=max_age_seconds), stop,
                                    timeout_seconds=5):
             at = instant(sample["at"])
             if previous is not None and (at - previous).total_seconds() > max_age_seconds:
@@ -188,6 +187,6 @@ def graph_history(path: Path | Store, start: datetime, end: datetime, now: datet
     return {"start": start.isoformat(), "end": end.isoformat(), "as_of": now.isoformat(),
             "bucket_seconds": width, "sample_count": count, "capacity_fallback": capacity_fallback,
             "source_changes": source_changes,
-            "ess_history": {} if demo else ess_history(path, start, stop, max_age_seconds),
+            "ess_history": {} if demo else ess_history(store, start, stop, max_age_seconds),
             "series": {name: [point for _, bucket in sorted(groups.items()) for point in bucket.points()]
                        for name, groups in buckets.items()}}

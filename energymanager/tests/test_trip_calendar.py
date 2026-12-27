@@ -15,7 +15,7 @@ from energymanager.domain import Goal
 from energymanager.trip_places import TripPlaces
 from energymanager.routing import RouteLeg, RoutingUnavailable
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.trip_recurrence import google_rule, occurrences, parse_google_rule
 
 
@@ -40,7 +40,7 @@ class SyntheticRoutes:
 
 @pytest.fixture
 def app(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     application = Application(store)
     application.now = lambda: datetime(2026, 11, 12, 9, tzinfo=UTC)
     application.ha = SyntheticHome()

@@ -45,8 +45,7 @@ async def test_manual_start_only_frozen_mean_and_no_request(recorder):  # noqa: 
     background.bosch = recorder.bosch
     measured = replace(app.observation, house_kw=.46)
     await background.record(measured)
-    from energymanager.store import read_history
-    with read_history(app.store, 10) as db:
+    with app.store.history(10) as db:
         row = db.execute("SELECT house_w, background_w FROM background_samples").fetchone()
         assert tuple(row) == pytest.approx((460., 400.))
     snap = app.build_snapshot()

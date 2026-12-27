@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import sqlite3
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -95,6 +94,8 @@ class HardwareControl:
 
     def readiness_reason(self) -> str | None:
         app = self.application
+        if app.shutdown:
+            return "EnergyManager is stopping"
         if app.demo:
             return "Demo mode: select configured mode in the HA app"
         try:
@@ -165,7 +166,7 @@ class HardwareControl:
             persistence_error = None
             try:
                 app.store.put("hardware_control_enabled", False)
-            except (OSError, sqlite3.Error, StorageUnavailable) as exc:
+            except (OSError, StorageUnavailable) as exc:
                 persistence_error = exc
             async with self.lock:
                 try:
@@ -203,6 +204,6 @@ class HardwareControl:
                     and self.readiness_reason() is None):
                 try:
                     await self.set_requested(True)
-                except (ValueError, RuntimeError, OSError, sqlite3.Error) as exc:
+                except (ValueError, RuntimeError, OSError) as exc:
                     self.error = str(exc)
             await asyncio.sleep(5)

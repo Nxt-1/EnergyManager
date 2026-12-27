@@ -21,11 +21,11 @@ LOG = logging.getLogger(__name__)
 # Compare the last observation, not every past value. A -> B -> A is three revisions.
 INSERT = """
 INSERT INTO market_revisions(dataset, starts, area, minutes, batch, payload)
-SELECT ?, incoming.starts, incoming.area, incoming.minutes, ?, incoming.payload
-  FROM jsonb_to_recordset(?::jsonb) AS incoming(starts timestamptz, area text, minutes int, payload jsonb)
+SELECT %s, incoming.starts, incoming.area, incoming.minutes, %s, incoming.payload
+  FROM jsonb_to_recordset(%s::jsonb) AS incoming(starts timestamptz, area text, minutes int, payload jsonb)
   LEFT JOIN LATERAL (
       SELECT payload FROM market_revisions
-       WHERE dataset=? AND starts=incoming.starts AND area=incoming.area
+       WHERE dataset=%s AND starts=incoming.starts AND area=incoming.area
        ORDER BY batch DESC LIMIT 1
   ) previous ON true
  WHERE previous.payload IS DISTINCT FROM incoming.payload
@@ -47,14 +47,14 @@ def save(db: PostgresSession, stream: str, day: date, capture: str,
         db.execute("SELECT pg_advisory_xact_lock(19940908, 2)")
         batch = db.execute(
             "INSERT INTO market_batches(stream,dataset,delivery_day,capture,retrieved_at,missing,anomalies) "
-            "VALUES (?,?,?,?,?,?,?) RETURNING id",
+            "VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
             (stream, result.source, day, capture, retrieved, result.missing, result.anomalies)
         ).fetchone()[0]
         changed = db.execute(INSERT, (result.source, batch, json.dumps(result.rows, allow_nan=False),
                                       result.source)).rowcount
         if capture != "current":
-            db.execute("UPDATE market_days SET checked_on=?, missing=?, anomalies=? "
-                       "WHERE stream=? AND delivery_day=?",
+            db.execute("UPDATE market_days SET checked_on=%s, missing=%s, anomalies=%s "
+                       "WHERE stream=%s AND delivery_day=%s",
                        (retrieved.astimezone(elia.BRUSSELS).date(), result.missing, result.anomalies, stream, day))
     # Do not backdate an observation to the start of a slow write.
     db.execute("UPDATE market_batches SET available_at=clock_timestamp() WHERE available_at IS NULL")
@@ -64,17 +64,17 @@ def save(db: PostgresSession, stream: str, day: date, capture: str,
 def schedule(db: PostgresSession, today: date) -> None:
     for stream, first in elia.HISTORY.items():
         db.execute("INSERT INTO market_days(stream,delivery_day) "
-                   "SELECT ?, ?::date - n FROM generate_series(1, ?::int) n ON CONFLICT DO NOTHING",
+                   "SELECT %s, %s::date - n FROM generate_series(1, %s::int) n ON CONFLICT DO NOTHING",
                    (stream, today, (today - first).days))
 
 
 def next_day(db: PostgresSession, stream: str, today: date,
              deferred: Collection[date] = ()) -> tuple[date, str] | None:
     row = db.execute(
-        "SELECT delivery_day, checked_on FROM market_days WHERE stream=? AND delivery_day < ? "
-        "AND delivery_day <> ALL(?::date[]) "
-        "AND (checked_on IS NULL OR (checked_on < ? AND (delivery_day >= ? OR missing > 0 OR anomalies > 0))) "
-        "ORDER BY (delivery_day >= ?) DESC, (checked_on IS NULL) DESC, delivery_day DESC LIMIT 1",
+        "SELECT delivery_day, checked_on FROM market_days WHERE stream=%s AND delivery_day < %s "
+        "AND delivery_day <> ALL(%s::date[]) "
+        "AND (checked_on IS NULL OR (checked_on < %s AND (delivery_day >= %s OR missing > 0 OR anomalies > 0))) "
+        "ORDER BY (delivery_day >= %s) DESC, (checked_on IS NULL) DESC, delivery_day DESC LIMIT 1",
         (stream, today, list(deferred), today, today - 7 * elia.DAY, today - 7 * elia.DAY)
     ).fetchone()
     return (row[0], "reconcile" if row[1] else "backfill") if row else None
@@ -83,13 +83,13 @@ def next_day(db: PostgresSession, stream: str, today: date,
 def coverage(db: PostgresSession, stream: str) -> dict[str, Any]:
     total, done, gaps, anomalous = db.execute(
         "SELECT count(*),count(checked_on),coalesce(sum(missing),0),coalesce(sum(anomalies),0) "
-        "FROM market_days WHERE stream=?", (stream,)
+        "FROM market_days WHERE stream=%s", (stream,)
     ).fetchone()
     # Use the leading dataset and time columns of the revision index, even on a multi-year archive.
     sources = {elia.dataset(stream, elia.SOLAR_CHANGE, True),
                elia.dataset(stream, elia.HISTORY[stream], False),
                elia.dataset(stream, elia.SOLAR_CHANGE, False)}
-    spans = [db.execute("SELECT min(starts),max(starts) FROM market_revisions WHERE dataset=?",
+    spans = [db.execute("SELECT min(starts),max(starts) FROM market_revisions WHERE dataset=%s",
                         (source,)).fetchone() for source in sources]
     times = [t for span in spans for t in span if t]
     return dict(days=total, checked=done, pending=total - done, missing=gaps, anomalies=anomalous,

@@ -2,7 +2,6 @@
 import asyncio
 import hashlib
 import json
-import sqlite3
 import time
 import zipfile
 from datetime import UTC, datetime
@@ -13,13 +12,13 @@ from aiohttp.test_utils import TestClient, TestServer
 from energymanager.diagnostics import Diagnostics, decode_archive
 from energymanager.domain import encode
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store, alter_evidence, database_rows
 from energymanager.web import create_web
 from test_first_slice import tiny
 
 
 def fixture(path):
-    store = Store(path)
+    store = open_store(path)
     snapshot = tiny()
     for identity, at, disposition, legacy in (
         ('before', '2026-10-22T12:00:00+00:00', 'accepted', True),
@@ -28,18 +27,18 @@ def fixture(path):
         ('corrupt', '2026-10-23T03:00:00+00:00', 'rejected', False),
     ):
         store.record(snapshot, {'id': identity, 'status': 'SYNTHETIC', 'flows': {'ev': [0.123456789012345]}}, disposition)
-        store.connection.execute('UPDATE decisions SET at=? WHERE id=?', (at, identity))
+        alter_evidence(store, 'UPDATE decisions SET at=%s WHERE id=%s', (at, identity))
         if legacy:
-            store.connection.execute('UPDATE decisions SET snapshot=?,result=? WHERE id=?',
+            alter_evidence(store, 'UPDATE decisions SET snapshot=%s,result=%s WHERE id=%s',
                                      (encode(snapshot), json.dumps({'id': identity}), identity))
-    store.connection.execute("UPDATE decisions SET digest='bad' WHERE id='corrupt'")
+    alter_evidence(store, "UPDATE decisions SET digest='bad' WHERE id='corrupt'")
     events = [
         ('2026-10-22T10:00:00+00:00', 'observed', {'at': '2026-10-22T10:00:00+00:00', 'house_kw': 1}),
         ('2026-10-22T13:00:00+00:00', 'hardware_control', {'enabled': False}),
         ('2026-10-23T03:00:00+00:00', 'measurement', {'at': '2026-10-23T01:00:00+00:00', 'house_kw': 2, 'quality': None}),
         ('2026-10-25T03:00:00+00:00', 'measurement', {'at': '2026-10-23T01:01:00+00:00', 'house_kw': 3}),
         ('2026-10-23T04:00:00+00:00', 'measurement', {'at': '2026-10-23T02:00:00+00:00', 'house_kw': 4}),
-        ('invalid', 'measurement', {'at': 'invalid', 'house_kw': 5}),
+        ('2026-10-25T02:12:34Z', 'measurement', {'at': 'invalid', 'house_kw': 5}),
         ('2026-10-23T04:00:00+00:00', 'notification_queued', {'message': 'PRIVATE NOTIFICATION'}),
         ('2026-10-23T04:00:00+00:00', 'actuator_error', {'reason': 'Bearer planted-secret-value'}),
         ('2026-10-23T04:00:00+00:00', 'measurement', {'at': '2026-10-23T04:00:00+00:00', 'token': 'SECRET'}),
@@ -48,12 +47,13 @@ def fixture(path):
         ('2026-10-23T04:10:00+00:00', 'planning_overrun',
          {'request_id': 'synthetic-request', 'snapshot_id': 'tiny', 'budget_seconds': 600}),
     ]
-    store.connection.executemany('INSERT INTO events(at,kind,body) VALUES (?,?,?)',
-                                 [(at, kind, json.dumps(body)) for at, kind, body in events])
-    store.connection.executemany('INSERT INTO load_samples VALUES (?,?)', [(datetime(2026, 10, day, tzinfo=UTC).timestamp(), 123.4) for day in (22, 23, 24)])
+    store.connection.executemany('INSERT INTO events(at,kind,body,observed_at) VALUES (%s,%s,%s,%s)',
+        [(at, kind, json.dumps(body), body['at'] if kind == 'measurement' and body['at'] != 'invalid' else None)
+         for at, kind, body in events])
+    store.connection.executemany('INSERT INTO load_samples VALUES (%s,%s)', [(datetime(2026, 10, day, tzinfo=UTC).timestamp(), 123.4) for day in (22, 23, 24)])
     store.put('private', {'token': 'STATE-SECRET'})
-    store.connection.commit()
-    store.close()
+
+    return store
 
 
 def wait(manager):
@@ -62,9 +62,9 @@ def wait(manager):
 
 
 def test_consistent_archive_selection_boundary_hashes_and_privacy(tmp_path):
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    manager = Diagnostics(source, 'Europe/Brussels')
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    manager = Diagnostics(store, 'Europe/Brussels')
     manager.initialize()
     manager.start('dataset', {'start': '2026-10-23T00:00:00Z', 'end': '2026-10-24T00:00:00Z'})
     job = wait(manager)
@@ -101,14 +101,14 @@ def test_consistent_archive_selection_boundary_hashes_and_privacy(tmp_path):
         assert b'planted-secret-value' not in payload and b'STATE-SECRET' not in payload and b'PRIVATE NOTIFICATION' not in payload
         assert b'"token"' not in payload
     manager.release(job['id'])
-    assert not (manager.root / job['id'] / 'snapshot.sqlite').exists()
+    assert {p.name for p in (manager.root / job['id']).iterdir()} == {'ready.json', 'coverage.json', 'dataset.zip'}
     manager.executor.shutdown()
 
 
 def test_coverage_empty_period_duplicate_cancel_and_restart(tmp_path):
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    manager = Diagnostics(source, 'Europe/Brussels')
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    manager = Diagnostics(store, 'Europe/Brussels')
     manager.initialize()
     manager.start('coverage', {})
     coverage_job = wait(manager)
@@ -133,9 +133,9 @@ def test_coverage_empty_period_duplicate_cancel_and_restart(tmp_path):
 
 
 def test_disk_failure_and_download_expiry_protection(tmp_path, monkeypatch):
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    manager = Diagnostics(source, 'Europe/Brussels')
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    manager = Diagnostics(store, 'Europe/Brussels')
     manager.initialize()
     manager.start('coverage', {})
     job = wait(manager)
@@ -159,26 +159,26 @@ def test_disk_failure_and_download_expiry_protection(tmp_path, monkeypatch):
 
 
 def test_bounded_archive_and_unsupported_schema(tmp_path):
-    import zlib
     import energymanager.diagnostics as module
     original = module.MAX_RECORD_BYTES
     module.MAX_RECORD_BYTES = 100
     try:
         with pytest.raises(ValueError):
-            decode_archive(zlib.compress(b'a' * 1000))
+            decode_archive('a' * 1000)
     finally:
         module.MAX_RECORD_BYTES = original
-    source = tmp_path / 'old.sqlite'
-    sqlite3.connect(source).close()
-    manager = Diagnostics(source, 'UTC')
+    source = tmp_path / 'old'
+    store = open_store(source)
+    store.connection.execute("ALTER TABLE events RENAME COLUMN body TO missing")
+    manager = Diagnostics(store, 'UTC')
     manager.initialize()
     manager.start('coverage', {})
-    assert 'Unsupported SQLite schema' in wait(manager)['stage']
+    assert 'Unsupported PostgreSQL schema' in wait(manager)['stage']
     manager.executor.shutdown()
 
 
 async def test_browser_api_download_boundary_and_no_operational_mutation(tmp_path):
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     snapshot = tiny()
     store.record(snapshot, {'id': 'synthetic', 'status': 'accepted'}, 'accepted')
     application = Application(store, snapshot=snapshot)
@@ -211,10 +211,10 @@ async def test_browser_api_download_boundary_and_no_operational_mutation(tmp_pat
 
 
 def test_retained_artifacts_survive_new_jobs_and_source_is_unchanged(tmp_path):
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    original = hashlib.sha256(source.read_bytes()).hexdigest()
-    manager = Diagnostics(source, 'UTC')
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    original = database_rows(store)
+    manager = Diagnostics(store, 'UTC')
     manager.initialize()
     manager.start('coverage', {})
     first = wait(manager)
@@ -227,7 +227,7 @@ def test_retained_artifacts_survive_new_jobs_and_source_is_unchanged(tmp_path):
     manager.release(first['id'])
     manager.action(first['id'], 'delete')
     assert len(manager.status()['artifacts']) == 1
-    assert hashlib.sha256(source.read_bytes()).hexdigest() == original
+    assert database_rows(store) == original
     manager.initialize()
     assert manager.job['id'] == second['id'] and manager.job['state'] == 'ready'
     manager.executor.shutdown()
@@ -235,18 +235,17 @@ def test_retained_artifacts_survive_new_jobs_and_source_is_unchanged(tmp_path):
 
 def test_missing_context_predecessors_and_sensitive_original_decisions(tmp_path):
     from dataclasses import replace
-    source = tmp_path / 'synthetic.sqlite'
-    store = Store(source)
+    source = tmp_path / 'synthetic'
+    store = open_store(source)
     predecessor = tiny()
     store.record(predecessor, {'id': 'predecessor'}, 'rejected')
     snapshot = replace(predecessor, execution={'running_task': {'plan_id': 'predecessor'}})
     store.record(snapshot, {'id': 'selected'}, 'accepted')
     store.record(predecessor, {'id': 'sensitive', 'reason': 'api_key=PLANTED-KEY'}, 'rejected')
-    store.connection.execute("UPDATE decisions SET at='2026-10-20T00:00:00Z' WHERE id='predecessor'")
-    store.connection.execute("UPDATE decisions SET at='2026-10-23T00:00:00Z' WHERE id!='predecessor'")
-    store.connection.commit()
-    store.close()
-    manager = Diagnostics(source, 'Europe/Brussels')
+    alter_evidence(store, "UPDATE decisions SET at='2026-10-20T00:00:00Z' WHERE id='predecessor'")
+    alter_evidence(store, "UPDATE decisions SET at='2026-10-23T00:00:00Z' WHERE id!='predecessor'")
+
+    manager = Diagnostics(store, 'Europe/Brussels')
     manager.initialize()
     manager.start('dataset', {'start': '2026-10-23T00:00:00Z', 'end': '2026-10-24T00:00:00Z'})
     job = wait(manager)
@@ -264,9 +263,9 @@ def test_missing_context_predecessors_and_sensitive_original_decisions(tmp_path)
 
 def test_worker_failure_timeout_and_packaging_cancellation_remove_partials(tmp_path, monkeypatch):
     import energymanager.diagnostics as module
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    manager = Diagnostics(source, 'UTC')
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    manager = Diagnostics(store, 'UTC')
     manager.initialize()
     def failed(*args):
         raise RuntimeError('synthetic worker failure')
@@ -296,9 +295,9 @@ def test_worker_failure_timeout_and_packaging_cancellation_remove_partials(tmp_p
 def test_disk_reserve_failure_during_packaging_removes_partial_zip(tmp_path, monkeypatch):
     from collections import namedtuple
     import energymanager.diagnostics as module
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    manager = Diagnostics(source, 'UTC')
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    manager = Diagnostics(store, 'UTC')
     manager.initialize()
     original_update = manager.update
     def exhaust_disk(**values):
@@ -316,13 +315,12 @@ def test_disk_reserve_failure_during_packaging_removes_partial_zip(tmp_path, mon
 
 
 def test_valid_digest_does_not_make_an_unknown_snapshot_schema_valid_replay(tmp_path):
-    source = tmp_path / 'synthetic.sqlite'
-    fixture(source)
-    with sqlite3.connect(source) as db:
-        raw = '{}'
-        db.execute('UPDATE decisions SET snapshot=?,digest=? WHERE id=?',
+    source = tmp_path / 'synthetic'
+    store = fixture(source)
+    raw = '{}'
+    alter_evidence(store, 'UPDATE decisions SET snapshot=%s,digest=%s WHERE id=%s',
                    (raw, hashlib.sha256(raw.encode()).hexdigest(), 'accepted'))
-    manager = Diagnostics(source, 'UTC')
+    manager = Diagnostics(store, 'UTC')
     manager.initialize()
     manager.start('dataset', {'start': '2026-10-23T00:00:00Z', 'end': '2026-10-24T00:00:00Z'})
     job = wait(manager)
@@ -337,14 +335,13 @@ def test_valid_digest_does_not_make_an_unknown_snapshot_schema_valid_replay(tmp_
 
 
 def test_boundary_decision_uses_full_timestamp_precision(tmp_path):
-    source = tmp_path / 'synthetic.sqlite'
-    store = Store(source)
+    source = tmp_path / 'synthetic'
+    store = open_store(source)
     for identity, at in (('before', '2026-10-22T23:59:59.999999Z'), ('selected', '2026-10-23T00:00:00.000001Z')):
         store.record(tiny(), {'id': identity}, 'accepted')
-        store.connection.execute('UPDATE decisions SET at=? WHERE id=?', (at, identity))
-    store.connection.commit()
-    store.close()
-    manager = Diagnostics(source, 'UTC')
+        alter_evidence(store, 'UPDATE decisions SET at=%s WHERE id=%s', (at, identity))
+
+    manager = Diagnostics(store, 'UTC')
     manager.initialize()
     manager.start('dataset', {'start': '2026-10-23T00:00:00Z', 'end': '2026-10-24T00:00:00Z'})
     job = wait(manager)
@@ -358,7 +355,7 @@ def test_boundary_decision_uses_full_timestamp_precision(tmp_path):
 async def test_failed_attempt_persists_after_inputs_recover_and_downloads(tmp_path, monkeypatch, before_solver):
     from unittest.mock import AsyncMock
 
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     snapshot = tiny()
     app = Application(store, snapshot=snapshot)
     request = app.request_plan('synthetic')['planning_activity']
@@ -414,9 +411,9 @@ async def test_failed_attempt_persists_after_inputs_recover_and_downloads(tmp_pa
 
 
 def test_recent_diagnostics_exact_window_allowlist_and_sensitive_omissions(tmp_path, monkeypatch):
-    store = Store(tmp_path / 'synthetic.sqlite')
+    store = open_store(tmp_path / 'synthetic')
     manager = Diagnostics(store, 'UTC')
-    store.connection.executemany('INSERT INTO events(at,kind,body) VALUES (?,?,?)', [
+    store.connection.executemany('INSERT INTO events(at,kind,body) VALUES (%s,%s,%s)', [
         ('2026-10-23T00:29:59.999999Z', 'input_error', '{"reason":"too old"}'),
         ('2026-10-23T00:30:00Z', 'snapshot_error', '{"reason":"SYNTHETIC","unknown":"private"}'),
         ('2026-10-23T00:45:00Z', 'solver_error', '{"reason":"Bearer secret"}'),
@@ -424,7 +421,7 @@ def test_recent_diagnostics_exact_window_allowlist_and_sensitive_omissions(tmp_p
         ('2026-10-23T00:59:59.999999Z', 'planning_requested', '{"budget_seconds":240}'),
         ('2026-10-23T01:00:00Z', 'input_error', '{"reason":"outside"}'),
     ])
-    store.connection.commit()
+
     monkeypatch.setattr(time, 'time', lambda: datetime(2026, 10, 23, 1, tzinfo=UTC).timestamp())
     trace = json.loads(manager.recent())
     assert trace['omitted'] == 1
@@ -433,14 +430,16 @@ def test_recent_diagnostics_exact_window_allowlist_and_sensitive_omissions(tmp_p
 
 
 def test_short_export_reads_only_period_and_context(tmp_path):
-    store = Store(tmp_path / 'synthetic.sqlite')
-    store.connection.executemany("INSERT INTO events(at,kind,body) VALUES (?,'measurement',?)",
-                                 [('2026-01-01T10:00:00Z', '{"at":"2026-01-01T10:00:00Z"}')] * 5000)
-    store.connection.execute("INSERT INTO events(at,kind,body) VALUES (?,?,?)",
+    store = open_store(tmp_path / 'synthetic')
+    store.connection.execute(
+        "INSERT INTO events(at,kind,body,observed_at) "
+        "SELECT t,'measurement',json_build_object('at',t)::text,t FROM "
+        "generate_series('2026-01-01 10:00Z'::timestamptz, '2026-01-01 11:23:19Z', '1 second') AS t")
+    store.connection.execute("INSERT INTO events(at,kind,body,observed_at) VALUES (%s,%s,%s,'2026-01-02T03:00:00Z')",
                              ('2026-01-02T03:00:00Z', 'measurement', '{"at":"2026-01-02T03:00:00Z"}'))
-    store.connection.execute("INSERT INTO events(at,kind,body) VALUES (?,?,?)",
+    store.connection.execute("INSERT INTO events(at,kind,body) VALUES (%s,%s,%s)",
                              ('2026-01-03T03:00:00Z', 'observed', '{"at":"2026-01-02T04:00:00Z"}'))
-    store.connection.commit()
+
     manager = Diagnostics(store, 'UTC')
     manager.initialize()
     manager.start('dataset', {'start': '2026-01-02T04:00:00Z', 'end': '2026-01-02T04:01:00Z'})
@@ -453,14 +452,13 @@ def test_short_export_reads_only_period_and_context(tmp_path):
 
 
 def test_brussels_sixteen_minute_dataset_excludes_end(tmp_path):
-    source = tmp_path / 'synthetic.sqlite'
-    store = Store(source)
+    source = tmp_path / 'synthetic'
+    store = open_store(source)
     start = datetime(2026, 12, 18, 12, 29, tzinfo=UTC).timestamp()
-    store.connection.executemany('INSERT INTO load_samples VALUES (?,?)',
+    store.connection.executemany('INSERT INTO load_samples VALUES (%s,%s)',
                                  [(start + delta, 123) for delta in (0, 300, 601, 959, 960)])
-    store.connection.commit()
-    store.close()
-    manager = Diagnostics(source, 'Europe/Brussels')
+
+    manager = Diagnostics(store, 'Europe/Brussels')
     manager.initialize()
     manager.start('dataset', {'start': '2026-12-18T12:29:00.000Z', 'end': '2026-12-18T12:45:00.000Z'})
     job = wait(manager)

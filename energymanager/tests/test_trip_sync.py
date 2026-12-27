@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 
 from energymanager.google_calendar import CalendarError
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.trip_events import google_event
 from energymanager.trip_store import TripStore
 from energymanager.trip_sync import TripSync
@@ -59,7 +59,7 @@ def data():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["read", "expired_token", "failed_read", "insert", "conflict", "delete", "watch"])
 async def test_switch_ignores_in_flight_old_calendar_results(tmp_path, operation):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     client = FakeCalendar()
     trips = TripStore(store)
     sync = TripSync(trips, client)
@@ -140,7 +140,7 @@ async def test_switch_ignores_in_flight_old_calendar_results(tmp_path, operation
 
 @pytest.mark.asyncio
 async def test_switch_recovers_lost_insert_response_and_connect_commit_failure(tmp_path, monkeypatch):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     trips = TripStore(store)
     future = trips.edit(data(), datetime(2026, 11, 12, 10, tzinfo=UTC))
     a, b = FakeCalendar(), FakeCalendar()
@@ -175,7 +175,7 @@ async def test_switch_recovers_lost_insert_response_and_connect_commit_failure(t
 
 @pytest.mark.asyncio
 async def test_interrupted_insert_restart_and_outage(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     trips = TripStore(store)
     trip = trips.edit(data(), datetime(2026, 11, 12, 10, tzinfo=UTC))
     client = FakeCalendar()
@@ -200,7 +200,7 @@ async def test_interrupted_insert_restart_and_outage(tmp_path):
 
 @pytest.mark.asyncio
 async def test_manual_precedence_google_time_edit_and_restart_idempotence(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     trips = TripStore(store)
     local = trips.edit(data(), datetime(2026, 11, 12, 10, tzinfo=UTC))
     client = FakeCalendar()
@@ -233,7 +233,7 @@ async def test_manual_precedence_google_time_edit_and_restart_idempotence(tmp_pa
 
 @pytest.mark.asyncio
 async def test_invalid_sync_token_full_read_and_auth_episode_dedup(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     trips = TripStore(store)
     client = FakeCalendar()
     sync = TripSync(trips, client)
@@ -269,7 +269,7 @@ async def test_invalid_sync_token_full_read_and_auth_episode_dedup(tmp_path):
 
 @pytest.mark.asyncio
 async def test_pending_invalid_provider_edit_does_not_get_overwritten(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     trips = TripStore(store)
     client = FakeCalendar()
     sync = TripSync(trips, client)
@@ -290,7 +290,7 @@ async def test_pending_invalid_provider_edit_does_not_get_overwritten(tmp_path):
 
 @pytest.mark.asyncio
 async def test_invalid_edit_last_good_and_webhook_validation(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     trips = TripStore(store)
     trip = trips.edit(data(), datetime(2026, 11, 12, 8, tzinfo=UTC))
     client = FakeCalendar()

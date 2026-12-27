@@ -6,14 +6,14 @@ from types import SimpleNamespace
 from energymanager.live_inputs import Reading
 from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 from test_first_slice import tiny
 from test_planning_attention import FakePhone
 
 
 async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
-    path = tmp_path / "synthetic.sqlite"
-    store = Store(path)
+    path = tmp_path / "synthetic"
+    store = open_store(path)
     app = Application(store, snapshot=tiny(), demo=False)
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
@@ -34,7 +34,7 @@ async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
     assert len(store.get("notification_queue")) == 1
     store.close()
 
-    store = Store(path)
+    store = open_store(path)
     app = Application(store, snapshot=tiny(), demo=False)
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
     peaks = app.measured_peaks
@@ -60,7 +60,7 @@ async def test_peak_episodes_survive_restart_retry_and_month_reset(tmp_path):
 
 
 async def test_restored_baseline_detects_offline_rise_and_first_high_read_only_initializes(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny(), demo=False)
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
@@ -77,7 +77,7 @@ async def test_restored_baseline_detects_offline_rise_and_first_high_read_only_i
 
 
 async def test_independent_peak_read_survives_other_input_failure_and_does_not_wait_for_planning(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=tiny(), demo=False)
     phone = FakePhone()
     app.notifications = Notifications(store, phone, NotificationTarget("notify.synthetic_phone", "action"))
@@ -91,7 +91,7 @@ async def test_independent_peak_read_survives_other_input_failure_and_does_not_w
         app.measured_peaks.sample()
         await app.notifications.send_pending(app)
     assert len(phone.calls) == 1
-    measurements = [row["body"] for row in store.events() if row["kind"] == "measurement"]
+    measurements = [row["body"] for row in archived(store).events() if row["kind"] == "measurement"]
     assert len(measurements) == 3
     assert measurements[0]["monthly_peak_valid"] is False
     assert measurements[1]["monthly_peak_kw"] == 3

@@ -7,52 +7,28 @@ import math
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, Generator, Iterator
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 from .domain import instant
-from .store import Store, read_history
+from .store import Store
 
 
-def measurements(path: Path | Store, start: datetime, end: datetime, *,
+def measurements(store: Store, start: datetime, end: datetime, *,
                  timeout_seconds: float | None = None) -> Generator[dict[str, Any], None, None]:
     """Stream archived observations in observation-time order."""
     timeout = timeout_seconds or 5
     deadline = monotonic() + timeout
-    with read_history(path, timeout) as connection:
-        if isinstance(path, Store) and path.postgres:
-            with connection.stream(
-                "SELECT body FROM events WHERE kind='measurement' AND observed_at BETWEEN ? AND ? "
-                "ORDER BY observed_at, sequence", (start, end),
-            ) as rows:
-                for (body,) in rows:
-                    if monotonic() > deadline:
-                        raise TimeoutError("Archive query exceeded its time budget; choose a shorter range")
-                    yield json.loads(body)
-            return
-        rows = connection.execute(
-            "SELECT body FROM events WHERE kind='measurement' "
-            "AND julianday(json_extract(body,'$.at')) BETWEEN julianday(?) AND julianday(?) "
-            "ORDER BY julianday(json_extract(body,'$.at')), sequence",
-            (start.isoformat(), end.isoformat()),
-        )
-        previous: dict[str, Any] | None = None
-        for (body,) in rows:
-            if monotonic() > deadline:
-                raise TimeoutError("Archive query exceeded its time budget; choose a shorter range")
-            sample = json.loads(body)
-            # The loop archives cached snapshots too. Count a validated read only once.
-            if previous is not None and instant(sample["at"]) != instant(previous["at"]):
-                yield previous
-            elif previous is not None and previous.get("quality") in ("measured", "SYNTHETIC"):
-                # Later watchdog failures can archive the same old timestamp as unknown.
-                # They must not erase the originally valid read's short coverage.
-                continue
-            previous = sample
-        if previous is not None:
-            yield previous
+    with store.history(timeout) as connection:
+        with connection.stream(
+            "SELECT body FROM events WHERE kind='measurement' AND observed_at BETWEEN %s AND %s "
+            "ORDER BY observed_at, sequence", (start, end),
+        ) as rows:
+            for (body,) in rows:
+                if monotonic() > deadline:
+                    raise TimeoutError("Archive query exceeded its time budget; choose a shorter range")
+                yield json.loads(body)
 
 
 POWER_KEYS = ("solar", "solar_ac", "solar_dc", "house", "ev", "ess_charge", "ess_discharge")
@@ -83,14 +59,14 @@ def power_components(sample: dict[str, Any]) -> dict[str, float] | None:
     return powers if len(powers) == len(POWER_KEYS) else None
 
 
-def _daily_samples(path: Path | Store, start: datetime, end: datetime) -> Iterator[tuple[datetime, dict[str, Any]]]:
+def _daily_samples(store: Store, start: datetime, end: datetime) -> Iterator[tuple[datetime, dict[str, Any]]]:
     previous = None
     while True:
         restart_at = monotonic() + DAILY_BATCH_SECONDS
-        with closing(measurements(path, start, end, timeout_seconds=5)) as rows:
+        with closing(measurements(store, start, end, timeout_seconds=5)) as rows:
             for sample in rows:
                 at = instant(sample["at"])
-                # Inclusive archive bounds and SQLite's millisecond rounding can repeat a boundary.
+                # Inclusive archive bounds can repeat a boundary.
                 if at < start or at > end or (previous is not None and at <= previous):
                     continue
                 yield at, sample
@@ -135,7 +111,7 @@ class PowerTotals:
             self.through[key] = right
 
 
-def daily_energy(path: Path | Store, now: datetime, timezone: str, max_age_seconds: float,
+def daily_energy(store: Store, now: datetime, timezone: str, max_age_seconds: float,
                  demo: bool, checkpoint: PowerTotals | None = None) -> dict[str, Any]:
     """Advance the caller's closed intervals and include a provisional tail only in this result."""
     now = instant(now)
@@ -144,7 +120,7 @@ def daily_energy(path: Path | Store, now: datetime, timezone: str, max_age_secon
     age = timedelta(seconds=max_age_seconds)
     totals = checkpoint if checkpoint is not None else PowerTotals()
     previous = None
-    for at, sample in _daily_samples(path, totals.cursor or start - age, now):
+    for at, sample in _daily_samples(store, totals.cursor or start - age, now):
         # Replay the freshness window next time, including the last reading before it.
         # This also keeps an asynchronous writer's uncommitted tail out of the checkpoint.
         if totals is checkpoint and at > now - age:

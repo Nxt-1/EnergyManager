@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
+from pg_fixture import archived
 
 from energymanager.ev_faults import EVFaults, incident_report
 from energymanager.vehicle_charging import VehicleCharging
@@ -48,7 +49,7 @@ async def test_vehicle_fault_stops_immediately_persists_evidence_and_never_reboo
     assert manager.current["status"] == "unresolved"
     assert len([c for c in ha.calls if c[0] == "notify"]) == 1
     assert not any(c[0] == "button" for c in ha.calls)
-    report = incident_report(app.store.path, manager.current, f.at)
+    report = incident_report(app.store, manager.current, f.at)
     assert report["incident"]["charger"]["vehicle_charging"]["state"] == "FAULT"
     with pytest.raises(ValueError, match="vehicle charging fault must clear"):
         manager.acknowledge(manager.current["id"])
@@ -136,7 +137,7 @@ async def test_sampler_archives_bounded_vehicle_attributes_without_inventing_veh
 
     ha.entity_state = entity_state
     await manager.sample()
-    sample = app.store.events()[0]["body"]["entities"][f.diagnostics["vehicle_charging"]]
+    sample = archived(app.store).events()[0]["body"]["entities"][f.diagnostics["vehicle_charging"]]
     assert sample["state"] == "FAULT" and sample["attributes"]["chargingStatus"] == "FAULT"
     assert sample["vehicle_observed_at"] is None and "private_unrelated" not in sample["attributes"]
     app.store.close()

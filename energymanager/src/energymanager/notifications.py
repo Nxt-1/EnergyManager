@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import re
-import sqlite3
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 from weakref import WeakValueDictionary
@@ -139,7 +138,7 @@ class Notifications:
                 await asyncio.wait_for(self.changed.wait(), timeout)
             except TimeoutError:
                 continue
-            except (StorageUnavailable, sqlite3.Error) as exc:
+            except StorageUnavailable as exc:
                 app.error = f"Notification storage unavailable: {exc}"
                 await asyncio.sleep(RETRY_SECONDS)
 

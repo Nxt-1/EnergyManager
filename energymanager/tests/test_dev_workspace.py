@@ -14,7 +14,7 @@ def stopped_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
     root = tmp_path / "external"
     monkeypatch.setenv("ENERGYMANAGER_DEV_HOME", str(root))
     run = workspace.create_run("synthetic-test")
-    (run / "synthetic.sqlite").write_bytes(b"synthetic fixture")
+    (run / "synthetic.dump").write_bytes(b"synthetic fixture")
     monkeypatch.setattr(workspace, "process_alive", lambda _: False)
     return root, run
 
@@ -33,7 +33,7 @@ def test_preview_and_apply_only_after_evidence_retained(tmp_path: Path, monkeypa
     root, run = stopped_run(tmp_path, monkeypatch)
     record = root / "verified.json"
     record.write_text('{"verified": true}', encoding="utf-8")
-    original = root / "evidence" / "installation.sqlite3"
+    original = root / "evidence" / "installation.dump"
     original.parent.mkdir()
     original.write_bytes(b"original incident evidence")
     assert not workspace.cleanup(root, apply=True)[0]["eligible"]

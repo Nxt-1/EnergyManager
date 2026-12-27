@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 from dataclasses import replace
@@ -14,17 +15,109 @@ from .domain import Policy, Snapshot, encode
 from .configuration import configured_application, create_configuration_if_missing
 from .forecasts import demo_snapshot
 from .planner import Planner
+from .control import GuardedActuator
+from .recovery_web import recovery_web
 from .service import Application
 from .store import StorageUnavailable, Store
 from .web import create_web
 from .settings import ConfigurationFile
 
 
+def connection_string(*, addon: bool, demo: bool) -> str:
+    name = "demo_postgres_dsn" if demo else "postgres_dsn"
+    option = None
+    if addon:
+        try:
+            options = json.loads(Path("/data/options.json").read_text(encoding="utf-8"))
+            option = options.get(name)
+        except (ValueError, OSError):
+            raise StorageUnavailable("Cannot read the add-on connection settings.") from None
+    dsn = option if option not in (None, "") else os.environ.get("ENERGYMANAGER_" + name.upper())
+    if not isinstance(dsn, str) or not dsn.strip():
+        raise StorageUnavailable("The PostgreSQL connection is missing or invalid.")
+    return dsn
+
+
+def inhibit_hardware(directory: Path) -> None:
+    # A local flag can only revoke permission. The database remains the source of authority.
+    try:
+        (directory / "hardware-off").touch(exist_ok=True)
+    except OSError:
+        print("Cannot save the hardware inhibit. Check data directory access before restarting.", flush=True)
+
+
+async def listen(app: web.Application, host: str, port: int, switch: asyncio.Event,
+                 controller: Application | None = None) -> None:
+    runner = web.AppRunner(app, handle_signals=True)
+    try:
+        await runner.setup()
+        await web.TCPSite(runner, host, port).start()
+        await switch.wait()
+        if controller:
+            # Revoke first. The ordinary stop path respects EV hands-off and clears ESS independently.
+            controller.shutdown = True
+            if controller.hardware:
+                controller.hardware.requested = False
+                controller.hardware.epoch += 1
+            if not controller.demo:
+                inhibit_hardware(controller.store.directory)
+            if isinstance(controller.actuator, GuardedActuator) and controller.actuator.enabled:
+                try:
+                    await controller.actuator.stop(controller.revision)
+                except (RuntimeError, OSError):
+                    print("Hardware disabled. Could not confirm the final stop commands.", flush=True)
+    finally:
+        await runner.cleanup()
+
+
+async def serve(host: str, port: int, directory: Path, configuration_path: Path, *, addon: bool,
+                demo: bool, policy: Policy, snapshot: Snapshot) -> None:
+    loop = asyncio.get_running_loop()
+    marker = directory / "hardware-off"
+    recovering = marker.exists()
+    while True:
+        configuration = ConfigurationFile(configuration_path, addon=addon, mode="demo" if demo else "configured")
+        lost = asyncio.Event()
+
+        def disconnected(event: asyncio.Event = lost) -> None:
+            loop.call_soon_threadsafe(event.set)
+
+        try:
+            dsn = connection_string(addon=addon, demo=demo)
+            store = Store(dsn, directory, demo=demo, on_disconnect=disconnected)
+            try:
+                if recovering and not demo:
+                    store.put("hardware_control_enabled", False)
+                    try:
+                        marker.unlink(missing_ok=True)
+                    except OSError:
+                        raise StorageUnavailable("Cannot clear hardware inhibit. Check data directory access.") from None
+                controller = (Application(store, policy=policy, snapshot=snapshot, demo=True) if demo
+                              else configured_application(configuration_path, store, addon=addon))
+                app = create_web(controller, configuration=configuration)
+                await listen(app, host, port, lost, controller)
+                if not lost.is_set():
+                    return
+                error = "Lost the connection to PostgreSQL."
+            finally:
+                store.close()
+        except (StorageUnavailable, TimeoutError) as exc:
+            error = str(exc)
+            if not demo:
+                inhibit_hardware(directory)
+        print(f"Diagnostic mode. {error}", flush=True)
+        retry = asyncio.Event()
+        await listen(recovery_web(configuration, error, retry), host, port, retry)
+        if not retry.is_set():
+            return
+        recovering = True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="EnergyManager V6: joint EV/ESS planning and control")
     parser.add_argument("--version", action="version", version=f"EnergyManager {__version__}")
     parser.add_argument("--port", type=int, default=8100)
-    parser.add_argument("--data", type=Path, default=Path("runtime/energymanager-v4.sqlite3"))
+    parser.add_argument("--data", type=Path, default=Path("runtime"), help="Local configuration and export directory")
     parser.add_argument("--fixture", type=Path)
     parser.add_argument(
         "--config", type=Path, help="Configured HA/forecast boundaries; control disabled by default"
@@ -38,13 +131,8 @@ def main() -> None:
     parser.add_argument("--solve", type=Path, help="Save one complete offline decision and exit")
     args = parser.parse_args()
     configuration_path: Path | None = args.config
-    dsn = os.environ.get("ENERGYMANAGER_POSTGRES_DSN")
     if args.addon:
         options = json.loads(Path("/data/options.json").read_text(encoding="utf-8"))
-        postgres_option = options.get("postgres_dsn")
-        if postgres_option is not None and not isinstance(postgres_option, str):
-            parser.error("The PostgreSQL connection string must be text")
-        dsn = postgres_option or dsn
         configuration_path = Path(options.get("configuration_file", "/config/energymanager.json"))
         if options.get("mode") == "configured":
             args.config = configuration_path
@@ -83,7 +171,7 @@ def main() -> None:
             )
         )
         raise SystemExit(0 if result.get("valid") else 1)
-    configuration_path = configuration_path or args.data.parent / "energymanager.json"
+    configuration_path = configuration_path or args.data / "energymanager.json"
     try:
         created = create_configuration_if_missing(configuration_path)
     except OSError as exc:
@@ -94,29 +182,13 @@ def main() -> None:
             "Edit it in Settings before using configured inputs. Hardware control is disabled.",
             flush=True,
         )
-    if dsn and not dsn.strip():
-        parser.error("The PostgreSQL connection string contains only whitespace")
-    args.data.parent.mkdir(parents=True, exist_ok=True)
-    store: Store
-    if dsn:
-        from .postgres import PostgresStore
-
-        try:
-            store = PostgresStore(dsn, args.data)
-        except (StorageUnavailable, TimeoutError) as exc:
-            parser.error(str(exc))
-    else:
-        store = Store(args.data)
-    application = (
-        configured_application(args.config, store, addon=args.addon)
-        if args.config
-        else Application(store, policy=policy, snapshot=snapshot, demo=not bool(args.fixture))
-    )
-    configuration = ConfigurationFile(
-        configuration_path, addon=args.addon, mode="configured" if args.config else "demo"
-    )
-    web.run_app(create_web(application, configuration=configuration),
-                host="0.0.0.0" if args.ingress else "127.0.0.1", port=args.port)
+    directory = args.data if args.config else args.data / "demo"
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        asyncio.run(serve("0.0.0.0" if args.ingress else "127.0.0.1", args.port, directory, configuration_path,
+                          addon=args.addon, demo=not args.config, policy=policy, snapshot=snapshot))
+    except (KeyboardInterrupt, web.GracefulExit):
+        pass
 
 
 if __name__ == "__main__":

@@ -4,17 +4,14 @@ from __future__ import annotations
 
 import json
 import math
-import sqlite3
 from bisect import bisect_right
-from contextlib import nullcontext
 from datetime import datetime, timedelta
-from pathlib import Path
 from time import monotonic
 from typing import Any, Iterator
 
 from .control import Command
 from .domain import instant, json_data
-from .store import Store, StorageUnavailable, read_history
+from .store import Store, StorageUnavailable
 from .v6.archive import unpack
 
 
@@ -83,7 +80,7 @@ class StrategyHistory:
     def _save(self, span: dict[str, Any]) -> bool:
         try:
             return self.store.save_ess_strategy(_key(span["start"]), span)
-        except (sqlite3.Error, StorageUnavailable) as error:
+        except StorageUnavailable as error:
             self.store.archive_error = f"ESS strategy archive unavailable ({type(error).__name__})"
             return False
 
@@ -141,18 +138,12 @@ def _parts(spans: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
         yield dict(start=left, end=right, evidence=evidence)
 
 
-def _commands(connection: Any, postgres: bool, start: datetime, end: datetime,
+def _commands(connection: Any, start: datetime, end: datetime,
               deadline: float) -> Iterator[tuple[datetime, dict[str, Any]]]:
     # Legacy events are indexed by recording time. Use the controller clock for the actual window.
     query = ("SELECT at, kind, body FROM events WHERE kind IN "
              "('command_intent','commanded_dry_run','protective_command','actuator_error') AND ")
-    if postgres:
-        source = connection.stream(query + "at BETWEEN ? AND ? ORDER BY at, sequence", (start, end))
-    else:
-        source = nullcontext(connection.execute(
-            query + "julianday(at) BETWEEN julianday(?) AND julianday(?) ORDER BY julianday(at), sequence",
-            (start.isoformat(), end.isoformat())))
-    with source as rows:
+    with connection.stream(query + "at BETWEEN %s AND %s ORDER BY at, sequence", (start, end)) as rows:
         for recorded, kind, body in rows:
             if monotonic() > deadline:
                 raise TimeoutError("ESS history read timed out")
@@ -204,7 +195,7 @@ def _reviews(connection: Any, identities: set[str], deadline: float) -> dict[str
     for identity in sorted(identities):
         if monotonic() > deadline:
             break
-        row = connection.execute("SELECT value FROM state WHERE key=? AND length(value)<=?",
+        row = connection.execute("SELECT value FROM state WHERE key=%s AND length(value)<=%s",
                                  ("v6.details." + identity, remaining)).fetchone()
         if not row:
             continue
@@ -228,13 +219,12 @@ def _reviews(connection: Any, identities: set[str], deadline: float) -> dict[str
     return reviews
 
 
-def _legacy(path: Path | Store, start: datetime, stop: datetime, age: timedelta) -> dict[str, Any]:
+def _legacy(store: Store, start: datetime, stop: datetime, age: timedelta) -> dict[str, Any]:
     deadline = monotonic() + 2
-    postgres = isinstance(path, Store) and path.postgres
     spans = []
     identities = set()
-    with read_history(path, 2) as connection:
-        commands = _commands(connection, postgres, start - age, stop, deadline)
+    with store.history(2) as connection:
+        commands = _commands(connection, start - age, stop, deadline)
         for issued, until, intent in _windows(commands, age, stop):
             if until > max(start, issued):
                 spans.append(dict(start=max(start, issued).timestamp() * 1000,
@@ -244,18 +234,18 @@ def _legacy(path: Path | Store, start: datetime, stop: datetime, age: timedelta)
         return dict(spans=spans, reviews=_reviews(connection, identities, deadline))
 
 
-def ess_history(path: Path | Store, start: datetime, stop: datetime, max_age_seconds: float) -> dict[str, Any]:
+def ess_history(store: Store, start: datetime, stop: datetime, max_age_seconds: float) -> dict[str, Any]:
     if start >= stop:
         return {}
     spans: list[dict[str, Any]] = []
     result: dict[str, Any] = {"spans": []}
     try:
         left, right = start.timestamp() * 1000, stop.timestamp() * 1000
-        with read_history(path, 2) as connection:
+        with store.history(2) as connection:
             previous = connection.execute(
-                "SELECT key FROM state WHERE key>=? AND key<=? ORDER BY key DESC LIMIT 1",
+                "SELECT key FROM state WHERE key>=%s AND key<=%s ORDER BY key DESC LIMIT 1",
                 (PREFIX, _key(left))).fetchone()
-            rows = connection.execute("SELECT value FROM state WHERE key>=? AND key<? ORDER BY key",
+            rows = connection.execute("SELECT value FROM state WHERE key>=%s AND key<%s ORDER BY key",
                                       (previous[0] if previous else PREFIX, _key(right)))
             for (value,) in rows:
                 span = json.loads(value)
@@ -265,8 +255,8 @@ def ess_history(path: Path | Store, start: datetime, stop: datetime, max_age_sec
         # Never scan commands or detailed comparison reports for the new archive.
         if not previous:
             cutoff = start + timedelta(milliseconds=spans[0]["start"] - left) if spans else stop
-            result = _legacy(path, start, cutoff, timedelta(seconds=max_age_seconds))
-    except (TimeoutError, sqlite3.OperationalError, StorageUnavailable, KeyError, TypeError, ValueError) as error:
+            result = _legacy(store, start, cutoff, timedelta(seconds=max_age_seconds))
+    except (TimeoutError, StorageUnavailable, KeyError, TypeError, ValueError) as error:
         # Legacy archive failure must not discard newer records or the independent power traces.
         result["unavailable"] = type(error).__name__
     for span in _parts(spans):

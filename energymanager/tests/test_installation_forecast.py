@@ -14,7 +14,7 @@ from energymanager.forecasts import demo_snapshot
 from energymanager.load_forecast import BackgroundLoadModel, LoadSample
 from energymanager.open_meteo import OpenMeteoClient, OpenMeteoError, parse_plane_response
 from energymanager.pv_forecast import PV_PLANES, build_pv_forecast
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.service import Application
 
 
@@ -37,7 +37,7 @@ def test_rolling_seven_days_cover_both_clock_changes_and_current_partial_quarter
     pv = build_pv_forecast(series, generated_at_utc=start)
     assert len(pv.points) == 216  # Both autumn 02:00 hours survive; spring has no invented local hour.
     assert len({p.period_end_local.astimezone(UTC) for p in pv.points}) == 216
-    store = Store(tmp_path / "forecast.sqlite")
+    store = open_store(tmp_path / "forecast")
     measured_history(store,start)
     try:
         source = InstallationForecast(HomeAssistantAdapter("http://127.0.0.1/api", {}), store)
@@ -92,7 +92,7 @@ async def test_original_provider_query_four_setups_and_cached_failure_without_ti
 
     fake = web.Application()
     fake.add_routes([web.get("/api/states/{entity}", zone), web.get("/weather", weather)])
-    store = Store(tmp_path / "inputs.sqlite")
+    store = open_store(tmp_path / "inputs")
     measured_history(store,at)
     try:
         async with TestServer(fake) as server:
@@ -143,7 +143,7 @@ async def test_slow_weather_does_not_block_new_measurements_and_close_cancels_it
 
     fake = web.Application()
     fake.add_routes([web.get("/states/zone.home", zone), web.get("/slow", slow)])
-    store = Store(tmp_path / "slow.sqlite")
+    store = open_store(tmp_path / "slow")
     try:
         async with TestServer(fake) as server:
             async with HomeAssistantAdapter(str(server.make_url("")), {}) as ha:
@@ -169,12 +169,12 @@ async def test_slow_weather_does_not_block_new_measurements_and_close_cancels_it
 
 def test_load_samples_survive_restart_and_old_or_future_only_history_is_rejected(tmp_path):
     at = datetime.now(UTC)
-    path = tmp_path / "history.sqlite"
-    store = Store(path)
+    path = tmp_path / "history"
+    store = open_store(path)
     store.record_load(LoadSample(at, 400))
     store.record_load(LoadSample(at, 999))  # Duplicate reports do not rewrite evidence.
     store.close()
-    reopened = Store(path)
+    reopened = open_store(path)
     try:
         samples = reopened.load_samples(at - timedelta(days=35))
         assert samples == (LoadSample(at, 400),)
@@ -193,7 +193,7 @@ async def test_missing_home_location_and_partial_horizon_fail_visibly(tmp_path):
 
     fake = web.Application()
     fake.router.add_get("/states/zone.home", zone)
-    store = Store(tmp_path / "missing.sqlite")
+    store = open_store(tmp_path / "missing")
     try:
         async with TestServer(fake) as server:
             async with HomeAssistantAdapter(str(server.make_url("")), {}) as ha:
@@ -257,7 +257,7 @@ async def test_application_keeps_receiving_inputs_and_controlling_while_weather_
 
     fake = web.Application()
     fake.add_routes([web.get("/websocket", subscription), web.get("/weather", weather)])
-    store = Store(tmp_path / "application.sqlite")
+    store = open_store(tmp_path / "application")
     try:
         async with TestServer(fake) as server:
             ha = HomeAssistantAdapter(str(server.make_url("")), entities)

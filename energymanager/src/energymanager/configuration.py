@@ -118,12 +118,10 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
 
         application.ev_learning = EVLearning(store, ha, learning, c.ev_capacity_kwh,
                                              p.consumption_kwh_per_100km, departures)
-    if store.postgres:
-        from .postgres import PostgresStore
-        application.archive_meters = {key: entity for key, entity in heat.items()
-                                      if isinstance(entity, str) and ENTITY_ID.fullmatch(entity)}
-        if connection.allow_remote and isinstance(store, PostgresStore):
-            store.enable_market()
+    application.archive_meters = {key: entity for key, entity in heat.items()
+                                  if isinstance(entity, str) and ENTITY_ID.fullmatch(entity)}
+    if connection.allow_remote:
+        store.enable_market()
     application.notifications.client = ha
     application.notifications.target = target
     actuators = {key: value for key, value in data["actuators"].items()

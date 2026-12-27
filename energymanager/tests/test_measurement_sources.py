@@ -14,7 +14,7 @@ from energymanager.control import FastControl
 from energymanager.domain import Capabilities, Policy
 from energymanager.measurements import MeasurementOptions
 from energymanager.settings import ConfigurationFile, SettingsValidationError
-from energymanager.store import Store
+from pg_fixture import open_store
 
 
 def test_quarter_average_denominators_and_exact_boundary():
@@ -73,7 +73,7 @@ def test_existing_settings_use_confirmed_installation_without_source_choices(tmp
     assert data["measurements"]["ev_phases"] == "sensor.old_phase_mapping"
     assert data["capabilities"] == legacy["capabilities"]
     assert data["measurement_options"] == {"future_extension": "preserve-me"}
-    store = Store(tmp_path / "test.sqlite")
+    store = open_store(tmp_path / "test")
     try:
         app = configured_application(path, store)
         assert app.ha.entities["ev_phases"] == "select.goe_test_psm"

@@ -19,7 +19,7 @@ def seed_history(store: Store, now: datetime, capabilities: Capabilities, *, day
     end = now - timedelta(hours=1)
     count = 0
 
-    def rows() -> Iterator[tuple[str, str]]:
+    def rows() -> Iterator[tuple[str, str, datetime]]:
         nonlocal count
         at = first
         while at < end:
@@ -40,9 +40,9 @@ def seed_history(store: Store, now: datetime, capabilities: Capabilities, *, day
                         "ev_capacity_kwh": capabilities.ev_capacity_kwh,
                         "ess_capacity_kwh": capabilities.ess_capacity_kwh}
                 count += 1
-                yield (now.isoformat(), encode(body))
+                yield (now.isoformat(), encode(body), at)
             at += timedelta(seconds=5)
 
     with store.connection:
-        store.connection.executemany("INSERT INTO events(at,kind,body) VALUES (?, 'measurement',?)", rows())
+        store.connection.executemany("INSERT INTO events(at,kind,body,observed_at) VALUES (%s, 'measurement',%s,%s)", rows())
     return count

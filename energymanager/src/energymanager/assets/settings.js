@@ -159,7 +159,8 @@ class EntityPicker extends HTMLElement {
 if (!customElements.get('em-entity-picker')) customElements.define('em-entity-picker', EntityPicker);
 
 export class SettingsPage {
-  constructor(container, api, signal) {
+  constructor(container, api, signal, offline = false) {
+    this.offline = offline;
     this.container = container;
     this.api = api;
     this.entities = [];
@@ -188,7 +189,7 @@ export class SettingsPage {
       this.document = await this.api('settings');
       this.render();
       this.dirty = false;
-      await this.loadEntities();
+      if (!this.offline) await this.loadEntities();
     } catch (error) {
       this.container.replaceChildren(element('p', 'error', error.message));
       const retry = element('button', '', 'Retry');
@@ -229,7 +230,8 @@ export class SettingsPage {
     heading.append(title);
     this.container.append(heading);
     const info = element('div', 'notice');
-    info.append(element('strong', '', 'Installation settings apply in configured mode after restart. Google Maps key changes apply immediately.'), element('p', '',
+    info.append(element('strong', '', this.offline ? 'You can edit saved settings. Entity discovery is unavailable until PostgreSQL reconnects.' :
+      'Installation settings apply in configured mode after restart. Google Maps key changes apply immediately.'), element('p', '',
       `Current input mode: ${this.document.mode}. ${this.document.restart_required ? 'Saved changes are waiting for a restart.' : ''}`),
       element('small', '', `Configuration: ${this.document.path}`));
     this.container.append(info);
@@ -240,7 +242,7 @@ export class SettingsPage {
     this.entityButton.type = 'button';
     this.entityButton.onclick = () => this.loadEntities();
     entityBar.append(this.entityStatus, this.entityButton);
-    this.container.append(entityBar);
+    if (!this.offline) this.container.append(entityBar);
     this.issueSummary = element('p', 'settings-issues');
     this.issueSummary.id = 'settings-issues';
     this.issueSummary.setAttribute('role', 'status');
@@ -431,7 +433,8 @@ export class SettingsPage {
       this.dirty = false;
       this.validateFields();
       this.message.className = 'settings-success';
-      const restart = result.mode === 'demo' && result.addon ?
+      const restart = this.offline ? 'Reconnect to apply them in configured mode.' :
+        result.mode === 'demo' && result.addon ?
         'Choose configured in the HA app Configuration tab and restart to apply them.' :
         result.restart_required ? 'Restart EnergyManager in configured mode to apply them.' :
         'No restart is needed.';

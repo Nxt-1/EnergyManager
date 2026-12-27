@@ -75,7 +75,7 @@ time boundaries. Normal provenance/history details are in collapsed diagnostics;
 actual archive errors remain visible. The duplicate battery-history card is removed.
 
 HA Recorder supplies native sensor history, subject to its configured coverage and
-retention. It does not import EnergyManager's separate SQLite archive. From 4.2.2,
+retention. EnergyManager owns its own PostgreSQL archive. From 4.2.2,
 custom power/SoC graphs load the visible range from EnergyManager's archive.
 Use History day to inspect any retained local day, the arrows to shift 12 hours, or Now
 to return to the live window. Missing readings remain blank. Older battery percentages

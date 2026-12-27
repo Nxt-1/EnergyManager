@@ -1,3 +1,9 @@
+## 6.2.15 - PostgreSQL and database recovery
+
+- EnergyManager now uses PostgreSQL throughout. Existing PostgreSQL installations keep their schema and data. Before upgrading from a file database, preserve a backup and prepare PostgreSQL. This release does not import or delete old files.
+- If the connection fails, you can still open Settings, see the database error and choose **Retry connection**. Planning and hardware control stop. After recovery, check the installation and turn the master switch on manually.
+- Demo mode uses a separate **Demo PostgreSQL connection string** and database. The InfluxDB add-on and its publication workflow have been removed from this repository. Installed add-ons and historical data are untouched.
+
 ## 6.2.14 - Keep battery output steady between P1 readings
 
 - EnergyManager now pairs each P1 power reading with the inverter output at that time. A delayed grid reading can no longer make ordinary battery support increase repeatedly for the same household demand.

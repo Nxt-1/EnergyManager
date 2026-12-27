@@ -849,6 +849,50 @@ test('managed strategy generates actual HA cards and adopts new release layout w
   assert.equal(instance.controller, null);
 });
 
+test('database diagnostics share one settings view and only retry on request', async t => {
+  browserContract();
+  document.getElementById = () => null;
+  window.addEventListener = () => {};
+  const {generateDashboard} = await import('../src/energymanager/assets/native-dashboard.js');
+  const manifest = {version: '6.2.15', diagnostic: true, entities: {}};
+  const layout = generateDashboard({}, manifest, {addon: 'synthetic_offline', manifest});
+  assert.deepEqual(layout.views.map(view => view.path), ['diagnostics']);
+  const {mountRecovery} = await import('../src/energymanager/assets/recovery.js');
+  const {SettingsPage} = await import('../src/energymanager/assets/settings.js');
+  const nodes = {};
+  const root = {querySelector: name => nodes[name] ??= {}};
+  let settings;
+  t.mock.method(SettingsPage.prototype, 'render', function() { settings = this; });
+  let reloads = 0;
+  window.location = {reload: () => { reloads++; }};
+  const calls = [];
+  let available = false;
+  const api = async (path, method = 'GET') => {
+    calls.push([path, method]);
+    if (path === 'database/retry' && available) throw new Error('Reply lost during restart');
+    if (path === 'database') return {available, error: 'Test connection failed', addon: true};
+    return {};
+  };
+  await mountRecovery(root, api, new AbortController().signal);
+  assert.deepEqual(calls, [['database', 'GET'], ['settings', 'GET']]);
+  assert.match(nodes['[data-location]'].textContent, /postgres_dsn/);
+  const retry = nodes['[data-retry]'];
+  settings.dirty = true;
+  await retry.onclick();
+  assert.equal(calls.length, 2);
+  settings.dirty = false;
+  await retry.onclick();
+  assert.equal(reloads, 0);
+  assert.equal(retry.disabled, false);
+  assert.match(nodes['[data-status]'].textContent, /Still unavailable/);
+  available = true;
+  await retry.onclick();
+  assert.equal(reloads, 1);
+  assert.deepEqual(calls.slice(2), [
+    ['database/retry', 'POST'], ['database', 'GET'], ['database/retry', 'POST'], ['database', 'GET']
+  ]);
+});
+
 test('stable loader uses authenticated HA discovery, versioned assets and safe session renewal', async () => {
   browserContract();
   const {connectDashboard, ingressBase} = await import('../src/energymanager/assets/ha-card.js');

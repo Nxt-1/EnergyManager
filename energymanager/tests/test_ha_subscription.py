@@ -18,7 +18,7 @@ from energymanager.control import Command, FastControl, GuardedActuator
 from energymanager.domain import Interval, Policy, Snapshot, instant
 from energymanager.measurements import MeasurementOptions
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from test_first_slice import tiny
 from energymanager.domain import json_data
 
@@ -115,7 +115,7 @@ async def installation(tmp_path, unused_tcp_port):
         ha = HomeAssistantAdapter(f"http://127.0.0.1:{unused_tcp_port}/api", entities, "synthetic-token",
                                   measurement_options=MeasurementOptions(house_source="separate_grid"),
                                   measurement_max_age_seconds=.5)
-        store = Store(tmp_path / "synthetic.sqlite")
+        store = open_store(tmp_path / "synthetic")
         app = Application(store, demo=False, ha=ha, forecast=Forecast(),
                           policy=replace(Policy(), control_period_seconds=3))
         app.now = ha.subscription.clock = now

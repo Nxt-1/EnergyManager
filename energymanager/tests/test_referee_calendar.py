@@ -13,7 +13,7 @@ import pytest
 from energymanager.domain import Goal, instant
 from energymanager.google_calendar import GoogleCalendarClient
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.trip_sync import TripSync
 from energymanager.web import create_web
 from test_trip_calendar import SyntheticRoutes
@@ -115,9 +115,9 @@ class ReminderProvider(RefereeProvider):
 @pytest.mark.parametrize("interrupt", [None, "before", "after"])
 async def test_outbound_popup_survives_delayed_export_and_respects_google_edits(tmp_path, interrupt):
     fake = ReminderProvider()
-    path = tmp_path / "synthetic-reminders.sqlite"
+    path = tmp_path / "synthetic-reminders"
     seed = {"key": "fixture", "start": "2026-10-24T12:00:00Z", "location": "SYNTHETIC arena", "title": "Cup"}
-    with closing(Store(path)) as store:
+    with closing(open_store(path)) as store:
         owner = application(store).trips
         owner.enable()
         owner.sources("referee", [seed], True)
@@ -130,7 +130,7 @@ async def test_outbound_popup_survives_delayed_export_and_respects_google_edits(
         await owner.refresh_routes()
 
     async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(Store(path)) as store:
+        with closing(open_store(path)) as store:
             owner = application(store).trips
             sync = sync_client(owner, session, endpoint)
             sync.connect("synthetic-ev", NOW)
@@ -179,7 +179,7 @@ async def test_outbound_popup_survives_delayed_export_and_respects_google_edits(
 async def test_existing_outbound_has_no_popup_even_on_first_export(tmp_path):
     fake = ReminderProvider()
     async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(Store(tmp_path / "synthetic-legacy.sqlite")) as store:
+        with closing(open_store(tmp_path / "synthetic-legacy")) as store:
             owner = application(store).trips
             owner.enable()
             seed = {"key": "legacy", "start": "2026-10-24T12:00:00Z", "location": "Arena", "title": "Cup"}
@@ -222,7 +222,7 @@ async def test_background_and_explicit_referee_sync_keep_last_complete_sources(t
     async with TestServer(fake.app()) as endpoint:
         monkeypatch.setattr("energymanager.trip_calendar.AuthorizedCalendar", lambda oauth: GoogleCalendarClient(
             oauth.session, "synthetic", str(endpoint.make_url("/calendar/v3"))))
-        with closing(Store(tmp_path / "synthetic.sqlite")) as store:
+        with closing(open_store(tmp_path / "synthetic")) as store:
             app = application(store)
             app.goals = ()
             owner = app.trips
@@ -311,9 +311,9 @@ async def test_cutover_adopts_legacy_ids_mappings_and_pending_manual_edit_after_
     seed["key"] = sha256(f"{seed['uid']}\n{seed['recurrence_id']}".encode()).hexdigest()[:32]
     legacy_ids = ["calendar-" + sha256(f"{feed}:{seed['key']}".encode()).hexdigest()[:32] for feed in ("one", "two")]
     seed["legacy_ids"] = legacy_ids
-    path = tmp_path / "upgrade.sqlite"
+    path = tmp_path / "upgrade"
     async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(Store(path)) as store:
+        with closing(open_store(path)) as store:
             app = application(store)
             app.goals = ()
             owner = app.trips
@@ -354,7 +354,7 @@ async def test_cutover_adopts_legacy_ids_mappings_and_pending_manual_edit_after_
         ]
         fake.instances_by_id["google_master"] = []
         for attempt in range(2):
-            with closing(Store(path)) as store:
+            with closing(open_store(path)) as store:
                 app = application(store)
                 owner = app.trips
                 owner.sync = sync_client(owner, session, endpoint)
@@ -389,7 +389,7 @@ async def test_superseded_source_selection_cannot_confirm_disappearance(tmp_path
     fake = RefereeProvider()
     fake.sources["a-referee"] = [event("original", "2026-10-26T14:00:00Z")]
     async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(Store(tmp_path / "superseded.sqlite")) as store:
+        with closing(open_store(tmp_path / "superseded")) as store:
             owner = application(store).trips
             owner.sync = sync_client(owner, session, endpoint)
             owner.sync.connect("synthetic-ev", NOW)

@@ -6,7 +6,6 @@ import asyncio
 import json
 import logging
 import re
-import sqlite3
 from collections.abc import Callable
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -143,7 +142,7 @@ class EVLearning:
 
     def load(self) -> Record:
         with self.store.history(3) as connection:
-            row = connection.execute("SELECT value FROM state WHERE key=?", (self.key,)).fetchone()
+            row = connection.execute("SELECT value FROM state WHERE key=%s", (self.key,)).fetchone()
         return json.loads(row[0]) if row else {}
 
     async def save(self, model: Consumption, message: str) -> None:
@@ -220,7 +219,7 @@ class EVLearning:
                         if await self.update(session, datetime.now(UTC).timestamp()):
                             continue
                     except (aiohttp.ClientError, TimeoutError, ValueError, OSError, StorageUnavailable,
-                            sqlite3.Error, TypeError, KeyError) as exc:
+                            TypeError, KeyError) as exc:
                         logging.getLogger(__name__).warning("EV learning paused (%s)", type(exc).__name__)
                         self.status = {**self.status, "message": "Vehicle history unavailable. Retrying."}
                     await asyncio.sleep(60)

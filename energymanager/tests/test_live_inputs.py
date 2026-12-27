@@ -15,7 +15,7 @@ from energymanager.domain import Capabilities, Policy, json_data
 from energymanager.forecasts import demo_snapshot
 from energymanager.measurements import HousePowerMismatch, MeasurementOptions
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 
 
 @pytest.fixture
@@ -147,7 +147,7 @@ async def test_input_loop_preserves_control_for_signed_ev_and_records_sensor_con
     adapter, rows, at = inputs
     previous = await adapter.observe(Capabilities(), at=at)
     now = at + timedelta(seconds=5)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
     app.now = lambda: now
     app.observation, app.forecast_data, app.status = previous, {}, "ready"
@@ -157,7 +157,7 @@ async def test_input_loop_preserves_control_for_signed_ev_and_records_sensor_con
     pushed_frame(app, adapter, rows, now)
     try:
         app.refresh_live_observation(now)
-        events = store.events()
+        events = archived(store).events()
         if negative_ev:
             assert app.observation.ev_power_kw == -.035 and app.observation.at == now
             assert app.error is None and app.ev_valid and app.ess_valid and app.revision == revision
@@ -299,7 +299,7 @@ async def test_read_watchdog_expires_when_successful_polls_stop(inputs):
 
 async def test_ess_recovery_uses_independent_soc_during_meter_outage(inputs, tmp_path):
     adapter, rows, at = inputs
-    store = Store(tmp_path / "recovery.sqlite")
+    store = open_store(tmp_path / "recovery")
     try:
         app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
         rows["grid_import_kw"]["state"] = "unavailable"
@@ -320,7 +320,7 @@ async def test_implausible_house_is_withheld_immediately_and_recovers_at_the_bou
     adapter, rows, at = inputs
     observation = await adapter.observe(Capabilities(), at=at)
     clock = [at + timedelta(seconds=5)]
-    store = Store(tmp_path / "balance.sqlite")
+    store = open_store(tmp_path / "balance")
     app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
     app.now = lambda: clock[0]
     app.observation, app.forecast_data, app.status = observation, {}, "ready"
@@ -352,7 +352,7 @@ async def test_implausible_house_is_withheld_immediately_and_recovers_at_the_bou
         assert app.observation.quality == "measured" and app.observation.house_kw == 0
         assert adapter.live_view(clock[0], app.snapshot.capabilities)["cards"]["house"]["value"] == 0
         assert app.error is None and app.revision == revision and app.ev_valid and app.ess_valid
-        events = [event["kind"] for event in store.events()]
+        events = [event["kind"] for event in archived(store).events()]
         assert "input_error" in events and "power_balance_settling" not in events
     finally:
         for task in app.protective_tasks:
@@ -380,11 +380,10 @@ async def test_quarter_display_prefix_is_independent_and_keeps_valid_zero_and_wa
                                                ("unavailable", "W", None), ("55", "A", None)])
 async def test_synthetic_meter_archive_does_not_trigger_control(inputs, tmp_path, value, unit, expected):
     adapter, rows, at = inputs
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=demo_snapshot(goals=()), demo=False, ha=adapter)
     events = []
     store.event = lambda kind, body: events.append((kind, json_data(body)))
-    store.postgres = True  # Synthetic event sink. Real PostgreSQL persistence is tested separately.
     app.archive_meters = {"heat_pump_indoor_kw": "sensor.pump", "heat_pump_outdoor_kw": "sensor.heat"}
     for key in ("grid_import_kwh", "grid_export_kwh"):
         adapter.entities[key] = "sensor." + key

@@ -9,7 +9,7 @@ from energymanager.adapters import HomeAssistantAdapter
 from energymanager.control import Command, GuardedActuator
 from energymanager.forecasts import demo_snapshot
 from energymanager.service import Application
-from energymanager.store import Store
+from pg_fixture import open_store
 from energymanager.web import create_web
 from test_first_slice import tiny
 
@@ -103,7 +103,7 @@ async def test_ha_measurements_and_actuator_calls_against_local_http_server():
 async def test_goal_edit_approval_delete_round_trip_api_and_same_origin(tmp_path):
     s = tiny(hours=2)
     s = replace(s, policy=replace(s.policy, planning_budget_seconds=2))
-    application = Application(Store(tmp_path / "api.sqlite"), snapshot=s, policy=s.policy, demo=False)
+    application = Application(open_store(tmp_path / "api"), snapshot=s, policy=s.policy, demo=False)
     async with TestClient(TestServer(create_web(application))) as client:
         headers = {"X-EnergyManager": "1"}
         response = await client.post(

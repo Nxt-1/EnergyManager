@@ -6,7 +6,7 @@ import asyncio
 import ctypes
 import json
 import os
-import sqlite3
+import psycopg
 import threading
 import time
 from dataclasses import replace
@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from aiohttp.test_utils import TestClient, TestServer
 
 from dev_workspace import create_run
+from postgres_lab import database, server
 from energymanager.control import FakeActuator
 from energymanager.domain import json_data
 from energymanager.forecasts import demo_snapshot
@@ -42,8 +43,7 @@ def peak_memory() -> int:
     return result.peak
 
 
-def seed(path: Path, events: int) -> tuple[int, float, float]:
-    store = Store(path)
+def seed(store: Store, dsn: str, events: int) -> tuple[int, float, float]:
     snapshot = demo_snapshot()
     at = datetime(2026, 10, 20, tzinfo=UTC)
     # A full seven-day forecast and sizeable result archive, repeated over stored dispositions.
@@ -52,23 +52,24 @@ def seed(path: Path, events: int) -> tuple[int, float, float]:
         identity = f'synthetic-decision-{index}'
         store.record(snapshot, {'id': identity, 'flows': [json_data(interval) for interval in snapshot.intervals],
                                 'status': 'SYNTHETIC benchmark; no solve'}, 'rejected' if index % 3 == 0 else 'accepted')
-        store.connection.execute('UPDATE decisions SET at=? WHERE id=?', ((at + timedelta(hours=index)).isoformat(), identity))
+    with store.connection:
+        store.connection.execute("ALTER TABLE decisions DISABLE TRIGGER immutable_decision")
+        store.connection.executemany("UPDATE decisions SET at=%s WHERE id=%s",
+                                     [(at + timedelta(hours=i), f"synthetic-decision-{i}") for i in range(60)])
+        store.connection.execute("ALTER TABLE decisions ENABLE TRIGGER immutable_decision")
     body = json.dumps({'at': '2026-10-23T00:00:00+00:00', 'house_kw': .4, 'ev_kwh': 24.,
                        'ess_kwh': 7., 'quality': 'SYNTHETIC', 'source': 'offline fixture'})
     # Native 0.3-second observations across seven days, inserted in bounded batches.
     start = at.timestamp()
-    for offset in range(0, events, 5000):
-        rows = []
-        for index in range(offset, min(offset + 5000, events)):
-            timestamp = start + index * 604800 / events
-            observation = body.replace('2026-10-23T00:00:00+00:00', datetime.fromtimestamp(timestamp, UTC).isoformat())
-            rows.append((datetime.fromtimestamp(timestamp, UTC).isoformat(), 'measurement', observation))
-        store.connection.executemany('INSERT INTO events(at,kind,body) VALUES (?,?,?)', rows)
-        store.connection.commit()
-    store.connection.execute('DELETE FROM state')
-    store.connection.commit()
+    # The bulk load is fixture preparation. Keep the app's two-second write deadline intact.
+    with psycopg.connect(dsn, connect_timeout=3) as setup, setup.cursor() as cursor, cursor.copy(
+        "COPY energy_manager.events(at,kind,body,observed_at) FROM STDIN"
+    ) as stream:
+        for index in range(events):
+            stamp = datetime.fromtimestamp(start + index * 604800 / events, UTC)
+            observation = body.replace('2026-10-23T00:00:00+00:00', stamp.isoformat())
+            stream.write_row((stamp, 'measurement', observation, stamp))
     decoded = len(json.dumps(json_data(snapshot)).encode())
-    store.close()
     return decoded, start, start + 604800
 
 
@@ -82,13 +83,12 @@ class TimedActuator(FakeActuator):
         await super().apply(command, generation, observation)
 
 
-async def run(events: int, output: Path | None) -> None:
+async def run(dsn: str, events: int, output: Path | None) -> None:
     directory = create_run('diagnostics-stress', output)
     print(f'SYNTHETIC output: {directory}', flush=True)
-    path = directory / 'synthetic.sqlite'
-    decoded, start, end = await asyncio.to_thread(seed, path, events)
-    source_bytes = path.stat().st_size
-    store = Store(path)
+    store = Store(dsn, directory)
+    decoded, start, end = await asyncio.to_thread(seed, store, dsn, events)
+    source_bytes = store.connection.execute("SELECT pg_database_size(current_database())").fetchone()[0]
     snapshot = demo_snapshot()
     application = Application(store, snapshot=snapshot, policy=replace(snapshot.policy, control_period_seconds=1.0))
     actuator = TimedActuator()
@@ -104,9 +104,9 @@ async def run(events: int, output: Path | None) -> None:
     stop = threading.Event()
     writes = [0]
     def writer() -> None:
-        with sqlite3.connect(path, timeout=3) as db:
+        with psycopg.connect(dsn, connect_timeout=3) as db:
             while not stop.wait(.05):
-                db.execute('INSERT INTO events(at,kind,body) VALUES (?,?,?)',
+                db.execute('INSERT INTO energy_manager.events(at,kind,body) VALUES (%s,%s,%s)',
                            (datetime.now(UTC).isoformat(), 'hardware_control', '{"enabled":false}'))
                 db.commit()
                 writes[0] += 1
@@ -154,7 +154,7 @@ async def run(events: int, output: Path | None) -> None:
                 count = sum(1 for line in archive.open('events.jsonl') if json.loads(line)['sequence'] <= events)
                 assert count == events
                 assert manifest['capture']['backup_started_at'] <= manifest['capture']['backup_completed_at']
-                assert all(info.filename != 'snapshot.sqlite' for info in archive.infolist())
+                assert all(info.filename.endswith(('.json', '.jsonl')) for info in archive.infolist())
             def max_tick(ticks: list[float]) -> float:
                 return max(b - a for a, b in zip(ticks, ticks[1:])) if len(ticks) > 1 else 0
             assert not application.control_task.done(), application.control_task.exception()
@@ -183,4 +183,5 @@ if __name__ == '__main__':
     parser.add_argument('--events', type=int, default=2_000_000)
     parser.add_argument('--artifacts-dir', type=Path)
     args = parser.parse_args()
-    asyncio.run(run(args.events, args.artifacts_dir))
+    with server() as admin, database(admin) as dsn:
+        asyncio.run(run(dsn, args.events, args.artifacts_dir))

@@ -9,7 +9,7 @@ import pytest
 from energymanager.domain import Capabilities, Observation, Policy, Snapshot
 from energymanager.ev_progress import EVProgress, meter_lag_kwh
 from energymanager.live_inputs import Reading
-from energymanager.store import Store
+from pg_fixture import archived, open_store
 
 
 AT = datetime(2026, 11, 8, 20, tzinfo=UTC)
@@ -34,7 +34,7 @@ def update(progress, seconds, value, *, unit="kWh", entity="sensor.synthetic_eto
 
 @pytest.mark.parametrize("connected,power", [(False, 0.), (False, 1.38), (True, 0.), (True, -.015), (True, .05)])
 def test_idle_or_disconnected_total_never_creates_unmeasured_charge(tmp_path, connected, power):
-    with closing(Store(tmp_path / "synthetic.sqlite")) as store:
+    with closing(open_store(tmp_path / "synthetic")) as store:
         progress = EVProgress(store)
         cached = replace(meter(0, 100), maximum_read_age=None)
         progress.update(sample(), cached, cached.entity_id, C, P)
@@ -51,7 +51,7 @@ def test_idle_or_disconnected_total_never_creates_unmeasured_charge(tmp_path, co
 
 @pytest.mark.parametrize("phase", [1, 3])
 def test_meter_lag_starts_with_draw_and_resets_on_increment_or_stop(tmp_path, phase):
-    with closing(Store(tmp_path / "synthetic.sqlite")) as store:
+    with closing(open_store(tmp_path / "synthetic")) as store:
         progress = EVProgress(store)
         cached = replace(meter(0, 100), maximum_read_age=None)
         progress.update(sample(), cached, cached.entity_id, C, P)
@@ -80,7 +80,7 @@ def test_meter_lag_starts_with_draw_and_resets_on_increment_or_stop(tmp_path, ph
 
 
 def test_unchanged_soc_replans_reconnections_and_restart_keep_each_increment_once(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100)
     for seconds, total in ((5, 100.1), (10, 100.2), (15, 100.2)):
@@ -90,7 +90,7 @@ def test_unchanged_soc_replans_reconnections_and_restart_keep_each_increment_onc
     assert o.ev_progress["reported_kwh"] == 22.932
     assert o.ev_observed_at is None
     store.close()
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     o = update(EVProgress(store), 20, 100.3)
     assert o.ev_kwh == pytest.approx(23.022)
     assert o.ev_progress["baseline_revision"] == 1
@@ -99,7 +99,7 @@ def test_unchanged_soc_replans_reconnections_and_restart_keep_each_increment_onc
 
 
 def test_declared_wh_kwh_and_gaps_recover_continuous_delivery(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100000, unit="Wh")
     assert update(progress, 20, None).ev_progress["usable"]
@@ -111,7 +111,7 @@ def test_declared_wh_kwh_and_gaps_recover_continuous_delivery(tmp_path):
 
 
 def test_resets_source_changes_and_bad_units_preserve_credit_without_inventing_gap(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 101)
@@ -127,7 +127,7 @@ def test_resets_source_changes_and_bad_units_preserve_credit_without_inventing_g
 
 
 def test_changed_vehicle_report_corrects_stock_with_aligned_or_conservatively_omitted_overlap(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 100.2)
@@ -144,7 +144,7 @@ def test_changed_vehicle_report_corrects_stock_with_aligned_or_conservatively_om
 
 
 def test_fresh_vehicle_fallback_never_uses_ha_read_time_as_vehicle_time(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     assert not update(progress, 0, None).ev_progress["usable"]
     o = update(progress, 5, None, soc=23.0, vehicle_at=AT)
@@ -164,7 +164,7 @@ def test_legacy_supplied_snapshot_digest_is_unchanged():
 
 
 def test_new_vehicle_timestamp_with_unchanged_rounded_soc_does_not_erase_delivery(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100)
     for second in range(5, 30, 5):
@@ -175,7 +175,7 @@ def test_new_vehicle_timestamp_with_unchanged_rounded_soc_does_not_erase_deliver
 
 
 def test_counter_before_first_soc_baseline_is_not_credited_again(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     unknown = replace(sample(), ev_state_known=False)
     progress.update(unknown, meter(0, 100), "sensor.synthetic_eto", C, P)
@@ -185,7 +185,7 @@ def test_counter_before_first_soc_baseline_is_not_credited_again(tmp_path):
 
 
 def test_fresh_soc_during_counter_gap_does_not_double_credit_overlapping_delivery(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 100.2)
@@ -198,7 +198,7 @@ def test_fresh_soc_during_counter_gap_does_not_double_credit_overlapping_deliver
 
 
 def test_known_trip_return_requires_new_vehicle_information_even_with_counter(tmp_path):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     progress.update(sample(), meter(0, 100), "sensor.synthetic_eto", C, P)
     progress.update(sample(5, connected=False), meter(5, 100), "sensor.synthetic_eto", C, P)
@@ -219,7 +219,7 @@ def test_progress_watchdog_stops_only_ev_and_keeps_the_task_for_recovery(tmp_pat
     from energymanager.ess_delivery import windows
     plan["flows"]["ess_kw"]=[1.]*len(s.intervals)
     plan["windows"]=windows(plan["intervals"],plan["flows"])
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     o = progress.update(s.observation, Reading.parse("sensor.synthetic_eto",
         {"state": "100", "attributes": {"unit_of_measurement": "kWh"}}, s.observation.at, "kWh", 30),
@@ -243,7 +243,7 @@ def test_progress_watchdog_stops_only_ev_and_keeps_the_task_for_recovery(tmp_pat
 
 @pytest.mark.parametrize("reconnect", [False, True])
 def test_stationary_total_is_valid_at_rest_but_stalled_delivery_requires_real_recovery(tmp_path, reconnect):
-    store = Store(tmp_path / "progress.sqlite")
+    store = open_store(tmp_path / "progress")
     progress = EVProgress(store)
     update(progress, 0, 100)
     assert update(progress, 60, 100).ev_progress["usable"]
@@ -266,13 +266,13 @@ def test_stationary_total_is_valid_at_rest_but_stalled_delivery_requires_real_re
 
 
 def test_return_uses_unchanged_soc_once_without_erasing_the_counter_ledger(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 100.2)
     progress.update(sample(10, connected=False), meter(10, 100.2), "sensor.synthetic_eto", C, P)
     store.close()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     returned = progress.update(sample(20), meter(20, 100.2), "sensor.synthetic_eto", C, P)
     assert returned.ev_state_known and not returned.ev_progress["reconciliation_required"]
@@ -287,7 +287,7 @@ def test_return_uses_unchanged_soc_once_without_erasing_the_counter_ledger(tmp_p
     assert not new.ev_progress["reconciliation_required"]
     assert new.ev_progress["credited_kwh"] == pytest.approx(.27)
     store.close()
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     after = update(EVProgress(store), 35, 100.4, soc=7.956)
     assert after.ev_kwh == pytest.approx(8.046)
     assert after.ev_progress["baseline_revision"] == new.ev_progress["baseline_revision"]
@@ -297,7 +297,7 @@ def test_return_uses_unchanged_soc_once_without_erasing_the_counter_ledger(tmp_p
 def test_new_lower_untimed_soc_corrects_the_frozen_incident_without_counting_old_delivery(tmp_path):
     # SYNTHETIC persisted ledger reproduces export 2b8665d... revision863.
     # The export has no full ledger; its stock/counter/credit fields are exact inputs.
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     store.put("ev_progress", {"estimated_kwh": 23.4513, "reported_kwh": 7.956,
         "soc_reference_kwh": 22.698, "credited_kwh": .7533,
         "counter_kwh": 750.182, "entity_id": "sensor.synthetic_eto", "uncertain": True})
@@ -316,7 +316,7 @@ def test_new_lower_untimed_soc_corrects_the_frozen_incident_without_counting_old
 
 
 def test_lower_untimed_soc_and_return_with_missing_counter_or_pre_departure_sample(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     lower = update(progress, 5, None, soc=7.956)
@@ -337,7 +337,7 @@ def test_lower_untimed_soc_and_return_with_missing_counter_or_pre_departure_samp
 
 @pytest.mark.parametrize("counter", [None, 100.4])
 def test_new_lower_timed_soc_omits_unaligned_delivery_and_rebases_future_counter_once(tmp_path, counter):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 100.2)
@@ -351,7 +351,7 @@ def test_new_lower_timed_soc_omits_unaligned_delivery_and_rebases_future_counter
 
 
 def test_stale_physical_sample_is_not_changed_value_evidence(tmp_path):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     o = update(progress, 5, 100.1, soc=7.956, vehicle_at=AT - timedelta(hours=1))
@@ -371,7 +371,7 @@ def test_synthetic_ford_return_and_persisted_post_trip_recover_without_a_new_sam
     back = datetime.fromisoformat("2026-12-19T12:40:10+01:00")
     entities = {key: "sensor.synthetic_" + key for key in ("connected", "ev_soc", "ev_total_kwh", "ev_phases")}
     ha = HomeAssistantAdapter("http://127.0.0.1/api", entities)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     snapshot = replace(tiny(), capabilities=C)
     app = Application(store, snapshot=snapshot, ha=ha, demo=False)
     ford = {"state": "78.5", "attributes": {"unit_of_measurement": "%"}, "last_updated": (away - timedelta(hours=1)).isoformat()}
@@ -389,7 +389,7 @@ def test_synthetic_ford_return_and_persisted_post_trip_recover_without_a_new_sam
     assert not observe(away, "off").connected
     if upgrade:
         # 6.1.0 already saw the return and persisted both halves of the pause.
-        state = store.get("ev_progress")
+        state = archived(store).get("ev_progress")
         state.update(unknown_return=True, reconcile_after=state.pop("away_since"), uncertain=True)
         store.save_ev_progress(state)
         old = store.get("ev_feedback")
@@ -421,7 +421,7 @@ def test_ford_availability_change_does_not_revoke_a_usable_plan(tmp_path):
 
     entities = {key: "sensor.synthetic_" + key for key in ("connected", "ev_soc", "ev_total_kwh", "ev_phases")}
     ha = HomeAssistantAdapter("http://127.0.0.1/api", entities)
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     app = Application(store, snapshot=replace(tiny(), capabilities=C), ha=ha, demo=False)
     app.now = lambda: AT
     ha.inputs.update({"connected": {"state": "on"}, "ev_phases": {"state": "1"}}, AT, pushed=True)
@@ -441,7 +441,7 @@ def test_ford_availability_change_does_not_revoke_a_usable_plan(tmp_path):
 
 @pytest.mark.parametrize("bad_total", [None, -1, "unavailable"])
 def test_untimed_return_waits_for_a_valid_counter_then_anchors_once(tmp_path, bad_total):
-    store = Store(tmp_path / "synthetic.sqlite")
+    store = open_store(tmp_path / "synthetic")
     progress = EVProgress(store)
     update(progress, 0, 100)
     update(progress, 5, 100, connected=False)

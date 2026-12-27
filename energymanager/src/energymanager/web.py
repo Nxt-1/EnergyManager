@@ -5,8 +5,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import logging
-import sqlite3
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from importlib.resources import files
 from typing import Any
 from urllib.parse import urlsplit
@@ -74,6 +73,92 @@ async def dashboard_response(request: web.Request, response: web.Response) -> we
     return response
 
 
+def require_access(request: web.Request) -> None:
+    peer = request.transport.get_extra_info("peername") if request.transport else None
+    ingress = (
+        peer
+        and peer[0] == "172.30.32.2"
+        and request.headers.get("X-Ingress-Path", "").startswith("/api/hassio_ingress/")
+    )
+    local = peer and peer[0] in ("127.0.0.1", "::1")
+    if not local and not ingress:
+        raise web.HTTPForbidden(text="Use local access or authenticated Supervisor ingress")
+    if local and urlsplit("http://" + request.host).hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise web.HTTPForbidden(text="Local hostname required")
+    if request.method not in ("GET", "HEAD"):
+        if request.content_type != "application/json" or request.headers.get("X-EnergyManager") != "1":
+            raise web.HTTPForbidden(text="Same-origin JSON required")
+        origin = request.headers.get("Origin")
+        if origin and urlsplit(origin).netloc != request.host:
+            raise web.HTTPForbidden(text="Origin mismatch")
+
+
+async def settings_response(request: web.Request, configuration: ConfigurationFile | None,
+                            application: Application | None = None) -> web.Response:
+    if configuration is None:
+        return web.json_response({"error": "Start EnergyManager with a configuration file to edit settings"},
+                                 status=503)
+    try:
+        if request.method == "GET":
+            result = await asyncio.to_thread(configuration.read)
+        else:
+            body = await request.json()
+            if (not isinstance(body, dict) or not isinstance(body.get("revision"), str)
+                    or not isinstance(body.get("values"), dict)):
+                raise ValueError("A settings revision and field values are required")
+            result = await asyncio.to_thread(configuration.save, body["revision"], body["values"])
+            if application is None:
+                return web.json_response(result, headers={"Cache-Control": "no-store"})
+            if not application.demo and not application.configuration_error:
+                key = configuration.routing_settings().get("api_key", "")
+                if key != application.trips.maps_key:
+                    application.trips.maps_key = key
+                    application.trips.force_routes = True
+                    application.trips.wake.set()
+            application.store.event("configuration_saved", {
+                "revision": result["revision"], "fields": sorted(body["values"]),
+                "restart_required": result["restart_required"],
+            })
+    except ConfigurationConflict as exc:
+        return web.json_response({"error": str(exc)}, status=409)
+    except SettingsValidationError as exc:
+        return web.json_response({"error": str(exc), "errors": exc.errors}, status=400)
+    except OSError as exc:
+        return web.json_response({"error": f"Cannot access configuration file: {exc.strerror}"}, status=500)
+    return web.json_response(result, headers={"Cache-Control": "no-store"})
+
+
+async def asset(request: web.Request, default: str = "index.html") -> web.Response:
+    if "version" in request.match_info and request.match_info["version"] != __version__:
+        raise web.HTTPConflict(text="EnergyManager was updated. Reload the dashboard.")
+    name = request.match_info.get("name", default)
+    if name not in ("market.js", "diagnostics.js", "trip-calendar.js", "fullcalendar.global.min.js", "fullcalendar-luxon.global.min.js", "luxon.min.js",
+                    "index.html", "recovery.html", "recovery.js", "app.js", "settings.js", "display.js", "date-time.js",
+                    "datetime-picker.js", "ev-schedule.js", "style.css", "ha-card.js",
+                    "application-view.js", "peak-display.js", "ha-history.js", "view.html", "native-dashboard.js", "native-dashboard.css",
+                    "native-live.js", "ess-timeline.js", "graph-history.js", "graph-cursor.js", "dashboard-client.js", "planning-activity.js",
+                    "text-selection.js", "ev-status.js", "session-details.js", "appliance-profiles.js", "profile-chart.js", "appliance-deadline.js"):
+        raise web.HTTPNotFound()
+    content_type = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[
+        name.rsplit(".", 1)[1]
+    ]
+    response = web.Response(
+        body=files("energymanager").joinpath("assets", name).read_bytes(), content_type=content_type
+    )
+    response.headers.update(
+        {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-cache",
+            "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'",
+        }
+    )
+    return await dashboard_response(request, response)
+
+
+async def database_ready(request: web.Request) -> web.Response:
+    return web.json_response({"available": True, "backend": "PostgreSQL"}, headers={"Cache-Control": "no-store"})
+
+
 def create_web(application: Application, *, configuration: ConfigurationFile | None = None) -> web.Application:
     if configuration:
         application.hardware = HardwareControl(application, configuration)
@@ -107,23 +192,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 raise web.HTTPInternalServerError() from None
             application.trips.referee_selection_changed()
             return web.Response(text="Calendar authorized. Return to EnergyManager to select your calendars.")
-        peer = request.transport.get_extra_info("peername") if request.transport else None
-        ingress = (
-            peer
-            and peer[0] == "172.30.32.2"
-            and request.headers.get("X-Ingress-Path", "").startswith("/api/hassio_ingress/")
-        )
-        local = peer and peer[0] in ("127.0.0.1", "::1")
-        if not local and not ingress:
-            raise web.HTTPForbidden(text="Use local access or authenticated Supervisor ingress")
-        if local and urlsplit("http://" + request.host).hostname not in ("localhost", "127.0.0.1", "::1"):
-            raise web.HTTPForbidden(text="Local hostname required")
-        if request.method not in ("GET", "HEAD"):
-            if request.content_type != "application/json" or request.headers.get("X-EnergyManager") != "1":
-                raise web.HTTPForbidden(text="Same-origin JSON required")
-            origin = request.headers.get("Origin")
-            if origin and urlsplit(origin).netloc != request.host:
-                raise web.HTTPForbidden(text="Origin mismatch")
+        require_access(request)
         try:
             return await handler(request)
         except (ValueError, TypeError, KeyError, StopIteration) as exc:
@@ -138,13 +207,10 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
     )
     archive_readers = asyncio.Semaphore(2)
 
-    async def postgres_archive_read(reader: Callable[..., Any], *args: Any) -> Any:
-        if not application.store.postgres:
-            return reader(*args)
+    async def archive_read(reader: Callable[..., Any], *args: Any) -> Any:
         async with archive_readers:
             return await asyncio.to_thread(reader, *args)
     diagnostics = Diagnostics(application.store, application.policy.timezone)
-    diagnostics_cleanup: asyncio.Task[None] | None = None
 
     async def market_prices(request: web.Request) -> web.Response:
         async with archive_readers:
@@ -162,11 +228,11 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def archived_meters(request: web.Request) -> web.Response:
-        if not application.store.postgres or not application.ha:
+        if not application.ha:
             raise web.HTTPNotFound()
         mappings = {**application.ha.entities, **application.archive_meters}
         try:
-            result = await postgres_archive_read(meter_evidence, application.store, mappings)
+            result = await archive_read(meter_evidence, application.store, mappings)
         except TimeoutError:
             raise StorageUnavailable("Meter history took too long to load.") from None
         return web.json_response(result, headers={"Cache-Control": "no-store"})
@@ -185,7 +251,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             raise ValueError("Confirm the reset of EV consumption learning.")
         try:
             await application.ev_learning.reset(application.now().timestamp())
-        except (OSError, sqlite3.Error, TimeoutError, StorageUnavailable):
+        except (OSError, TimeoutError, StorageUnavailable):
             raise StorageUnavailable("Could not confirm the learning reset. Check Diagnostics.") from None
         return await diagnostics_status(request)
 
@@ -381,35 +447,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response({"result": result})
 
     async def settings(request: web.Request) -> web.Response:
-        if configuration is None:
-            return web.json_response({"error": "Start EnergyManager with a configuration file to edit settings"},
-                                     status=503)
-        try:
-            if request.method == "GET":
-                result = await asyncio.to_thread(configuration.read)
-            else:
-                body = await request.json()
-                if (not isinstance(body, dict) or not isinstance(body.get("revision"), str)
-                        or not isinstance(body.get("values"), dict)):
-                    raise ValueError("A settings revision and field values are required")
-                result = await asyncio.to_thread(configuration.save, body["revision"], body["values"])
-                if not application.demo and not application.configuration_error:
-                    key = configuration.routing_settings().get("api_key", "")
-                    if key != application.trips.maps_key:
-                        application.trips.maps_key = key
-                        application.trips.force_routes = True
-                        application.trips.wake.set()
-                application.store.event("configuration_saved", {
-                    "revision": result["revision"], "fields": sorted(body["values"]),
-                    "restart_required": result["restart_required"],
-                })
-        except ConfigurationConflict as exc:
-            return web.json_response({"error": str(exc)}, status=409)
-        except SettingsValidationError as exc:
-            return web.json_response({"error": str(exc), "errors": exc.errors}, status=400)
-        except OSError as exc:
-            return web.json_response({"error": f"Cannot access configuration file: {exc.strerror}"}, status=500)
-        return web.json_response(result, headers={"Cache-Control": "no-store"})
+        return await settings_response(request, configuration, application)
 
     async def entities(request: web.Request) -> web.Response:
         if configuration is None:
@@ -440,7 +478,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         now = application.now()
         try:
             result = await application.daily_estimates.recorded(now)
-        except (TimeoutError, sqlite3.OperationalError) as exc:
+        except TimeoutError as exc:
             return web.json_response({"error": f"Daily energy unavailable: {exc}"}, status=503)
         estimate = application.daily_estimates.view(now)
         result["estimate"] = estimate
@@ -458,7 +496,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                     application.policy.measurement_max_age_seconds,
                     application.snapshot.capabilities.ev_capacity_kwh,
                     application.snapshot.capabilities.ess_capacity_kwh, application.demo)
-            except (TimeoutError, sqlite3.OperationalError, StorageUnavailable) as exc:
+            except (TimeoutError, StorageUnavailable) as exc:
                 return web.json_response({"error": f"Archive history unavailable: {exc}"}, status=503)
         return await dashboard_response(request, web.json_response(result, headers={"Cache-Control": "no-store"}))
 
@@ -473,7 +511,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             raise ValueError("A hardware control state is required")
         try:
             return web.json_response(await application.hardware.set_requested(body["enabled"]))
-        except (RuntimeError, OSError, sqlite3.Error) as exc:
+        except (RuntimeError, OSError) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
     async def ev_control(request: web.Request) -> web.Response:
@@ -484,7 +522,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             raise ValueError("An EV control state is required")
         try:
             return web.json_response(await application.hardware.set_ev_requested(body["enabled"]))
-        except (RuntimeError, OSError, sqlite3.Error) as exc:
+        except (RuntimeError, OSError) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
     async def ev_phase(request: web.Request) -> web.Response:
@@ -533,11 +571,11 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(application.request_plan("manual", restart=True), status=202)
 
     async def decisions(request: web.Request) -> web.Response:
-        return web.json_response(await postgres_archive_read(application.store.decisions),
+        return web.json_response(await archive_read(application.store.decisions),
                                  headers={"Cache-Control": "no-store"})
 
     async def decision(request: web.Request) -> web.Response:
-        value = await postgres_archive_read(application.store.decision, request.match_info["id"])
+        value = await archive_read(application.store.decision, request.match_info["id"])
         if value is None:
             raise web.HTTPNotFound()
         headers = {"Cache-Control": "no-store"}
@@ -554,20 +592,20 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         return web.json_response(value, headers=headers)
 
     async def events(request: web.Request) -> web.Response:
-        return web.json_response(await postgres_archive_read(application.store.events))
+        return web.json_response(await archive_read(application.store.events))
 
     async def ev_incidents(request: web.Request) -> web.Response:
-        return web.json_response(await postgres_archive_read(application.store.ev_incidents),
+        return web.json_response(await archive_read(application.store.ev_incidents),
                                  headers={"Cache-Control": "no-store"})
 
     async def ev_report(request: web.Request) -> web.Response:
-        incident = await postgres_archive_read(application.store.ev_incident, request.match_info["id"])
+        incident = await archive_read(application.store.ev_incident, request.match_info["id"])
         if incident is None:
             raise web.HTTPNotFound()
         try:
             async with archive_readers:
                 report = await asyncio.to_thread(incident_report, application.store, incident, application.now())
-        except (TimeoutError, sqlite3.Error, StorageUnavailable) as exc:
+        except (TimeoutError, StorageUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=503)
         return web.json_response(report, headers={"Cache-Control": "no-store"})
 
@@ -606,7 +644,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         try:
             result = await application.appliance_profiles.profile_detail(
                 request.match_info["machine"], request.match_info["program"])
-        except (TimeoutError, sqlite3.OperationalError) as exc:
+        except TimeoutError as exc:
             return web.json_response({"error": f"Profile unavailable: {exc}"}, status=503)
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
@@ -641,32 +679,6 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 raise web.HTTPNotFound()
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
-    async def asset(request: web.Request) -> web.Response:
-        if "version" in request.match_info and request.match_info["version"] != __version__:
-            raise web.HTTPConflict(text="EnergyManager was updated. Reload the dashboard.")
-        name = request.match_info.get("name", "index.html")
-        if name not in ("market.js", "diagnostics.js", "trip-calendar.js", "fullcalendar.global.min.js", "fullcalendar-luxon.global.min.js", "luxon.min.js",
-                        "index.html", "app.js", "settings.js", "display.js", "date-time.js",
-                        "datetime-picker.js", "ev-schedule.js", "style.css", "ha-card.js",
-                        "application-view.js", "peak-display.js", "ha-history.js", "view.html", "native-dashboard.js", "native-dashboard.css",
-                        "native-live.js", "ess-timeline.js", "graph-history.js", "graph-cursor.js", "dashboard-client.js", "planning-activity.js",
-                        "text-selection.js", "ev-status.js", "session-details.js", "appliance-profiles.js", "profile-chart.js", "appliance-deadline.js"):
-            raise web.HTTPNotFound()
-        content_type = {"html": "text/html", "js": "text/javascript", "css": "text/css"}[
-            name.rsplit(".", 1)[1]
-        ]
-        response = web.Response(
-            body=files("energymanager").joinpath("assets", name).read_bytes(), content_type=content_type
-        )
-        response.headers.update(
-            {
-                "X-Content-Type-Options": "nosniff",
-                "Cache-Control": "no-cache",
-                "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'self'",
-            }
-        )
-        return await dashboard_response(request, response)
-
     app.add_routes(
         [
             web.post("/api/ev/calendar/push", trip_calendar),
@@ -694,6 +706,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             web.post("/api/diagnostics/{id}/{action}", diagnostics_action),
             web.get("/api/diagnostics/{id}/download/{member}", diagnostics_download),
             web.get("/api/state", state),
+            web.get("/api/database", database_ready),
             web.get("/api/daily-energy", energy),
             web.get("/api/history", history),
             web.get("/api/dashboard", dashboard),
@@ -724,23 +737,22 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             await asyncio.sleep(30)
             await asyncio.to_thread(diagnostics.expire)
 
-    async def start(app: web.Application) -> None:
-        nonlocal diagnostics_cleanup
+    async def lifetime(app: web.Application) -> AsyncIterator[None]:
         await asyncio.to_thread(diagnostics.initialize)
-        diagnostics_cleanup = asyncio.create_task(clean_diagnostics())
-        await application.start()
-        market = getattr(application.store, "market", None)
-        if market:
-            market.start()
+        cleanup_task = asyncio.create_task(clean_diagnostics())
+        try:
+            await application.start()
+            if application.store.market:
+                application.store.market.start()
+            yield
+        finally:
+            cleanup_task.cancel()
+            await asyncio.gather(cleanup_task, return_exceptions=True)
+            try:
+                await diagnostics.close()
+                await application.close()
+            finally:
+                application.store.close()
 
-    async def stop(app: web.Application) -> None:
-        if diagnostics_cleanup:
-            diagnostics_cleanup.cancel()
-            await asyncio.gather(diagnostics_cleanup, return_exceptions=True)
-        await diagnostics.close()
-        await application.close()
-        application.store.close()
-
-    app.on_startup.append(start)
-    app.on_cleanup.append(stop)
+    app.cleanup_ctx.append(lifetime)
     return app

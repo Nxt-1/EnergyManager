@@ -124,14 +124,14 @@ async def test_real_full_recalculation_keeps_the_running_command_with_a_soc_lead
     import asyncio
     from time import monotonic
     from energymanager.service import Application
-    from energymanager.store import Store
+    from pg_fixture import archived, open_store
 
     s, plan = example()
     target = plan["flows"]["ev_energy"][-1]
     s = replace(s, goals=(replace(s.goals[0], target_soc_percent=target / s.capabilities.ev_capacity_kwh * 100),),
                 policy=replace(s.policy, planning_budget_seconds=4, daily_soc_percent=0),
                 observation=replace(s.observation, ev_kwh=24.6, ev_power_kw=2.3))
-    store = Store(tmp_path / "synthetic-recalculation.sqlite")
+    store = open_store(tmp_path / "synthetic-recalculation")
     s = replace(s,intervals=(*s.intervals,replace(s.intervals[-1], start=s.intervals[-1].end,end=s.observation.at+timedelta(days=7))))
     app = Application(store, snapshot=s, policy=s.policy,demo=False)
     origin = monotonic()
@@ -145,7 +145,7 @@ async def test_real_full_recalculation_keeps_the_running_command_with_a_soc_lead
                 if app.current_command is not None:
                     assert app.current_command.current_a == 10
                 await asyncio.sleep(.05)
-        before_replacement = [event["body"] for event in store.events(1000)
+        before_replacement = [event["body"] for event in archived(store).events(1000)
                               if event["kind"] == "commanded_dry_run" and event["body"]["plan_id"] == plan["id"]]
         assert before_replacement and all(row["current_a"] == 10 for row in before_replacement)
         assert app.accepted["input_digest"]
