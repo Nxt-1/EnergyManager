@@ -2,11 +2,19 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.17
+
+**P1 boundaries.** The 24 and 27 December exports and calibration trace showed four decreases 5.3–6.2 seconds before a clock boundary at the available sampling resolution. Replaying changes at observation times preserved closing totals of 29.5, 13.25, 9 and 244.25 Wh. The next quarters opened with 1.5, 0, 0 and 8 Wh respectively. The last total then advanced to 11.25 Wh. These times describe the recorded observations. They do not establish the meter's clock offset or a billed peak change.
+
+**EV continuity.** The [27 December incident replay](#6214) reproduced the roughly 90-second stop on 6.2.16. With the same recorded inputs, reconstructed grid updates and accepted plans, 6.2.17 requested 6 A on all 71 decisions, including 51 previously at zero. This comparison checks the command, leaving physical response unverified.
+
+**Synthetic checks.** [Meter, planning and charger tests](../tests/test_p1_meter_control.py) cover missing or inconsistent reset evidence, late totals, connection loss, current readback lag, full rated exposure and a 90-second P1 wait on each phase setting. Both simulated go-e sessions stayed at 6 A without further writes. [Prospective protection](../tests/test_ev_start_coverage.py) also checks the next quarter's remaining budget.
+
 ## 6.2.16
 
 **Measured EV power.** The 27 December Puma and go-e traces starting at 13:33:58 and 14:09:00 UTC provide one pass on each phase setting. The first run stopped after capturing all one-phase points. The second supplied all three-phase points. Each integer current from 6 to 16 A contributed nine charger readings in the stable part of the step. The [22 medians](../src/energymanager/ev_power.py) give a mean absolute error of 4.1 W when withholding each of the 198 readings in turn. Rated power gives 328.6 W, a single fitted factor 94.9 W and a factor per phase 42.5 W. These readings measure consistency within one session. Grid voltage, battery conditions and other vehicles can change the result.
 
-**27 December replay.** All four offline plans met seven goals each. The 12:47 capture used its original 240 s budget. Both versions requested 1 phase and 6 A at the start. Across the week, the calibrated forecast allocates about 11 h 26 min of positive power instead of 9 h 39 min to deliver 11.99 kWh to the battery. Applying the measured powers to the original commands predicts only 10.13 kWh. The application independently verified both schedules. All four archived 6.2.12 decisions still validated under their original model and were rejected against calibrated inputs. The [controller tests](../tests/test_ev_power.py) retain full-rated electrical checks during starts and steady operation. The P1 wait is a separate issue.
+**27 December replay.** All four offline plans met seven goals each. The 12:47 capture used its original 240 s budget. Both versions requested 1 phase and 6 A at the start. Across the week, the calibrated forecast allocates about 11 h 26 min of positive power instead of 9 h 39 min to deliver 11.99 kWh to the battery. Applying the measured powers to the original commands predicts only 10.13 kWh. The application independently verified both schedules. All four archived 6.2.12 decisions still validated under their original model and were rejected against calibrated inputs. The [controller tests](../tests/test_ev_power.py) retain full-rated electrical checks during starts and steady operation. The [P1 wait](#6217) was addressed separately.
 
 **Frozen comparison.** The baseline was `5aacb04`, with the same solver as 6.2.14. Frozen input, eligibility, prior state and budgets matched apart from the power model. Each plan had to pass the normal checks. No simulated later battery stock or peak was copied from the original schedule.
 

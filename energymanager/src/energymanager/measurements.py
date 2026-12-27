@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
-from .domain import DEFAULT_ESS_RECOVERY_HYSTERESIS_PP
+from .domain import DEFAULT_ESS_RECOVERY_HYSTERESIS_PP, instant
 
 
 def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
@@ -53,6 +53,47 @@ def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
 
 class HousePowerMismatch(ValueError):
     """Independently valid inputs produced an implausible house estimate."""
+
+
+@dataclass(frozen=True)
+class QuarterReset:
+    """Two P1 samples bracketing an early fall of the cumulative quarter counter."""
+
+    previous_at: datetime
+    previous_kwh: float
+    first_at: datetime
+    first_kwh: float
+
+    @property
+    def boundary(self) -> datetime:
+        start = self.first_at.replace(minute=self.first_at.minute // 15 * 15, second=0, microsecond=0)
+        return start + timedelta(minutes=15)
+
+    @classmethod
+    def from_capture(cls, data: dict[str, Any]) -> QuarterReset:
+        if not isinstance(data, dict) or any(
+            type(data.get(key)) not in (int, float) or not math.isfinite(data[key])
+            for key in ("previous_kwh", "first_kwh")
+        ) or not all(isinstance(data.get(key), str) for key in ("previous_at", "first_at")):
+            raise ValueError("Invalid P1 quarter reset evidence")
+        return cls(instant(data["previous_at"]), data["previous_kwh"], instant(data["first_at"]), data["first_kwh"])
+
+
+def plausible_quarter_import(
+    start: datetime, sampled: datetime, energy: float, grid_kw: float, max_age: float, reset: QuarterReset | None
+) -> bool:
+    if not energy or energy <= grid_kw * (sampled - start).total_seconds() / 3600:
+        return True
+    if not reset or reset.boundary != start:
+        return False
+    # Bound energy on either side of the first new reading. No general allowance
+    # for samples from a previous quarter or a late reset with a new timestamp.
+    earliest = max(reset.previous_at, start - timedelta(seconds=max_age))
+    return (start - timedelta(minutes=15) <= reset.previous_at
+            and earliest < reset.first_at <= sampled
+            and 0 <= reset.first_kwh < reset.previous_kwh
+            and reset.first_kwh <= grid_kw * (reset.first_at - earliest).total_seconds() / 3600
+            and 0 <= energy - reset.first_kwh <= grid_kw * (sampled - reset.first_at).total_seconds() / 3600)
 
 
 @dataclass(frozen=True)

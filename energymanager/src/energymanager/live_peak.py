@@ -16,7 +16,7 @@ from .ev_timing import CURRENT_STEP_SECONDS, ROUTINE_OFF_SECONDS, routine_off_re
 
 def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
                observation: Observation, policy: Policy, connection_kw: float, *,
-               outstanding_ev_kw: float = 0.) -> bool:
+               outstanding_ev_kw: float = 0., next_prefix_kwh: float = 0.) -> bool:
     """Check remaining joint imports through the complete noninterruptible tail."""
     task = plan["appliance"]
     start = instant(task["planned_start"])
@@ -77,7 +77,7 @@ def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
                 return False
             prefix += energy
             cursor = until
-        q, prefix = end, 0.
+        q, prefix = end, next_prefix_kwh if q == first else 0.
     return True
 
 
@@ -108,6 +108,7 @@ class DirectPeak:
     unassisted_import_kw: float | None = None
     retained_supply_kw: float = 0.
     net_demand_at_meter_kw: float | None = None
+    next_prefix_kwh: float = 0.
 
     @property
     def ev_support_confirmed(self) -> bool:
@@ -258,10 +259,19 @@ class LivePeak:
         off = at + timedelta(seconds=hold)
         if off > deadline:
             return "Too little confirmed charging time for a restart"
-        if direct and not direct.can_increase_ev and power > o.ev_power_kw:
-            return direct.ev_meter_wait
-        response = self.p.measurement_max_age_seconds + self.p.control_period_seconds
+        rows, flows = plan["intervals"], plan["flows"]
+        phase = 3 if flows["three"][position] else 1
         step = o.ev_phases * self.c.voltage / 1000
+        if direct and not direct.can_increase_ev:
+            # Compare settings during a P1 wait. Draw can fall to zero at an unchanged limit.
+            limit = state.get("issued_current_a")
+            if limit is None:
+                limit = state.get("current_a")
+            if (direct.prefix_at is None or not issued or not limit or not o.ev_phase_known
+                    or phase != o.ev_phases or state.get("acknowledged_phase", o.ev_phases) != phase
+                    or "phase" in pending or state.get("selector_transitioning") or power > step * limit + 1e-9):
+                return direct.ev_meter_wait
+        response = self.p.measurement_max_age_seconds + self.p.control_period_seconds
         outstanding = max(o.ev_power_kw, power)
         if issued:
             outstanding = max(outstanding, step * (state.get("current_a") or 0),
@@ -276,8 +286,6 @@ class LivePeak:
         zone = ZoneInfo(self.p.timezone)
         quarter = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         cursor = at
-        rows, flows = plan["intervals"], plan["flows"]
-        phase = 3 if flows["three"][position] else 1
         prefix = self.protected_prefix(plan, at, direct.prefix_at if direct else o.at)
         if direct:
             prefix = max(prefix, direct.prefix_kwh)
@@ -332,7 +340,7 @@ class LivePeak:
                     return "Charging would exceed this quarter’s peak limit"
                 prefix += demand * hours
                 cursor = until
-            quarter, prefix = boundary, 0.
+            quarter, prefix = boundary, direct.next_prefix_kwh if direct and quarter <= at else 0.
         return None
 
     def project(self, o: Observation, at: datetime, plan: dict[str, Any] | None,

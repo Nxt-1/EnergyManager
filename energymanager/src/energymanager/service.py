@@ -420,6 +420,10 @@ class Application:
             prior_commands=prior.get("commands",[]) if self.ev_valid and prior.get("revision")==self.revision else [],
             prior_run=prior.get("appliance") if prior.get("revision")==self.revision else None,
             previous=prior.get("id"),expected=json_data(expected),answer=self.store.get("v6.answer"))
+        if ha and ha.quarter_reset and self.observation.quarter_import_kwh:
+            elapsed = (ha.meter_time(at) - ha.quarter_reset.boundary).total_seconds()
+            if self.observation.quarter_import_kwh > prepared.capabilities.grid_connection_kw * elapsed / 3600:
+                meta["quarter_reset"] = json_data(ha.quarter_reset)
         if isolated:
             meta["excluded_ev"] = {"charger": charger, "reason": "EV charging fault"}
             meta["prior_commands"] = []
@@ -1911,9 +1915,10 @@ class Application:
         samples = self.observation_times()
         if samples:
             observation = replace(observation, at=min(samples[0], observation.at))
+        ha = self.live_ha
         return bool(task.get("accounting_end") and task.get("planned_start")
                     and start_fits(plan, grants, at, observation, self.policy, self.controller.c.grid_connection_kw,
-                                   outstanding_ev_kw=outstanding))
+                                   outstanding_ev_kw=outstanding, next_prefix_kwh=ha.next_quarter_import(at) if ha else 0.))
 
     def decision_scope(self, observed: Observation | None = None) -> str:
         o = observed or self.observation

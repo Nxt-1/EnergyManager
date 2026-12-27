@@ -393,18 +393,12 @@ class FastControl:
         else:
             self.deviation_since = None
         if direct:
-            # Projection and the per-amp exposure check bound actual grid demand.
-            # The ESS tracking target includes requested EV power and is not an independent cap.
-            if not direct.can_increase_ev:
-                ev = min(ev, max(0., o.ev_power_kw))
             self.peak_evidence["import_kw"] = direct.import_kw
         if not o.ev_phase_known or not o.connected or not ev_valid or not o.ev_state_known or not progress_usable:
             ev = 0.0
         minimum = c.minimum_current_a * phases * c.voltage / 1000
         wait_reason = f"Available power is below the {c.minimum_current_a} A minimum in {phases}-phase mode"
-        if direct and not direct.can_increase_ev and o.ev_power_kw < minimum:
-            wait_reason = direct.ev_meter_wait
-        elif projection.ev_kw + 1e-9 < minimum and protective_reduction:
+        if projection.ev_kw + 1e-9 < minimum and protective_reduction:
             wait_reason = f"Quarter-hour peak limit leaves less than {c.minimum_current_a} A for charging"
         amps = min(c.maximum_current_a, math.floor((ev + 1e-9) * 1000 / (c.voltage * phases)))
         if amps < c.minimum_current_a:

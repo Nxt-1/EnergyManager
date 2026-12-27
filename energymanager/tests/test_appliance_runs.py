@@ -147,6 +147,7 @@ async def test_default_v6_bosch_start_reaches_the_fake_home_connect_service(mana
         app.revoked_members=set()
         app.grant_revision=app.live_residual=None
         app.pending_decision={}
+        app.live_ha=None  # The fixture supplies quarter totals directly without a P1 subscription.
         app.observation_times=lambda:None
         app.start_permitted=Application.start_permitted.__get__(app)
         app.ev_progress_current=Application.ev_progress_current.__get__(app)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 from uuid import uuid4
@@ -15,7 +15,7 @@ import aiohttp
 from .domain import Capabilities, Goal, Interval, Observation, Policy, Snapshot, instant, time_grid
 from .forecasts import apply_requirements, daily_goals
 from .ha_subscription import HASubscription
-from .measurements import MeasurementOptions
+from .measurements import MeasurementOptions, QuarterReset, plausible_quarter_import
 from .live_inputs import LiveInputs, Reading
 from .live_peak import DirectPeak
 
@@ -82,6 +82,7 @@ class HomeAssistantAdapter:
             self.token, measurement_max_age_seconds,
         )
         self.subscribed = False
+        self.quarter_reset: QuarterReset | None = None
         self.ess_response: Reading | None = None
         self.p1_sample: Reading | None = None
         self.ess_at_meter_kw: float | None = None
@@ -187,6 +188,7 @@ class HomeAssistantAdapter:
         if not self.subscription.ready:
             self.last_observation = None
             self.inputs.readings.clear()
+            self.quarter_reset = None
             self.ess_response = self.p1_sample = None
             self.ess_at_meter_kw = self.ess_at_meter_time = None
             self.net_demand_at_meter_kw = None
@@ -197,12 +199,15 @@ class HomeAssistantAdapter:
 
         previous_ess = self.inputs.readings.get("ess_kw")
         previous_meter = self.inputs.readings.get("grid_import_kw")
+        previous_quarter = self.inputs.readings.get("quarter_import_kwh")
         values = {
             key: self.subscription.rows.get(entity, {"state": "unavailable"})
             for key, entity in self.entities.items()
             if entity in entities or key not in self.inputs.readings
         }
         self.inputs.update(values, at, pushed=True)
+        if "quarter_import_kwh" in values:
+            self.observe_quarter_reset(previous_quarter, at)
         new_import = values.get("grid_import_kw", {}).get("state_received_at") == at
         new_export = values.get("grid_export_kw", {}).get("state_received_at") == at
         # Ordinary household support follows signed grid power. A later inverter
@@ -311,26 +316,60 @@ class HomeAssistantAdapter:
             view["connection"] = {"ready": self.subscription.ready, "issue": self.subscription.error or None}
         return view
 
+    def observe_quarter_reset(self, previous: Reading | None, at: datetime) -> None:
+        current = self.inputs.readings["quarter_import_kwh"]
+        if (not previous or previous.error or current.error or self.options.house_source != "separate_grid"
+                or self.options.quarter_source == "elapsed_average"
+                or not isinstance(previous.value, float) or not isinstance(current.value, float)):
+            self.quarter_reset = None
+            return
+        if current.value >= previous.value:
+            return
+        self.quarter_reset = None
+        if self.subscription.rows[current.entity_id].get("state_received_at") != at:
+            return
+        before = min(previous.received_at, previous.reported_at or previous.received_at)
+        sampled = self.meter_time(at)
+        reset = QuarterReset(before, self.options.quarter_energy(previous.value, before),
+                             sampled, self.options.quarter_energy(current.value, sampled))
+        if (reset.boundary - timedelta(minutes=15) <= before < sampled <= at < reset.boundary
+                and (reset.boundary - sampled).total_seconds() <= self.measurement_max_age_seconds):
+            self.quarter_reset = reset
+
     def meter_time(self, at: datetime) -> datetime:
+        if self.quarter_reset and at < self.quarter_reset.boundary:
+            return self.quarter_reset.previous_at
         # Attribute-only pushes and rereads do not advance the P1 clock.
         counter = self.inputs.readings["quarter_import_kwh"]
         row = self.subscription.rows.get(counter.entity_id, {})
         received = row.get("state_received_at", counter.received_at)
         return min(at, received, counter.reported_at or received)
 
+    def quarter_import(self, value: float, at: datetime) -> float:
+        if self.quarter_reset and at < self.quarter_reset.boundary:
+            return self.quarter_reset.previous_kwh
+        return self.options.quarter_energy(value, self.meter_time(at) if self.subscribed else at)
+
+    def next_quarter_import(self, at: datetime) -> float:
+        if self.quarter_reset and at < self.quarter_reset.boundary:
+            return self.options.quarter_energy(self.inputs.number("quarter_import_kwh", at), at)
+        return 0.
+
     def planning_quarter_pending(self, c: Capabilities, at: datetime, observation: Observation) -> bool:
         """Wait for a usable quarter counter before freezing the live worker inputs."""
         if not self.subscription.ready or observation.quality != "measured":
             return False
+        if self.quarter_reset and observation.at < self.quarter_reset.boundary:
+            return True  # Wait for the clock boundary before freezing the new meter total.
         sampled = self.meter_time(at)
         value = self.inputs.number("quarter_import_kwh", at)
         energy = self.options.quarter_energy(value, sampled)
         start = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         # Match the worker's bound at sample time. Never pair an older observation
         # with the timestamp of an unapplied push. A steady zero remains valid.
-        return (energy != observation.quarter_import_kwh
-                or bool(value and sampled < start)
-                or energy > c.grid_connection_kw * max(0., (sampled - start).total_seconds()) / 3600)
+        return energy != observation.quarter_import_kwh or not plausible_quarter_import(
+            start, sampled, energy, c.grid_connection_kw, self.measurement_max_age_seconds, self.quarter_reset
+        )
 
     def direct_peak(
         self, c: Capabilities, at: datetime, ess_sent_at: datetime | None = None, *,
@@ -349,10 +388,10 @@ class HomeAssistantAdapter:
             return None
         quarter_at = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
         counter_at = self.meter_time(at)
-        prefix = self.options.quarter_energy(quarter, counter_at)
-        elapsed_hours = max(0.0, (counter_at - quarter_at).total_seconds()) / 3600
-        # A delayed meter reset can report a prior-quarter total with a current timestamp.
-        prefix_known = (not quarter or counter_at >= quarter_at) and prefix <= c.grid_connection_kw * elapsed_hours
+        prefix = self.quarter_import(quarter, at)
+        prefix_known = plausible_quarter_import(
+            quarter_at, counter_at, prefix, c.grid_connection_kw, self.measurement_max_age_seconds, self.quarter_reset
+        )
         if not prefix_known:
             prefix = 0.0  # Keep direct grid power available for LivePeak's import estimate.
         meter = self.p1_sample
@@ -412,6 +451,7 @@ class HomeAssistantAdapter:
             except (KeyError, ValueError):
                 pass  # Export evidence is optional for independent peak protection.
         return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
+                          next_prefix_kwh=self.next_quarter_import(at),
                           solar_surplus_kw=surplus,
                           net_demand_at_meter_kw=self.net_demand_at_meter_kw,
                           measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None,
@@ -470,7 +510,7 @@ class HomeAssistantAdapter:
         ev_kw, ess_kw = number("ev_kw"), number("ess_kw")
         pv_ac_kw = number("pv_ac_kw")
         house_kw = self.inputs.house_power(at)
-        quarter_kwh = self.options.quarter_energy(number("quarter_import_kwh"), self.meter_time(at) if self.subscribed else at)
+        quarter_kwh = self.quarter_import(number("quarter_import_kwh"), at)
         ess_kwh = number("ess_soc") / 100 * c.ess_capacity_kwh
         if not 0 <= ess_kwh <= c.ess_capacity_kwh:
             raise ValueError("ESS state of charge outside physical bounds")

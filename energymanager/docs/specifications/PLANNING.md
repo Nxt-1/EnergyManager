@@ -33,6 +33,8 @@ Goal generation is independent of schedule selection. Each accepted task exposes
 
 Before starting a live calculation, check the [quarter import reading](INPUTS.md#meter-boundaries) at its meter timestamp. If a positive reading belongs to the previous quarter, exceeds the energy possible at sample time, or a new value has not reached the observation yet, keep the latest request waiting for the quarter meter. A valid unchanged zero remains usable. Show the wait without recording a failed calculation. Existing schedule authority continues under its normal checks and live grid protection stays active. The first usable observation wakes the request automatically with fresh inputs and the full calculation budget. Later requests supersede earlier ones. Missing or invalid inputs still follow normal input handling, and worker validation remains mandatory.
 
+During an [early P1 reset](INPUTS.md#meter-boundaries), hold new calculations until the first observation on or after the clock boundary. If the measured total needs the early reset to be plausible, include the two readings bracketing the drop in the frozen request. The worker independently checks them before accepting the total. Preserve the ordinary schedule times, objective and energy accounting.
+
 A [washer forecast](APPLIANCES.md#washer-demand-and-reserve) is passive input to
 the next ordinary snapshot. Start, phase evidence, released capacity and completion
 do not initiate, cancel or replace calculations. Freeze identity, contributors,

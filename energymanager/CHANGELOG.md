@@ -1,3 +1,9 @@
+## 6.2.17 - P1 quarter resets and EV charging continuity
+
+- When the P1 counter resets early, EnergyManager keeps protecting the closing quarter and counts the new reading in the next quarter. Schedule times stay unchanged.
+- While waiting for P1 confirmation, the go-e can maintain or lower its active current on the same phase. Starts and increases still need confirmed capacity. Peak and connection limits still apply at the full current setting.
+- No settings changes are required.
+
 ## 6.2.16 - Measured charging power for the Ford Puma
 
 - Charging plans now use the power measured on the Puma and go-e at each setting from 6 to 16 A on one or three phases. At 1 phase and 6 A, for example, the planner expects 1,165.7 W. It can allow more time or choose a higher setting to meet a deadline.

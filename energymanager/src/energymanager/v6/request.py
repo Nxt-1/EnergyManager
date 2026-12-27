@@ -15,6 +15,7 @@ from ..appliance_plan import CycleCurve
 from ..domain import Capabilities, Goal, Observation, Policy, encode, instant, time_grid
 from ..ess_reserve import EssReserve
 from ..ev_timing import require_current_execution
+from ..measurements import QuarterReset, plausible_quarter_import
 from ..required_work import work_origin, update_windows
 from .delivery import PowerSpan
 
@@ -511,10 +512,12 @@ class Request(_FrozenBytes):
             ):
                 raise ValueError(f"Invalid observation evidence for {r.field}")
             if r.field == "quarter_import_kwh" and r.value:
-                elapsed = (
-                    instant(r.sampled) - quarter(self.start, ZoneInfo(self.policy.timezone))
-                ).total_seconds()
-                if r.value > caps.grid_connection_kw * elapsed / 3600:
+                evidence = execution.get("capture", {}).get("quarter_reset")
+                reset = QuarterReset.from_capture(evidence) if evidence is not None else None
+                if not plausible_quarter_import(
+                    quarter(self.start, ZoneInfo(self.policy.timezone)), instant(r.sampled), r.value,
+                    caps.grid_connection_kw, self.policy.measurement_max_age_seconds, reset
+                ):
                     raise ValueError("Implausible quarter prefix")
         indexed = {(e.kind, e.identity): e.at for e in self.events}
         cursor = self.start

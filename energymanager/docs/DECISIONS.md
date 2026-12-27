@@ -2,6 +2,8 @@
 
 Read the linked specification for the requirement. This record preserves why consequential choices were made.
 
+**27 December 2026 · P1 and charger settings.** The P1 counter reset several seconds early with a variable lead. Use [the observed decrease](specifications/INPUTS.md#meter-boundaries) to attribute the new total while keeping the clock schedule. The Puma drew 1,184 W at a 6 A setting with a 1,380 W rated limit. Converting that reading back to whole amps incorrectly stopped the session. Use [the active setting](specifications/LIVE_CONTROL.md#quarter-hour-protection) to identify an increase and continue checking the full electrical exposure. See the [replays](VERIFICATION.md#6217).
+
 **27 December 2026 · Ford Puma charging power.** The difference between rated and metered AC power varies by current and phase. A single efficiency adjustment would conflate the charger reading with losses between that meter and the battery. Use the [measured AC levels](specifications/EV.md#planning-forecast) to predict delivery. Keep independent electrical limits for control. [Calibration and paired schedules](VERIFICATION.md#6216) include a replay of the old commands.
 
 **27 December 2026 — ESS household support.** Adding one P1 import value to successive inverter readings made the controller increase its target as the inverter responded. [Pair the readings for ordinary support](specifications/ESS.md#planned-dispatch-and-delivery) while retaining current measurements for other decisions. [Incident replay](VERIFICATION.md#6214) covers the original gap and the return to export.

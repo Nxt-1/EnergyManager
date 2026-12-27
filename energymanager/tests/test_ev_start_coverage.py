@@ -94,6 +94,12 @@ def test_exposure_invariant_across_row_splits(width):
     assert split(width, 12, response=False).current_a == 0
 
 
+def test_early_p1_energy_already_uses_part_of_the_next_quarter():
+    assert split(8, 12, following=2.47).current_a == 6
+    cmd = split(8, 12, following=2.47, meter=dict(next_prefix_kwh=.008))
+    assert not cmd.current_a and "next quarter-hour" in cmd.reason
+
+
 def test_phase_preparation_reports_the_limiting_check():
     at = datetime(2026, 12, 21, 21, 14, 30, tzinfo=UTC)
     for command, detail in [
