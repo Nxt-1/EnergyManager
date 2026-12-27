@@ -22,6 +22,7 @@ jobs:
     outputs:
       verified_run: ${{ steps.candidate.outputs.run_url }}
       publish: ${{ steps.release.outputs.publish }}
+      python_digest: ${{ steps.release.outputs.python_digest }}
     steps:
       - name: Find passing CI on the exact candidate
         id: candidate
@@ -50,7 +51,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Detect an image release
+      - name: Detect an app release or a change to the Python base
         id: release
         if: github.ref == 'refs/heads/main'
         env:
@@ -71,8 +72,37 @@ jobs:
             if [[ -n "$changed" ]]; then
               publish=true
             fi
+            # Only a new FROM pin needs a copy. App releases also edit BUILD_VERSION.
+            digest=$(git diff "$BEFORE" "$GITHUB_SHA" -- energymanager/Dockerfile |
+              sed -n 's|^+FROM ghcr\.io/nxt-1/energymanager-python@||p')
+            if [[ -n "$digest" ]]; then
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+              echo "python_digest=$digest" >> "$GITHUB_OUTPUT"
+            fi
           fi
           echo "publish=${publish:-false}" >> "$GITHUB_OUTPUT"
+
+  mirror:
+    needs: plan
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      needs.plan.outputs.verified_run == '' && needs.plan.outputs.python_digest != ''
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - name: Mirror the approved Python linux/amd64 manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ needs.plan.outputs.python_digest }}
+        shell: bash
+        run: |
+          image=ghcr.io/nxt-1/energymanager-python
+          printf '%s' "$GH_TOKEN" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          skopeo copy --preserve-digests --retry-times 2 "docker://docker.io/library/python@$DIGEST" \
+            "docker://$image:amd64-${DIGEST#sha256:}"
+          skopeo inspect --no-tags "docker://$image@$DIGEST" |
+            jq -e --arg digest "$DIGEST" '.Digest == $digest and .Os == "linux" and .Architecture == "amd64"'
 
   checks:
     needs: plan
@@ -147,6 +177,26 @@ jobs:
       - name: Build Python package
         run: python -m build --no-isolation energymanager
 
+  image:
+    needs: [plan, mirror]
+    if: >-
+      needs.plan.result == 'success' && needs.plan.outputs.verified_run == '' &&
+      (needs.plan.outputs.python_digest == '' || needs.mirror.result == 'success') && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+      - *setup_python
+      - *postgres_tools
+      - name: Log in to GHCR for the pinned Python base
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and verify the release Dockerfile without publication
         run: bash energymanager/tools/verify_image.sh
 
@@ -181,7 +231,7 @@ jobs:
           fi
 
   test:
-    needs: [plan, checks, fixtures]
+    needs: [plan, checks, fixtures, image]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -190,6 +240,7 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           CHECKS_RESULT: ${{ needs.checks.result }}
           FIXTURES_RESULT: ${{ needs.fixtures.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
           VERIFIED_RUN: ${{ needs.plan.outputs.verified_run }}
         shell: bash
         run: |
@@ -197,12 +248,14 @@ jobs:
           if [[ -n "$VERIFIED_RUN" ]]; then
             echo "Reused passing CI on $GITHUB_SHA: $VERIFIED_RUN"
           else
-            [[ "$CHECKS_RESULT" == "success" && "$FIXTURES_RESULT" == "success" ]]
+            [[ "$CHECKS_RESULT" == "success" && "$FIXTURES_RESULT" == "success" && "$IMAGE_RESULT" == "success" ]]
           fi
 
   publish:
     needs: [plan, test]
-    if: github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true'
+    if: >-
+      github.ref == 'refs/heads/main' && needs.plan.outputs.publish == 'true' &&
+      needs.test.result == 'success' && !cancelled()
     permissions:
       contents: read
       packages: write

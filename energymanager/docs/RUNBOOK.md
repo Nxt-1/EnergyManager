@@ -271,7 +271,10 @@ commands, checks and build targets. Use those sources rather than a copied test 
 For an authorized release, reconcile published main and verify the integrated
 revision locally. For small fixes authorized for publication, fast-forward main
 with the versioned commit in one push. This also works from an isolated branch.
-CI runs the checks and both offline fixtures in parallel, then publishes on success.
+CI runs the checks, both offline fixtures and Docker image verification in parallel.
+The `test` gate requires all of them before publication. If only `image` fails,
+rerun failed jobs to repeat image verification and its dependent jobs while
+keeping the successful application tests.
 If CI fails, the commit is on main but publication is blocked. Investigate the failure.
 If only CI is authorized, keep the changes off main and avoid triggering publication.
 
@@ -301,12 +304,23 @@ dispatch CI on main with `publish` enabled. Inspect the workflow at the revision
 being released. Documentation-only changes require no application version bump or
 image release.
 
-The Dockerfile pulls Python from Amazon ECR Public. The publication workflow pulls
-BuildKit from Google's mirror. Both use digest pins so builds can use the same
-images when Docker Hub authentication fails. When refreshing either pin, compare
-the upstream image index for `python:3.13-slim` or `moby/buildkit:buildx-stable-1`
-with its mirror and verify the linux/amd64 manifest and layers. Update the digest
-in the Dockerfile or publication workflow. Tag updates alone do not refresh a pin.
+CI and publication use the same [Dockerfile](../Dockerfile). Its `FROM` line pins
+the linux/amd64 manifest of the official `python:3.13-slim` image in
+`ghcr.io/nxt-1/energymanager-python`. The image job logs in with read access.
+For local builds, log in to GHCR with package read access if the package is private.
+
+To update Python, inspect the upstream index and verify its linux/amd64 manifest,
+configuration and layers. Put that platform manifest digest in `FROM`. A main
+push changing the pin runs `mirror` before `image`. It copies that exact manifest
+from Docker Hub, keeps a digest-specific tag and verifies the GHCR digest and
+platform. A version-only edit skips the copy. A branch or pull request can only
+use a pin already mirrored. For branch-first testing, copy the approved digest
+with the same `skopeo` commands before the branch push. An exact verified branch
+run also covers the base for a fast-forward to main.
+
+Publication still pulls BuildKit from Google's mirror. When refreshing its pin,
+compare the upstream `moby/buildkit:buildx-stable-1` index, linux/amd64 manifest
+and layers with the mirror, then update the digest in the publication workflow.
 
 Build locally with `--outdir` in an external run directory. Verify packaged runtime
 code/assets/defaults against the intended source, and import the built wheel from an
