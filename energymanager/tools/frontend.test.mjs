@@ -1888,6 +1888,31 @@ test('task power levels preserve seconds in partial interval boundaries', () => 
   assert.doesNotMatch(markup, /GMT|UTC|Brussels/);
 });
 
+test('daily readings keep individual gaps, last good times and estimates separate from refresh errors', () => {
+  const state = {now:'2026-12-27T11:40:00Z', policy:{timezone:'Europe/Brussels'},
+    daily_estimate:{date:'2026-12-27',timezone:'Europe/Brussels',kind:'midnight',
+      captured_at:'2026-12-26T23:00:00Z',kwh:{house:19.22}}};
+  const summary = {date:'2026-12-27', timezone:'Europe/Brussels', partial:true, as_of:state.now,
+    kwh:{import:11.77, house:8.1, solar_ac:0, solar_dc:null},
+    channels:{import:{partial:false,as_of:state.now},house:{partial:true,as_of:'2026-12-27T11:39:10Z'},
+      solar_ac:{partial:false,as_of:state.now},solar_dc:{partial:true,as_of:null}}};
+  const [ac,dc] = dailyEnergyRows(summary,'solar',state);
+  assert.deepEqual([ac.actual,ac.partial,dc.actual,dc.partial,dc.recordedAt],['0.00',false,'—',true,null]);
+  assert.match(dailyEnergyRows(summary,'house',state)[0].status,/12:39:10.*missing/);
+  const stale = {...summary,power_error:'TimeoutError: SYNTHETIC archive timeout'};
+  const [house] = dailyEnergyRows(stale,'house',state);
+  assert.deepEqual([house.actual,house.predicted,house.partial],['8.10','19.22',true]);
+  assert.equal(house.status,'Power readings through 12:39:10. Update timed out. Retrying.');
+  assert.equal(dailyEnergyRows(stale,'solar',state)[0].partial,true);
+  const [grid] = dailyEnergyRows(stale,'grid',state);
+  assert.deepEqual([grid.actual,grid.partial,grid.error],['11.77',false,'']);
+  const [offline] = dailyEnergyRows({...summary,refreshFailed:true},'grid',state);
+  assert.equal(offline.actual,grid.actual);
+  assert.match(offline.status,/12:40:00.*Update failed/);
+  const [tomorrow] = dailyEnergyRows(stale,'house',{...state,now:'2026-12-27T23:00:00Z'});
+  assert.deepEqual([tomorrow.actual,tomorrow.partial,tomorrow.status],['—',false,'']);
+});
+
 test('P1 energy rows keep independent meter availability, provenance and coverage', () => {
   const state = {now:'2026-10-31T12:00:00Z', demo:false, policy:{timezone:'Europe/Brussels'}};
   const summary = {date:'2026-10-31', timezone:'Europe/Brussels', demo:false,

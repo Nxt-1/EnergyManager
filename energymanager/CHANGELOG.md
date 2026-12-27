@@ -1,3 +1,9 @@
+## 6.2.13 - Faster daily energy totals
+
+- Overview updates today's Solar, House, ESS and EV totals from recent readings. After a restart, it rebuilds the totals in smaller steps.
+- A missing reading only affects totals that depend on it. The ◐ mark shows which rows are incomplete.
+- If an update fails, the last totals stay visible. Hover over the row to see when the readings stopped. Updates retry automatically.
+
 ## 6.2.12 - Washing machine ready alerts
 
 - EnergyManager sends one phone alert when the readings indicate that your laundry is ready, usually about three minutes after the final spin. This works even if you didn't arm a recording.

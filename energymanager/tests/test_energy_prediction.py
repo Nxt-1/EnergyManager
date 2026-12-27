@@ -161,6 +161,39 @@ async def test_missing_or_future_plan_cannot_be_labelled_midnight(tmp_path):
     store.close()
 
 
+async def test_retained_power_cannot_be_frozen_into_a_first_available_estimate(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from energymanager.service import Application
+    from energymanager.store import Store
+    from test_first_slice import tiny
+
+    summary, plan = prediction_fixture()
+    now = datetime.fromisoformat(summary["as_of"])
+    store = Store(tmp_path / "synthetic.sqlite")
+    app = Application(store, snapshot=tiny(), demo=False)
+    app.now = lambda: now
+    app.accepted, app.revision, app.ess_valid = plan, 2, True
+    app.observation = replace(app.observation, at=now)
+    store.event("measurement", replace(app.observation, at=now - timedelta(seconds=10)))
+    power = await app.daily_estimates.power(now)
+    assert power["kwh"]["house"] > 0
+    now += timedelta(seconds=5)
+    app.daily_estimates.read_at = 0
+
+    def fail(*args):
+        raise TimeoutError("SYNTHETIC archive timeout")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("energymanager.daily_estimates.daily_energy", fail)
+        await app.daily_estimates.capture()
+        assert app.daily_estimates.view(now) is None
+        assert (await app.daily_estimates.recorded(now))["kwh"]["house"] == power["kwh"]["house"]
+    app.daily_estimates.read_at = 0
+    await app.daily_estimates.capture()
+    assert app.daily_estimates.view(now)["basis_at"] == now.isoformat()
+    store.close()
+
+
 async def test_slow_daily_archive_reads_coalesce_without_blocking_live_state(tmp_path, monkeypatch):
     import asyncio
     import threading

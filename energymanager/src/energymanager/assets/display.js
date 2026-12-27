@@ -64,12 +64,23 @@ export function dailyEnergyRows(summary, key, state) {
     house: [['', 'house', 'Household energy']], ev: [['', 'ev', 'EV charging energy']]
   };
   const number = value => Number.isFinite(value) ? value.toFixed(2) : '—';
-  return definitions[key].map(([symbol, name, label]) => ({symbol, label, name,
-    actual: number(current ? summary.kwh?.[name] : null), predicted: number(prediction?.[name]),
-    partial: current && !!(summary.channels?.[name]?.partial ?? summary.partial), capture,
-    source: current ? summary.channels?.[name]?.source ?? summary.power_source ?? summary.source : '',
-    error: current ? summary.channels?.[name]?.error ?? (key === 'grid' ? '' : summary.power_error ?? '') : '',
-    recordedAt: current ? summary.channels?.[name]?.as_of ?? summary.as_of : null}));
+  const refreshError = current && (summary.refreshFailed || (key !== 'grid' && summary.power_error));
+  return definitions[key].map(([symbol, name, label]) => {
+    const channel = current ? summary.channels?.[name] : null;
+    const value = current ? summary.kwh?.[name] : null;
+    const recordedAt = Number.isFinite(value) ? channel?.as_of ?? summary.as_of : null;
+    const partial = current && !!(refreshError || (channel?.partial ?? summary.partial));
+    let error = channel?.error ?? '';
+    if (refreshError) {
+      error = /timeout|timed out/i.test(refreshError) ? 'Update timed out. Retrying.' : 'Update failed. Retrying.';
+    }
+    const source = key === 'grid' ? 'Readings' : state.demo ? 'Demo readings' : 'Power readings';
+    const recorded = recordedAt ? `${source} through ${contextualTime(recordedAt, timezone, now, true)}.` : '';
+    const coverage = partial && !refreshError ? 'Some readings are missing.' : '';
+    const status = [recorded, coverage, localText(error, timezone, true)].filter(Boolean).join(' ');
+    return {symbol, label, name, actual: number(value), predicted: number(prediction?.[name]), partial, capture,
+      source: current ? channel?.source ?? summary.power_source ?? summary.source : '', error, recordedAt, status};
+  });
 }
 
 export function connectionIcon(connected) {

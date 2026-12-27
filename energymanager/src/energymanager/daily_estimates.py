@@ -9,7 +9,8 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
-from .energy import daily_energy, end_of_day_energy
+from .domain import instant
+from .energy import POWER_KEYS, PowerTotals, daily_energy, end_of_day_energy
 from .grid_energy import GridEnergy
 from .store import StorageUnavailable
 
@@ -24,7 +25,9 @@ class DailyEstimates:
         self.task: asyncio.Task[None] | None = None
         self.read_lock = asyncio.Lock()
         self.actual: dict[str, Any] | None = None
-        self.actual_key: str | None = None
+        self.actual_key: tuple[str, float] | None = None
+        self.requested_at: datetime | None = None
+        self.checkpoint = PowerTotals()
         self.read_at = 0.0
         self.error: str | None = None
 
@@ -48,32 +51,49 @@ class DailyEstimates:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
 
-    async def recorded(self, at: datetime) -> dict[str, Any]:
-        """Coalesce archive readers and keep expensive integration outside the control loop."""
+    async def power(self, at: datetime) -> dict[str, Any]:
+        """Coalesce dashboard and background reads without blocking the control loop."""
         async with self.read_lock:
-            key = self.key(at)
-            if self.actual is not None and key == self.actual_key and monotonic() - self.read_at < 30:
-                return dict(self.actual)
             app = self.application
+            age = app.policy.measurement_max_age_seconds
+            key = (self.key(at), age)
+            previous = self.actual if key == self.actual_key else None
+            if self.requested_at is not None and self.requested_at > instant(at):
+                previous = None
+            if previous is not None and monotonic() - self.read_at < 30:
+                return previous
+
+            # A cancelled or failed reader must not advance the shared checkpoint.
+            checkpoint = self.checkpoint.copy() if previous is not None else PowerTotals()
             try:
                 result = await asyncio.to_thread(daily_energy, app.store, at, app.policy.timezone,
-                                                 app.policy.measurement_max_age_seconds, app.demo)
+                                                 age, app.demo, checkpoint)
             except (TimeoutError, sqlite3.OperationalError, StorageUnavailable) as exc:
-                # Meter totals must remain readable if the separate power archive is unavailable.
-                result = {"date": at.astimezone(ZoneInfo(app.policy.timezone)).date().isoformat(),
-                          "timezone": app.policy.timezone, "demo": app.demo, "as_of": at.isoformat(),
-                          "kwh": None, "partial": True, "source": "Power archive unavailable",
-                          "power_error": f"{type(exc).__name__}: {exc}"}
-            channels = await self.grid.refresh(at)
-            if result["kwh"] is not None or any(row["kwh"] is not None for row in channels.values()):
-                result["kwh"] = dict(result["kwh"] or dict.fromkeys(
-                    ("solar", "solar_ac", "solar_dc", "house", "ev", "ess_charge", "ess_discharge")))
-                result["kwh"].update({key: row["kwh"] for key, row in channels.items()})
-            result["channels"] = channels
-            result["power_source"] = result["source"]
-            result["source"] = "P1 cumulative energy counters; other channels: " + result["source"]
+                result = dict(previous) if previous is not None else {
+                    "date": at.astimezone(ZoneInfo(app.policy.timezone)).date().isoformat(),
+                    "timezone": app.policy.timezone, "demo": app.demo, "as_of": at.isoformat(),
+                    "kwh": None, "source": "Power archive unavailable",
+                }
+                result["partial"] = True
+                result["power_error"] = f"{type(exc).__name__}: {exc}"
+                result["channels"] = {name: {**row, "partial": True}
+                                      for name, row in result.get("channels", {}).items()}
+                if previous is None:
+                    self.checkpoint = PowerTotals()
+            else:
+                self.checkpoint = checkpoint
+            self.requested_at = instant(at)
             self.actual, self.actual_key, self.read_at = result, key, monotonic()
-            return dict(result)
+            return result
+
+    async def recorded(self, at: datetime) -> dict[str, Any]:
+        power = await self.power(at)
+        grid = await self.grid.refresh(at)
+        values = dict(power["kwh"] or dict.fromkeys(POWER_KEYS))
+        values.update({key: row["kwh"] for key, row in grid.items()})
+        return {**power, "kwh": values if any(value is not None for value in values.values()) else None,
+                "channels": {**power.get("channels", {}), **grid}, "power_source": power["source"],
+                "source": "P1 cumulative energy counters; other channels: " + power["source"]}
 
     async def capture(self) -> None:
         app = self.application
@@ -102,6 +122,8 @@ class DailyEstimates:
         if totals is None:
             # Starting/upgrading later cannot manufacture a forecast that existed at midnight.
             summary = await self.recorded(now)
+            if summary.get("power_error"):
+                return  # A stale display subtotal cannot be frozen into today's prediction.
             totals = end_of_day_energy(summary, plan, revision, maximum_age, efficiency)
             kind = "first_available"
         if totals is None or self.key(now) != self.key(app.now()) or plan is not app.accepted or revision != app.revision:
@@ -120,6 +142,7 @@ class DailyEstimates:
             try:
                 await self.grid.refresh(self.application.now())
                 await self.capture()
+                await self.power(self.application.now())
                 self.error = None
             except (OSError, sqlite3.Error, StorageUnavailable, TimeoutError, ValueError, KeyError) as exc:
                 message = f"Daily estimate unavailable: {type(exc).__name__}: {exc}"

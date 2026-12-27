@@ -561,9 +561,14 @@ export async function mountApplication(root, options = {}) {
       const rows = dailyEnergyRows(energy.data, key, state).map(row => {
         const source = {import:'grid_import_kwh',export:'grid_export_kwh',solar_ac:'pv_ac_kw',solar_dc:'pv_dc_kw',
           ess_charge:'ess_kw',ess_discharge:'ess_kw',house:'house',ev:'ev_kw'}[row.name];
-        const coverage = row.partial ? ' Partial recorded coverage.' : '';
-        const recorded = row.recordedAt ? ` Recorded through ${evIncidentTime(row.recordedAt, state.policy.timezone)}.` : '';
-        return `<span class="energy-row" title="${esc(row.label)}: recorded today ⇢ fixed day-end estimate. ${esc(row.capture + ' ' + row.source + '. ' + localText(row.error, state.policy.timezone, true))}${recorded}${coverage}" aria-label="${esc(row.label)}: ${row.actual} kWh recorded, ${row.predicted} kWh fixed day-end estimate${row.partial ? ', partial coverage' : ''}"><span class="energy-symbol" aria-hidden="true">${row.symbol}</span>${measured(row.actual, source, row.label)}<span class="prediction-arrow" aria-hidden="true">⇢</span><span data-history-unavailable title="Forecast; not a measured HA entity">${row.predicted}</span><span class="energy-unit">kWh${row.partial ? ' ◐' : ''}</span></span>`;
+        const title = [`${row.label} today.`, row.status, key === 'grid' && row.source ? `${row.source}.` : '',
+          `⇢ ${row.capture}`].filter(Boolean).join(' ');
+        const label = `${row.label}, ${row.actual} kWh recorded, ${row.predicted} kWh fixed day-end estimate. ${row.status}`;
+        return `<span class="energy-row" role="group" title="${esc(title)}" aria-label="${esc(label)}">`
+          + `<span class="energy-symbol" aria-hidden="true">${row.symbol}</span>${measured(row.actual, source, row.label)}`
+          + `<span class="prediction-arrow" aria-hidden="true">⇢</span>`
+          + `<span data-history-unavailable title="Fixed day-end estimate">${row.predicted}</span>`
+          + `<span class="energy-unit">kWh${row.partial ? ' ◐' : ''}</span></span>`;
       }).join('');
       const warning = issues.map(issue => localText(userMessage(issue), state.policy.timezone)).join('; ');
       const content = `<span class="live-label muted">${name}${key === 'ev' ? measured(connectionIcon(connected), 'connected', 'EV connection') : ''}</span><strong style="color:${colors[key]}">${measured(unit==='W'?watts(value):num(value,0), ({ess:'ess_soc',ev:'ev_soc'}[key] || key), name)} <small style="display:inline;font-size:13px">${unit}</small></strong>${compact ? `<small class="live-components">${compact}</small>` : ''}<div class="daily-energy">${rows}</div>${issues.length ? `<span class="input-warning" title="${esc(warning)}" aria-label="${esc(warning)}">⚠</span>` : ''}${unit==='%' && value !== null ?`<div class="meter"><i style="width:${Math.max(0,Math.min(100,value))}%;background:${colors[key]}"></i></div>`:''}`;
@@ -696,7 +701,7 @@ export async function mountApplication(root, options = {}) {
       const result = await api('daily-energy');
       if (energy.key === key) energy.data = result;
     } catch {
-      // Retain the last dated subtotal; its tooltip states how far it was recorded.
+      if (energy.key === key && energy.data) energy.data = {...energy.data, refreshFailed: true};
     } finally {
       if (!lifecycle.signal.aborted && !viewLocked()) renderLive();
     }

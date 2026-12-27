@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 import math
+from contextlib import closing
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
-from zoneinfo import ZoneInfo
+from typing import Any, Generator, Iterator
 from time import monotonic
+from zoneinfo import ZoneInfo
 
 from .domain import instant
 from .store import Store, read_history
 
 
 def measurements(path: Path | Store, start: datetime, end: datetime, *,
-                 timeout_seconds: float | None = None) -> Iterator[dict[str, Any]]:
+                 timeout_seconds: float | None = None) -> Generator[dict[str, Any], None, None]:
     """Stream archived observations in observation-time order."""
     timeout = timeout_seconds or 5
     deadline = monotonic() + timeout
@@ -53,58 +55,119 @@ def measurements(path: Path | Store, start: datetime, end: datetime, *,
             yield previous
 
 
-def power_components(sample: dict[str, Any]) -> dict[str, float] | None:
-    keys = ("house_kw", "pv_ac_kw", "pv_dc_kw", "ev_power_kw", "ess_power_kw")
-    values: list[float] = []
-    for key in keys:
+POWER_KEYS = ("solar", "solar_ac", "solar_dc", "house", "ev", "ess_charge", "ess_discharge")
+# Leave room inside the five-second archive deadline even when reads slow down.
+DAILY_BATCH_SECONDS = 2
+
+
+def _valid_powers(sample: dict[str, Any]) -> dict[str, float]:
+    powers: dict[str, float] = {}
+    for key, name in (("pv_ac_kw", "solar_ac"), ("pv_dc_kw", "solar_dc"), ("house_kw", "house"),
+                      ("ev_power_kw", "ev"), ("ess_power_kw", "ess")):
         value = sample.get(key)
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-            return None
-        values.append(float(value))
-    house, ac, dc, ev, ess = values
-    if min(house, ac, dc) < 0:
-        return None
-    return {"solar": ac + dc,
-            "solar_ac": ac, "solar_dc": dc, "house": house, "ev": ev,
-            "ess_charge": max(0, -ess), "ess_discharge": max(0, ess)}
+            continue
+        if name == "ess":
+            powers["ess_charge"] = max(0., -value)
+            powers["ess_discharge"] = max(0., value)
+        elif name == "ev" or value >= 0:
+            powers[name] = value
+    if "solar_ac" in powers and "solar_dc" in powers:
+        powers["solar"] = powers["solar_ac"] + powers["solar_dc"]
+    return powers
+
+
+def power_components(sample: dict[str, Any]) -> dict[str, float] | None:
+    """The graph's legacy grid calculation still requires a complete observation."""
+    powers = _valid_powers(sample)
+    return powers if len(powers) == len(POWER_KEYS) else None
+
+
+def _daily_samples(path: Path | Store, start: datetime, end: datetime) -> Iterator[tuple[datetime, dict[str, Any]]]:
+    previous = None
+    while True:
+        restart_at = monotonic() + DAILY_BATCH_SECONDS
+        with closing(measurements(path, start, end, timeout_seconds=5)) as rows:
+            for sample in rows:
+                at = instant(sample["at"])
+                # Inclusive archive bounds and SQLite's millisecond rounding can repeat a boundary.
+                if at < start or at > end or (previous is not None and at <= previous):
+                    continue
+                yield at, sample
+                previous = at
+                if monotonic() >= restart_at:
+                    start = at
+                    break
+            else:
+                return
+
+
+@dataclass
+class PowerTotals:
+    """Energy before the reading at cursor. Its duration is still open."""
+    cursor: datetime | None = None
+    kwh: dict[str, float] = field(default_factory=lambda: dict.fromkeys(POWER_KEYS, 0.))
+    covered: dict[str, float] = field(default_factory=lambda: dict.fromkeys(POWER_KEYS, 0.))
+    through: dict[str, datetime] = field(default_factory=dict)
+    complete_seconds: float = 0.
+
+    def copy(self) -> PowerTotals:
+        return PowerTotals(self.cursor, self.kwh.copy(), self.covered.copy(), self.through.copy(), self.complete_seconds)
+
+    def integrate(self, sample: dict[str, Any], midnight: datetime, end: datetime, max_age: timedelta,
+                  demo: bool) -> None:
+        assert self.cursor is not None
+        right = min(end, self.cursor + max_age)
+        seconds = (right - max(midnight, self.cursor)).total_seconds()
+        if seconds <= 0:
+            return
+        quality = sample.get("quality")
+        # A live frame can have valid individual readings despite a failed combined observation.
+        independent = not demo and quality == "unknown" and "source_readings" in sample
+        if not independent and quality != ("SYNTHETIC" if demo else "measured"):
+            return
+        powers = _valid_powers(sample)
+        if len(powers) == len(POWER_KEYS):
+            self.complete_seconds += seconds
+        for key, power in powers.items():
+            self.kwh[key] += power * seconds / 3600
+            self.covered[key] += seconds
+            self.through[key] = right
 
 
 def daily_energy(path: Path | Store, now: datetime, timezone: str, max_age_seconds: float,
-                 demo: bool) -> dict[str, Any]:
-    """Integrate sample-held power only while its validated read is still fresh."""
+                 demo: bool, checkpoint: PowerTotals | None = None) -> dict[str, Any]:
+    """Advance the caller's closed intervals and include a provisional tail only in this result."""
     now = instant(now)
     local = now.astimezone(ZoneInfo(timezone))
     start = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
-    totals = dict.fromkeys(("solar", "solar_ac", "solar_dc", "house", "ev",
-                            "ess_charge", "ess_discharge"), 0.0)
-    covered = 0.0
-    previous: dict[str, Any] | None = None
-
-    def integrate(sample: dict[str, Any], until: datetime) -> None:
-        nonlocal covered
-        at = instant(sample["at"])
-        left = max(start, at)
-        right = min(now, until, at + timedelta(seconds=max_age_seconds))
-        if right <= left or sample.get("quality") != ("SYNTHETIC" if demo else "measured"):
-            return
-        powers = power_components(sample)
-        if powers is None:
-            return
-        seconds = (right - left).total_seconds()
-        covered += seconds
-        for key, power in powers.items():
-            totals[key] += power * seconds / 3600
-
-    for sample in measurements(path, start - timedelta(seconds=max_age_seconds), now, timeout_seconds=5):
+    age = timedelta(seconds=max_age_seconds)
+    totals = checkpoint if checkpoint is not None else PowerTotals()
+    previous = None
+    for at, sample in _daily_samples(path, totals.cursor or start - age, now):
+        # Replay the freshness window next time, including the last reading before it.
+        # This also keeps an asynchronous writer's uncommitted tail out of the checkpoint.
+        if totals is checkpoint and at > now - age:
+            totals = totals.copy()
         if previous is not None:
-            integrate(previous, instant(sample["at"]))
+            totals.integrate(previous, start, at, age, demo)
+        totals.cursor = at
         previous = sample
     if previous is not None:
-        integrate(previous, now)
+        if totals is checkpoint:
+            totals = totals.copy()
+        totals.integrate(previous, start, now, age, demo)
     elapsed = (now - start).total_seconds()
+    values = {key: value if key in totals.through else None for key, value in totals.kwh.items()}
+    channels = {
+        key: {"kwh": values[key], "covered_seconds": seconds, "partial": elapsed - seconds > 1,
+              "as_of": totals.through[key].isoformat() if key in totals.through else None}
+        for key, seconds in totals.covered.items()
+    }
     return {"date": local.date().isoformat(), "timezone": timezone, "demo": demo, "as_of": now.isoformat(),
-            "kwh": {**totals, "import": None, "export": None} if covered > 0 else None, "covered_seconds": covered,
-            "elapsed_seconds": elapsed, "partial": elapsed - covered > 1,
+            "kwh": {**values, "import": None, "export": None} if totals.through else None,
+            "channels": channels, "covered_seconds": totals.complete_seconds,
+            "elapsed_seconds": elapsed, "partial": elapsed - totals.complete_seconds > 1,
             "source": "SYNTHETIC power integration" if demo else "Recorded power integration"}
 
 

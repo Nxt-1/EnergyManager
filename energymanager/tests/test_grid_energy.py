@@ -238,6 +238,68 @@ async def test_power_archive_timeout_does_not_hide_valid_p1_counters(meter_app, 
     assert not result["channels"]["import"]["partial"]
 
 
+async def test_failed_refresh_keeps_dated_power_only_and_recovery_counts_once(meter_app, monkeypatch):
+    from energymanager import energy
+
+    app, data, midnight = meter_app
+    data["now"] = midnight + timedelta(seconds=60)
+    for second in range(0, 131, 10):
+        app.store.event("measurement", replace(tiny().observation, at=midnight + timedelta(seconds=second)))
+    first = await refresh(app)
+    assert not first["channels"]["house"]["partial"]
+    assert first["kwh"]["house"] == pytest.approx(.4 * 60 / 3600)
+
+    original = energy.measurements
+
+    def interrupted(*args, **kwargs):
+        for index, row in enumerate(original(*args, **kwargs)):
+            if index == 4:
+                raise TimeoutError("SYNTHETIC timeout after partial progress")
+            yield row
+
+    data.update(now=midnight + timedelta(seconds=120), **{"import": 10026.5})
+    with monkeypatch.context() as patch:
+        patch.setattr(energy, "measurements", interrupted)
+        for _ in range(2):
+            stale = await refresh(app)
+            assert "timeout" in stale["power_error"]
+            assert stale["kwh"]["house"] == first["kwh"]["house"]
+            assert stale["as_of"] == first["as_of"] == stale["channels"]["house"]["as_of"]
+            assert stale["channels"]["house"]["partial"] and not first["channels"]["house"]["partial"]
+            assert stale["kwh"]["import"] == pytest.approx(3.5)
+            assert not stale["channels"]["import"]["partial"]
+            assert stale["channels"]["import"]["as_of"] == data["now"].isoformat()
+    data["now"] += timedelta(seconds=10)
+    recovered = await refresh(app)
+    assert "power_error" not in recovered and not recovered["partial"]
+    assert recovered["kwh"]["house"] == pytest.approx(.4 * 130 / 3600)
+    assert recovered["channels"]["house"]["covered_seconds"] == 130
+
+
+@pytest.mark.parametrize("change", ["midnight", "timezone", "demo", "max_age", "rewind"])
+async def test_failed_refresh_never_reuses_incompatible_power_totals(meter_app, monkeypatch, change):
+    app, data, _ = meter_app
+    app.store.event("measurement", replace(tiny().observation, at=data["now"] - timedelta(seconds=20)))
+    assert (await app.daily_estimates.power(data["now"]))["kwh"]["house"] > 0
+    if change == "midnight":
+        data["now"] += timedelta(days=1)
+    elif change == "timezone":
+        app.policy = replace(app.policy, timezone="UTC")
+    elif change == "demo":
+        app.demo = True
+    elif change == "max_age":
+        app.policy = replace(app.policy, measurement_max_age_seconds=10)
+    else:
+        data["now"] -= timedelta(minutes=5)
+
+    def failed(*args):
+        raise TimeoutError("SYNTHETIC unavailable")
+
+    monkeypatch.setattr("energymanager.daily_estimates.daily_energy", failed)
+    result = await app.daily_estimates.power(data["now"])
+    assert "power_error" in result and result["kwh"] is None
+
+
 async def test_reset_metadata_invalidates_even_a_higher_cumulative_counter(meter_app, monkeypatch):
     app, data, _ = meter_app
     await refresh(app)

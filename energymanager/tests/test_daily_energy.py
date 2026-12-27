@@ -85,6 +85,71 @@ def test_local_day_handles_dst_and_missing_data(tmp_path, date, hours):
     store.close()
 
 
+def test_live_partial_frames_preserve_independent_readings_and_true_zero(tmp_path):
+    store = Store(tmp_path / "synthetic.sqlite")
+    start = datetime(2026, 12, 27, tzinfo=UTC)
+    frame = {"quality": "unknown", "source_readings": {"pv_ac_kw": {"entity_id": "sensor.synthetic_ac"}},
+             "house_kw": None, "pv_ac_kw": 1.5, "pv_dc_kw": 0, "ev_power_kw": -.014, "ess_power_kw": -2}
+    store.event("measurement", {**frame, "at": start})
+    store.event("measurement", {**frame, "at": start + timedelta(seconds=10), "quality": "measured",
+                                "house_kw": -1, "pv_dc_kw": False, "ess_power_kw": 1})
+    store.event("measurement", {**frame, "at": start + timedelta(seconds=20), "quality": "SYNTHETIC"})
+    store.close()
+    result = daily_energy(store.path, start + timedelta(seconds=20), "UTC", 30, False)
+    channels = result["channels"]
+    assert result["partial"] and result["covered_seconds"] == 0
+    assert channels["house"]["kwh"] is None and channels["house"]["as_of"] is None
+    assert channels["solar_ac"]["kwh"] == pytest.approx(1.5 * 20 / 3600)
+    assert not channels["solar_ac"]["partial"]
+    assert channels["solar_dc"] == {"kwh": 0, "covered_seconds": 10, "partial": True,
+                                     "as_of": (start + timedelta(seconds=10)).isoformat()}
+    assert channels["solar"]["covered_seconds"] == 10
+    assert result["kwh"]["ev"] == pytest.approx(-.014 * 20 / 3600)
+    assert result["kwh"]["ess_charge"] == pytest.approx(2 * 10 / 3600)
+    assert result["kwh"]["ess_discharge"] == pytest.approx(10 / 3600)
+    assert not any(channels[name]["partial"] for name in ("ev", "ess_charge", "ess_discharge"))
+    demo = daily_energy(store.path, start + timedelta(seconds=25), "UTC", 30, True)
+    assert demo["channels"]["solar_ac"]["covered_seconds"] == 5
+
+
+def test_incremental_replays_only_recent_samples_and_matches_restart(tmp_path, monkeypatch):
+    from energymanager import energy
+
+    store = Store(tmp_path / "synthetic.sqlite")
+    start = datetime(2026, 12, 27, tzinfo=UTC)
+    base = replace(tiny().observation, house_kw=1)
+    for second in (-5, 5, 10, 15, 20, 25, 30, 35, 40, 50, 60):
+        sample = replace(base, at=start + timedelta(seconds=second))
+        store.event("measurement", sample)
+        store.event("measurement", replace(sample, quality="unknown"))
+    calls = []
+    original = energy.measurements
+
+    def track(path, left, right, **kwargs):
+        calls.append(left)
+        yield from original(path, left, right, **kwargs)
+
+    monkeypatch.setattr(energy, "measurements", track)
+    monkeypatch.setattr(energy, "DAILY_BATCH_SECONDS", 0)
+    checkpoint = energy.PowerTotals()
+    first = daily_energy(store, start + timedelta(seconds=65), "UTC", 30, False, checkpoint)
+    assert len(calls) >= 4
+    assert first["covered_seconds"] == 65 and first["kwh"]["house"] == pytest.approx(65 / 3600)
+    # A late change inside the last read and a new observation both alter the open interval.
+    for second in (45, 62):
+        store.event("measurement", replace(base, at=start + timedelta(seconds=second), house_kw=3))
+    calls.clear()
+    end = start + timedelta(seconds=100)
+    updated = daily_energy(store, end, "UTC", 30, False, checkpoint)
+    assert min(calls) == start + timedelta(seconds=35)
+    assert updated["covered_seconds"] == 92
+    assert updated["kwh"]["house"] == pytest.approx((92 + 2 * (5 + 30)) / 3600)
+    assert updated["channels"]["house"]["as_of"] == (start + timedelta(seconds=92)).isoformat()
+    store.close()
+    monkeypatch.undo()
+    assert daily_energy(store.path, end, "UTC", 30, False) == updated
+
+
 async def test_daily_energy_endpoint_is_read_only_and_protected(tmp_path):
     store = Store(tmp_path / "synthetic.sqlite")
     application = Application(store, snapshot=tiny())

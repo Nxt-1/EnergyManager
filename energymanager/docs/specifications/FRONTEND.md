@@ -32,6 +32,8 @@ Show concise labels, units, accessible names and status evidence. On Overview, u
 
 Show current readings independently when another tile has unavailable inputs. Distinguish stale and unavailable readings. Label House as a derived estimate. Show actual local-day totals when their measured baselines are valid. Label frozen estimates.
 
+For each [daily total](INPUTS.md#meter-boundaries), show the measured subtotal even with gaps. Use a dash when there is no usable reading. Mark a gap of more than one second in total with ◐. A failed refresh keeps previous values from the same day and mode, marked ◐ with their original times and a retry message. Show the last covered time and any gap or update issue on hover and in the accessible label. Keep P1 meter validity independent. Never freeze stale readings into the first day-end estimate.
+
 Both dashboards show installation-local times on a 24-hour clock (HH:mm), regardless of browser language or timezone. Use DD/MM/YYYY when the day matters, including history, deadlines and date entry. A current or clearly dated context only needs the time. For a range, show the date once within a day and include both dates across midnight. Calendar grids and axis ticks may use shorter labels when the surrounding view supplies the date. Market delivery slots follow the Brussels market calendar.
 
 Use seconds for individual diagnostic records, reading freshness, fault times, precise graph inspection and short intervals where minutes would hide the boundary. Keep elapsed durations separate. Omit raw timestamps, zone names, offsets and repeated-hour labels in visible text, including tooltips, dialogs and sensor lists. Preserve the original precision and offsets in the stored data, API and downloads.

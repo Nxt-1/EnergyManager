@@ -2,6 +2,12 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.13
+
+[Synthetic SQLite checks](../tests/test_daily_energy.py) compare incremental readings to a fresh read across duplicates, late arrivals, midnight and gaps. [Fake P1 checks](../tests/test_grid_energy.py) cover timeout, recovery and invalidation. [Estimate tests](../tests/test_energy_prediction.py) exclude stale readings from new estimates. [Frontend checks](../tools/frontend.test.mjs) cover independent row status and local timestamps. A local browser test on both dashboards retained values across an archive timeout and a failed HTTP request. Successful recovery cleared the warning except for the deliberately missing DC PV reading.
+
+On a local PostgreSQL 18 fixture, 331,200 synthetic readings over 23 hours exceeded the previous five-second deadline. The new reader rebuilt the day in four reads (6.2 s total). Five subsequent 30-second updates read 240 rows each and took 24 ms at the median. A fresh rebuild exactly matched the updated totals and coverage. These are local timings. Evidence in `runs/ui-overhaul/release-6.2.13`.
+
 ## 6.2.10
 
 [Synthetic frontend checks](../tools/frontend.test.mjs) cover the Bosch finish clock and native history, midnight and year boundaries, calendar dates, daylight saving changes and exact original evidence. Local browser fixtures exercise both dashboards with US English and Belgian Dutch settings. See `runs/ui-overhaul/release-6.2.10`.
