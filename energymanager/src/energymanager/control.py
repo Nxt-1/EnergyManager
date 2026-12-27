@@ -324,7 +324,9 @@ class FastControl:
                               "ess_tracking": ess_valid and position is not None, "ess_peak_override": False,
                               "unavoidable_kwh": projection.unavoidable_kwh,
                               "ev_limit_kw": projection.ev_kw, "import_limit_kw": projection.import_kw}
-        desired_ess = net_house + (o.ev_power_kw if self.ev_enabled else 0)
+        desired_ess = o.house_kw - o.pv_ac_kw + o.ev_power_kw
+        if direct and direct.net_demand_at_meter_kw is not None:
+            desired_ess = direct.net_demand_at_meter_kw
         ess = 0.
         allowance_kwh = 0.
         if plan and position is not None and planned_ess:
@@ -439,8 +441,7 @@ class FastControl:
             and (conditional_valid or eligible))
         ev = amps * phases * c.voltage / 1000
         if ess > 0:
-            residual_demand = max(0., net_house + (o.ev_power_kw if self.ev_enabled else 0.))
-            ess = min(ess, residual_demand + export_request)
+            ess = min(ess, max(0., desired_ess) + export_request)
         ordinary_ess = ess
         if (plan and position is not None and ess_valid and forecast_fresh and not emergency
                 and ess <= 0 and not planned_export):

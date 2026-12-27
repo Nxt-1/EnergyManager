@@ -2,6 +2,8 @@
 
 Read the linked specification for the requirement. This record preserves why consequential choices were made.
 
+**27 December 2026 — ESS household support.** Adding one P1 import value to successive inverter readings made the controller increase its target as the inverter responded. [Pair the readings for ordinary support](specifications/ESS.md#planned-dispatch-and-delivery) while retaining current measurements for other decisions. [Incident replay](VERIFICATION.md#6214) covers the original gap and the return to export.
+
 **27 December 2026 · Overview totals.** Repeatedly reading all measurements since midnight exceeded the archive deadline on busy days. [Reuse completed intervals](specifications/PERSISTENCE.md#backend-selection-and-ownership) and keep the latest measurements open for correction. The [offline comparison](VERIFICATION.md#6213) checks the result against a fresh reconstruction.
 
 **27 December 2026 · Home Assistant readiness.** The same missing Ford reading blocked master enable when absent from discovery and passed when listed as unavailable, even with EV control off. Use [local readiness and live evidence](specifications/LIVE_CONTROL.md#hardware-authority). A redirect previously counted as a successful device command. [Service errors](specifications/INPUTS.md#home-assistant-responses) now distinguish an explicit response from an uncertain outcome without adding retries. Offline checks cover [master enable](../tests/test_hardware_settings.py), [HA responses](VERIFICATION.md#629), [dishwasher commands](../tests/test_bosch.py) and [alerts](../tests/test_notification_queue.py).

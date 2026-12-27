@@ -106,6 +106,7 @@ class DirectPeak:
     solar_surplus_kw: float | None = None
     unassisted_import_kw: float | None = None
     retained_supply_kw: float = 0.
+    net_demand_at_meter_kw: float | None = None
 
     @property
     def ev_support_confirmed(self) -> bool:

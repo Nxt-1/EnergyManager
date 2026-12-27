@@ -131,10 +131,7 @@ def test_peak_protection_and_no_unconfirmed_charge():
     assert ctl.peak_evidence["ess_peak_override"]
 
 
-def test_export_and_inverter_events_cannot_multiply_the_same_surplus():
-    ctl, o, plan = scenario()
-    values = dict(grid_import_kw=0., grid_export_kw=.518, ess_kw=.005, ess_soc=43.,
-                  pv_ac_kw=1.89, pv_dc_kw=1.628, ev_kw=0., quarter_import_kwh=0., monthly_peak_kw=3.)
+def meter_control(ctl, o, plan, values):
     entities = {key: "sensor."+key for key in values}
     ha = HomeAssistantAdapter("http://127.0.0.1/api", entities,
                               measurement_options=MeasurementOptions(house_source="separate_grid"))
@@ -148,9 +145,75 @@ def test_export_and_inverter_events_cannot_multiply_the_same_surplus():
                                                         last_reported=at.isoformat(), state_received_at=at)
         ha.update_inputs({entities[k] for k in changes}, at)
         sample = replace(o, at=at, house_kw=ha.inputs.house_power(at), ev_power_kw=ha.inputs.number("ev_kw", at),
+                         ess_kwh=ha.inputs.number("ess_soc", at) * ctl.c.ess_capacity_kwh / 100,
                          ess_power_kw=ha.inputs.number("ess_kw", at), pv_ac_kw=ha.inputs.number("pv_ac_kw", at))
         return ctl.tick(sample, at, plan, 1, direct=ha.direct_peak(ctl.c, at), require_direct=True).ess_kw
 
+    return ha, tick
+
+
+def test_one_import_sample_cannot_raise_supply_repeatedly():
+    # December 27 readings, replayed with a synthetic supply plan and compressed time.
+    ctl, o, plan = scenario(ess=.89)
+    values = dict(grid_import_kw=.131, grid_export_kw=0., ess_kw=.374, ess_soc=43.,
+                  pv_ac_kw=1.467, pv_dc_kw=1.565, ev_kw=1.188, quarter_import_kwh=0., monthly_peak_kw=4.429)
+    ha, tick = meter_control(ctl, o, plan, values)
+    assert tick(0, **values) == pytest.approx(.505)
+    assert tick(5, ess_kw=.455) == pytest.approx(.505)
+    # Attributes, the quarter counter, EV stop and inverter response are not new grid power samples.
+    ha.update_inputs({ha.entities["grid_import_kw"]}, o.at + timedelta(seconds=6))
+    assert tick(10, ess_kw=.755, quarter_import_kwh=.0015, ev_kw=0.) == pytest.approx(.505)
+    assert tick(35, ess_kw=1.401) == pytest.approx(.505)
+    assert tick(60, ess_kw=1.777) == pytest.approx(.505)
+    assert not ctl.peak_evidence["ess_peak_override"]
+    assert ctl.ess_delivery.power_kw == pytest.approx(1.777)
+    assert tick(61, grid_import_kw=0., grid_export_kw=2.673) <= 0.
+
+
+def test_supply_follows_new_grid_samples_in_both_directions():
+    ctl, o, plan = scenario(ess=1.)
+    values = dict(grid_import_kw=.3, grid_export_kw=0., ess_kw=.4, ess_soc=43.,
+                  pv_ac_kw=1., pv_dc_kw=0., ev_kw=0., quarter_import_kwh=0., monthly_peak_kw=4.)
+    _, tick = meter_control(ctl, o, plan, values)
+    assert tick(0, **values) == pytest.approx(.7)
+    assert tick(1, ess_kw=.2) == pytest.approx(.7)
+    assert tick(2, grid_import_kw=.4) == pytest.approx(.6)
+    assert tick(3, ess_kw=.6, grid_import_kw=0.) == pytest.approx(.6)
+    assert tick(4, grid_export_kw=.2) == pytest.approx(.4)
+    assert tick(5, ess_kw=.4) == pytest.approx(.4)
+    assert tick(6, grid_export_kw=.1) == pytest.approx(.3)
+    assert tick(7, grid_export_kw=0., grid_import_kw=.5, ess_kw=-.2) == pytest.approx(.3)
+    assert tick(8, ess_kw=.3) == pytest.approx(.3)
+    assert tick(9, ess_soc=1.) == 0.
+
+
+def test_meter_pair_recovery_and_independent_peak_override():
+    ctl, o, plan = scenario()
+    values = dict(grid_import_kw=.5, grid_export_kw=0., ess_kw=.2, ess_soc=43.,
+                  pv_ac_kw=0., pv_dc_kw=0., ev_kw=0., quarter_import_kwh=0., monthly_peak_kw=3.)
+    ha, tick = meter_control(ctl, o, plan, values)
+    assert tick(0, **values) == 0.  # No planned supply.
+    with pytest.raises(ValueError, match="unavailable"):
+        tick(1, grid_import_kw=.9, ess_kw="unavailable")
+    assert ha.direct_peak(ctl.c, o.at + timedelta(seconds=1)) is None
+    assert tick(2, ess_kw=.1) == 0.
+    assert tick(3, ess_kw=.3) == 0.
+    assert ha.direct_peak(ctl.c, o.at + timedelta(seconds=3)).net_demand_at_meter_kw == pytest.approx(1.)
+    ha.subscription.ready = False
+    ha.update_inputs(set(), o.at + timedelta(seconds=4))
+    assert ha.net_demand_at_meter_kw is None
+    ha.subscription.ready = True
+    assert tick(5, **values) == 0.
+    # Even without a new power sample, the quarter total can require immediate intervention.
+    assert tick(895, quarter_import_kwh=.75) > 0.
+    assert ctl.peak_evidence["ess_peak_override"]
+
+
+def test_export_and_inverter_events_cannot_multiply_the_same_surplus():
+    ctl, o, plan = scenario()
+    values = dict(grid_import_kw=0., grid_export_kw=.518, ess_kw=.005, ess_soc=43.,
+                  pv_ac_kw=1.89, pv_dc_kw=1.628, ev_kw=0., quarter_import_kwh=0., monthly_peak_kw=3.)
+    ha, tick = meter_control(ctl, o, plan, values)
     assert tick(0, **values) == pytest.approx(-.483)
     assert tick(1, ess_kw=-.48) == pytest.approx(-.483)
     assert tick(2, grid_export_kw=.033) == pytest.approx(-.483)

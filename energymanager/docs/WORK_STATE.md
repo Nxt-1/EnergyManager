@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 27 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.12** - [73d4cfe](https://github.com/Nxt-1/EnergyManager/commit/73d4cfe404c0575f323ffd924af28a4e870a6348) | [CI and publication passed](https://github.com/Nxt-1/EnergyManager/actions/runs/52096781569). |
-| Last independently verified image | **6.2.12** - 73d4cfe | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:1c16ba088beae182716de03a31b27cc1a76d44b84cbbfb8c29428d372f46bda8`. |
-| Last operator-reported installation | **6.2.3** | Operator and diagnostics confirmed on 26 December. |
+| Last confirmed publication | **6.2.13** - [f41c214](https://github.com/Nxt-1/EnergyManager/commit/f41c21460b4c7bf9a59ad481e6cb739fa57728a4) | [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52107662757) and [publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52107662757/job/161126431626) passed. |
+| Last independently verified image | **6.2.13** - f41c214 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:b31e72c2686f173a31a164ffa5b172b4fa1a1b0ebfcb6cd3482b95fb9773207a`. |
+| Last operator-reported installation | **6.2.12** | The operator's dataset from 27 December identifies 6.2.12. |
 
 ## Active implementations
 
-**[Overview daily energy](specifications/FRONTEND.md#display-and-source-attribution) · 6.2.13.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns `codex/ui-daily-energy` from 73d4cfe. User authorised incremental totals, separate coverage and keeping the last good readings after a failed refresh, with release directly on main. [Verified offline](VERIFICATION.md#6213) on SQLite, PostgreSQL and both dashboards. Confirm main CI, publication and the registry image. See `checkpoints/ui-overhaul.md`.
+**[ESS household support](specifications/ESS.md#planned-dispatch-and-delivery) · 6.2.14.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/ess-meter-pair` from f41c214. User authorised pairing P1 and inverter measurements for ordinary dispatch and releasing directly to main. [Offline replay and tests](VERIFICATION.md#6214) cover the December 27 incident and independent peak protection. Confirm main CI, publication and the registry image. No installation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

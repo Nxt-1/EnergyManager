@@ -1,3 +1,8 @@
+## 6.2.14 - Keep battery output steady between P1 readings
+
+- EnergyManager now pairs each P1 power reading with the inverter output at that time. A delayed grid reading can no longer make ordinary battery support increase repeatedly for the same household demand.
+- No settings changes are needed. Peak protection remains independent.
+
 ## 6.2.13 - Faster daily energy totals
 
 - Overview updates today's Solar, House, ESS and EV totals from recent readings. After a restart, it rebuilds the totals in smaller steps.

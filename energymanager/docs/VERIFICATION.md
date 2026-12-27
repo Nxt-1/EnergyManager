@@ -2,6 +2,12 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.14
+
+The 27 December export from 6.2.12 recorded 70 control decisions with 131 W of import over 121 seconds. The inverter initially supplied 374 W. The requested setting climbed from 500 to 1,840 W. With the recorded device readings, accepted plans and reconstructed P1 updates, 6.2.14 held 500 W across all 70 decisions and requested zero on the next grid reading (2,673 W export). EV requests matched throughout. The 6.2.13 comparison matched the original ESS target at 70 of 71 decisions, with one difference during the brief increase hold. This replay checks control output under fixed inputs. It cannot predict the physical response or establish why the P1 reading stopped changing.
+
+[Synthetic tests](../tests/test_ess_surplus.py) exercise a rising and falling inverter response, both grid directions, the signed charging input, metadata, input recovery, reconnection, the stock floor and independent peak intervention.
+
 ## 6.2.13
 
 [Synthetic SQLite checks](../tests/test_daily_energy.py) compare incremental readings to a fresh read across duplicates, late arrivals, midnight and gaps. [Fake P1 checks](../tests/test_grid_energy.py) cover timeout, recovery and invalidation. [Estimate tests](../tests/test_energy_prediction.py) exclude stale readings from new estimates. [Frontend checks](../tools/frontend.test.mjs) cover independent row status and local timestamps. A local browser test on both dashboards retained values across an archive timeout and a failed HTTP request. Successful recovery cleared the warning except for the deliberately missing DC PV reading.

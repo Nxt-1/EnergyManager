@@ -86,6 +86,7 @@ class HomeAssistantAdapter:
         self.p1_sample: Reading | None = None
         self.ess_at_meter_kw: float | None = None
         self.ess_at_meter_time: datetime | None = None
+        self.net_demand_at_meter_kw: float | None = None
         self.ev_at_meter_kw = 0.
         self.confirmed_supply: tuple[datetime, float] | None = None
         self.export_sample: tuple[float, float, float] | None = None
@@ -188,6 +189,7 @@ class HomeAssistantAdapter:
             self.inputs.readings.clear()
             self.ess_response = self.p1_sample = None
             self.ess_at_meter_kw = self.ess_at_meter_time = None
+            self.net_demand_at_meter_kw = None
             self.ev_at_meter_kw = 0.
             self.confirmed_supply = None
             self.export_sample = None
@@ -201,10 +203,22 @@ class HomeAssistantAdapter:
             if entity in entities or key not in self.inputs.readings
         }
         self.inputs.update(values, at, pushed=True)
+        new_import = values.get("grid_import_kw", {}).get("state_received_at") == at
+        new_export = values.get("grid_export_kw", {}).get("state_received_at") == at
+        # Ordinary household support follows signed grid power. A later inverter
+        # response must not add the same import or subtract the same export again.
+        if self.options.house_source == "separate_grid" and (
+            new_import or new_export or self.net_demand_at_meter_kw is None
+        ):
+            try:
+                grid_kw = self.inputs.number("grid_import_kw", at) - self.inputs.number("grid_export_kw", at)
+                self.net_demand_at_meter_kw = grid_kw + self.inputs.number("ess_kw", at)
+            except (KeyError, ValueError):
+                self.net_demand_at_meter_kw = None
         if "grid_export_kw" in values:
             # Pair export with the converter and loads seen at that meter update.
             # A later charging readback alone must never increase the available surplus.
-            if values["grid_export_kw"].get("state_received_at") == at:
+            if new_export:
                 try:
                     readings = self.inputs.readings
                     meter_at = readings["grid_export_kw"].reported_at or at
@@ -234,12 +248,11 @@ class HomeAssistantAdapter:
             previous_meter is not None and previous_meter.error is None and previous_meter.value == 0.
             and export is not None and isinstance(export.value, float) and export.value > 0.
             and self.export_sample is not None and self.export_sample[0] > 0.
-            and values.get("grid_export_kw", {}).get("state_received_at") == at
+            and new_export
             and (previous_meter.reported_at or previous_meter.received_at) <= (export.reported_at or at) <= at
         )
         if "grid_import_kw" in values or confirms_zero:
             meter = self.inputs.readings["grid_import_kw"]
-            new_import = values.get("grid_import_kw", {}).get("state_received_at") == at
             if meter.error is not None:
                 self.p1_sample = None
             # An attribute-only HA update alone is not a new power sample.
@@ -400,6 +413,7 @@ class HomeAssistantAdapter:
                 pass  # Export evidence is optional for independent peak protection.
         return DirectPeak(imported, prefix, monthly, reference, soc * c.ess_capacity_kwh / 100, dc, confirmed,
                           solar_surplus_kw=surplus,
+                          net_demand_at_meter_kw=self.net_demand_at_meter_kw,
                           measured_ess_kw=ess, prefix_at=counter_at if prefix_known else None,
                           ev_meter_ready=ev_meter_ready, ev_at_meter_kw=self.ev_at_meter_kw,
                           unassisted_import_kw=unassisted_import if not (confirmed or ev_meter_ready) else None,
