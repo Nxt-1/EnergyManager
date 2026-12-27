@@ -1,3 +1,9 @@
+## 6.2.18 - More ways to schedule charging and appliances
+
+- EnergyManager can move, combine or split charging sessions while keeping useful parts of the week. It also tries charging around fixed appliance cycles and compares alternative appliance starts with the home battery and grid in the same calculation.
+- In **Settings → Advanced**, you can change **Planning budget (seconds)** and **Worker processes** for the next configured calculation without restarting. Existing budgets are preserved. The default is four solver processes, limited by available CPUs. Choose one to run sequentially.
+- Each calculation keeps one deadline and can finish early. Existing priorities, scoring weights, permissions and live power limits stay in effect.
+
 ## 6.2.17 - P1 quarter resets and EV charging continuity
 
 - When the P1 counter resets early, EnergyManager keeps protecting the closing quarter and counts the new reading in the next quarter. Schedule times stay unchanged.

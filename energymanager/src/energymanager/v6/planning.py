@@ -5,16 +5,17 @@ from __future__ import annotations
 import json
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from hashlib import sha256
 from math import isfinite
 from time import monotonic
+from traceback import format_exc
 from typing import Any
 
 from ..domain import encode
-from ..worker import PlanningWorker, WorkerExited
+from ..worker import PlanningWorker, WorkerExited, WorkerPipe, watch_parent
 from .activities import explain_worker
 from .assessment import allocation_rank, assess, rating
 from .authority import (
@@ -41,7 +42,8 @@ from .authority import (
     trial_limits,
     validate_need,
 )
-from .chronology import Order
+from .chronology import Order, Starts
+from .comparisons import Comparisons, Result
 from .continuity import Continuity
 from .decisions import response, alternatives
 from .evaluation import Verified, evaluate
@@ -100,12 +102,20 @@ class Search:
     grants: tuple[Grant, ...] = field(init=False)
     allow_peak: bool = True
     resolutions: list[dict[str, Any]] = field(default_factory=list)
+    channels: tuple[WorkerPipe, ...] = ()
+    exploration: dict[str, Any] = field(default_factory=dict)
+    comparisons: Comparisons = field(init=False, repr=False)
+    ordinary_best: Verified | None = field(default=None, init=False, repr=False)
+    queued: set[str] = field(init=False)
 
     def __post_init__(self) -> None:
         self.cutoff = min(self.cutoff, self.request.deadline)
         self.scope = Scope.capture(self.request)
         self.grants = current_grants(self.request, self.permits)
         self.limits = dict(existing_ledger(self.request, self.grants))
+        self.comparisons = Comparisons(self)
+        live = json.loads(self.request.execution_bytes).get("capture", {}).get("application")
+        self.queued = {a.identity for a in self.request.appliances if live and not a.actual_start}
 
     def rating(self, result: Verified) -> Score:
         return rating(self.request, result.audit, self.limits)
@@ -176,18 +186,18 @@ class Search:
             return "independent"
         return "verified"
 
-    def open(self) -> bool:
+    def limit(self, starts: Starts) -> float:
         limit = self.cutoff
-        if self.best and self.best.candidate.starts:
+        if self.queued:
             r = self.request
-            if json.loads(r.execution_bytes).get("capture", {}).get("application"):
-                queued = {a.identity for a in r.appliances if not a.actual_start}
-                for key, start in self.best.candidate.starts:
-                    if key in queued:
-                        # Keep the original return allowance ahead of a retained queued start.
-                        limit = min(
-                            limit, r.started + (start - r.start).total_seconds() - (r.deadline - self.cutoff)
-                        )
+            for key, start in starts:
+                if key in self.queued:
+                    # Preserve the return allowance before any queued start.
+                    limit = min(limit, r.started + (start - r.start).total_seconds() - (r.deadline - self.cutoff))
+        return limit
+
+    def open(self) -> bool:
+        limit = self.limit(self.best.candidate.starts) if self.best else self.cutoff
         trials = 2 if self.export_trial else 1
         return monotonic() + (trials * self.longest if self.best else 0.0) < limit
 
@@ -200,8 +210,39 @@ class Search:
             self.misses.append(str(err))
             return None
 
+    def unrestricted(self) -> bool:
+        return (self.allow_peak and not (
+            self.proof or self.certificate or self.need or self.independent or self.mode or self.grants
+            or self.decision or self.scope.unknown or self.scope.partial or self.scope.terminal_unknown
+            or self.permits or self.request.previous_digest or self.request.purpose != "original"
+        ) and self.scope == Scope.capture(self.request))
+
+    def fingerprint(self, order: Order) -> bytes:
+        return sha256(encode((self.scope, order)).encode()).digest()
+
+    def checked(self, order: Order, cutoff: float) -> Verified:
+        model = Joint(self.request, order=order, scope=self.scope, balanced=True,
+                      existing_caps=ledger(self.request, self.grants))
+        result = evaluate(model, cutoff, evidence=self.rejected)
+        enforce(self.request, result.candidate, result.audit, self.grants)
+        return result
+
+    def compare(self, number: int, order: Order, cutoff: float) -> Result:
+        started = monotonic()
+        try:
+            if started >= cutoff:
+                raise Miss("Comparison cutoff")
+            result = self.checked(order, cutoff)
+        except (Miss, ValueError) as err:
+            return Result(self.request.digest, number, monotonic() - started, None, str(err), peak_resident_bytes())
+        return Result(self.request.digest, number, monotonic() - started, result, peak=peak_resident_bytes())
+
     def trial(self, order: Order, stage: str, *, continuity: bool = False) -> None:
-        fingerprint = sha256(encode((self.scope, order)).encode()).digest()
+        if self.comparisons.first and self.unrestricted():
+            self.comparisons.advance()
+            if not self.comparisons.timely(order.commands):
+                return
+        fingerprint = self.fingerprint(order)
         if fingerprint in self.seen or not self.open():
             return
         self.seen.add(fingerprint)
@@ -210,35 +251,40 @@ class Search:
         started = monotonic()
         self.progress(stage)
         try:
-            model = Joint(
-                self.request,
-                order=order,
-                scope=self.scope,
-                balanced=True,
-                existing_caps=ledger(self.request, self.grants),
-            )
-            result = evaluate(model, self.cutoff, evidence=self.rejected)
-            enforce(self.request, result.candidate, result.audit, self.grants)
+            result = self.checked(order, self.cutoff)
         except (Miss, ValueError) as err:
             self.misses.append(str(err))
             return
         finally:
             self.longest = max(self.longest, monotonic() - started)
-        if monotonic() >= self.cutoff:
+        if monotonic() >= self.cutoff or not self.comparisons.timely(result.candidate.commands):
             return
         if continuity and self.best and not self.dominates(result, self.best):
             self.continuity_notes.append("Would lose required service")
             return
         first = not self.frontier
+        incumbent = self.best
+        # A helper can improve the incumbent while ordinary LP guidance is
+        # still being refined. Keep that independent starting point so its
+        # price, continuity and export alternatives are still proposed.
+        if self.comparisons.active and self.unrestricted():
+            previous = self.ordinary_best
+            if not previous or self.prefers(result, previous, self.limits):
+                self.ordinary_best = result
         self.record(result)
+        if self.comparisons.first and incumbent and self.best is result and self.unrestricted():
+            self.comparisons.improved(incumbent, result, order)
         # Retain the incumbent before budgeting any optional comparison.
         if first and self.best and self.open():
             option = self.export_order(self.best)
             if option:
                 self.export_trial = self.best, option
+            if self.comparisons.active and self.unrestricted() and self.disposition() == "verified":
+                self.comparisons.retain_parent(self.best, order)
+                self.comparisons.advance()
 
     def smooth(self, certified: Certificate | None = None, *, trial_limit: int = 3) -> None:
-        kept = certified.witness if certified else self.best
+        kept = certified.witness if certified else self.ordinary_best or self.best
         scope = Scope.capture(self.request) if certified else self.scope
         if not kept or not kept.audit.preferences.interruptions or not self.allow_peak:
             return
@@ -687,7 +733,10 @@ class Search:
                 self.trial(order, "lower_service")
 
     def run(self) -> None:
+        self.comparisons.active = True
         self.ordinary()
+        if not self.best and self.unrestricted() and self.request.goals and self.open():
+            self.comparisons.initial()
         if (
             not self.best
             and not self.proof
@@ -706,9 +755,22 @@ class Search:
             parent, option = self.export_trial
             self.export_trial = None
             if self.best and self.open():
-                pending = option if self.best is parent else self.export_order(self.best)
+                guide = self.ordinary_best or self.best
+                pending = option if guide is parent else self.export_order(guide)
                 if pending:
                     self.trial(pending, "shift opening into export")
+        if self.best and self.unrestricted():
+            self.comparisons.advance(finish=True)
+
+    def guidance_starts(self) -> Iterator[Starts]:
+        # A jointly constructed schedule can already have a feasible placement
+        # far down the Cartesian product. Give its LP guidance a turn first.
+        initial = self.best.candidate.starts if self.comparisons.first and self.best else None
+        if initial is not None:
+            yield initial
+        for starts in placements(self.request, executable=True):
+            if starts != initial:
+                yield starts
 
     def ordinary(self) -> None:
         self.request.validate()
@@ -729,7 +791,14 @@ class Search:
             self.proof = supply_proof(self.request)
             if self.proof:
                 self.scope = replace(self.scope, partial=True)
-        for starts in placements(self.request, executable=True):
+        if (not self.best and self.request.appliances and self.unrestricted() and self.open()
+                and (self.request.goals or len(self.request.appliances) > 1)):
+            self.comparisons.initial()
+        for index, starts in enumerate(self.guidance_starts()):
+            if self.comparisons.first and self.unrestricted():
+                self.comparisons.advance()
+                if index and self.comparisons.reviewed():
+                    break
             if not self.open():
                 break
             if self.scope.unknown:
@@ -787,12 +856,15 @@ class Search:
                         self.trial(sibling, "recovery")
                 if not self.best and self.open() and not self.scope.recovery:
                     try:
-                        prefix = opening_block(self.request, proposal)
-                        if prefix:
-                            self.trial(prefix, "tranche")
-                            adjusted = recover(lp1, prefix)
-                            if adjusted and self.open():
-                                self.trial(adjusted, "tranche")
+                        for delayed in (True, False):
+                            prefix = opening_block(self.request, proposal, after_handover=delayed)
+                            if prefix:
+                                self.trial(prefix, "tranche")
+                                adjusted = recover(lp1, prefix)
+                                if adjusted and self.open():
+                                    self.trial(adjusted, "tranche")
+                            if self.best or not self.open():
+                                break
                     except ValueError as err:
                         self.misses.append(str(err))
             if (not self.best or self.best.candidate.starts != starts) and self.open() and self.request.goals:
@@ -861,16 +933,42 @@ class Search:
                 for left, right, power in blocks(lp1, powers):
                     if not self.open():
                         break
-                    for sibling in bracket(self.request, self.best.candidate, left, right, power):
+                    guide = self.ordinary_best or self.best
+                    for sibling in bracket(self.request, guide.candidate, left, right, power):
                         self.trial(sibling, "block")
                 if self.open() and not self.scope.recovery:
                     try:
-                        for peer in economic_orders(self.request, starts, self.best):
+                        for peer in economic_orders(self.request, starts, self.ordinary_best or self.best):
                             if not self.open():
                                 break
                             self.trial(peer, "comparison")
                     except ValueError as err:
                         self.misses.append(str(err))
+
+
+def compare_orders(pipe: WorkerPipe) -> None:
+    """Receive one immutable request, then only ordinary LP2 orders on its private pipe."""
+    watch_parent()
+    try:
+        payload, key, cutoff = pipe.recv()
+        request = _request(payload)
+        if request.digest != key or not request.started <= cutoff < request.deadline:
+            raise ValueError("Invalid comparison request")
+        search = Search(request, cutoff, lambda _: None, lambda _: None, diagnostic=False)
+        if not search.unrestricted():
+            raise ValueError("Restricted comparison request")
+        while True:
+            number, order, end = pipe.recv()
+            if not end <= min(cutoff, search.limit(order.starts)):
+                raise ValueError("Invalid comparison cutoff")
+            search.rejected.clear()
+            pipe.send(search.compare(number, order, end))
+    except (EOFError, BrokenPipeError):
+        return
+    except Exception:
+        pipe.send(format_exc()[-8000:])
+    finally:
+        pipe.close()
 
 
 def calculate(
@@ -959,6 +1057,7 @@ def calculate(
             invalidate=withdraw,
             diagnostic=False,
             prior=data.get("prior"),
+            channels=tuple(data.get("channels", ())),
             permits=data.get("permits", ()),
             decision=data.get("decision"),
         )
@@ -979,6 +1078,7 @@ def calculate(
         need=search.need,
         peak_status=search.mode,
         attempts=len(search.seen),
+        exploration=search.exploration,
         continuity=search.continuity_notes,
         rival=search.rival,
         status=search.disposition(),
@@ -1003,7 +1103,7 @@ class Outcome:
 
 class Planner:
     def __init__(self) -> None:
-        self.worker = PlanningWorker(calculate)
+        self.worker = PlanningWorker(calculate, compare_orders)
         self.active: asyncio.Task[Any] | None = None
 
         self.explaining: asyncio.Task[Any] | None = None
@@ -1097,6 +1197,7 @@ class Planner:
         data = dict(
             request=request.canonical,
             key=key,
+            workers=request.policy.worker_processes if not permits and not decision else 1,
             prior=prior,
             permits=permits,
             decision=decision,

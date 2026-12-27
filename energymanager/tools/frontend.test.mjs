@@ -16,6 +16,8 @@ import {PlanningActivity, planningActivityModel} from '../src/energymanager/asse
 
 test('planning activity reports real stages and elapsed time without a fabricated percentage', () => {
   assert.equal(planningActivityModel().tone, 'waiting');
+  assert.equal(planningActivityModel({state: 'calculating', stage: 'joint service'}).label, 'Finding a plan');
+  assert.equal(planningActivityModel({state: 'calculating', stage: 'candidate comparison'}).label, 'Comparing schedules');
   const model = planningActivityModel({state: 'calculating', stage: 'ev_continuity', started_at: '2026-10-27T12:00Z', elapsed_seconds: 74});
   assert.equal(model.busy, true);
   assert.equal(model.label, 'Smoothing charging');
@@ -933,6 +935,38 @@ test('stable loader uses authenticated HA discovery, versioned assets and safe s
     assert.ok(calls.every(call => call.type === 'supervisor/api'));
     await assert.rejects(connectDashboard({...hass, user: {is_admin: false}}), /administrator/);
   } finally { globalThis.fetch = originalFetch; }
+});
+
+test('planning settings save numbers and show the actual restart requirement', async () => {
+  browserContract();
+  window.addEventListener = () => {};
+  const {SettingsPage} = await import('../src/energymanager/assets/settings.js');
+  const fields = [
+    {path: 'policy.planning_budget_seconds', kind: 'number'},
+    {path: 'policy.worker_processes', kind: 'integer'},
+  ];
+  const requests = [];
+  const page = new SettingsPage({}, async (path, method, data) => {
+    requests.push({path, method, data});
+    return {revision: 'saved', fields, values: data.values, mode: 'configured',
+      restart_required: requests.length > 1, backup: 'synthetic-copy'};
+  });
+  page.document = {fields, values: {}, revision: 'original'};
+  page.saveButton = {};
+  page.message = {};
+  for (const [i, field] of fields.entries()) {
+    page.controls.set(field.path, {value: ['30', '2'][i], dataset: {}, removeAttribute() {},
+      closest: () => ({querySelector: () => ({})})});
+  }
+  await page.save();
+  assert.deepEqual(requests[0], {path: 'settings', method: 'POST', data: {revision: 'original',
+    values: {'policy.planning_budget_seconds': 30, 'policy.worker_processes': 2}}});
+  assert.match(page.message.textContent, /No restart is needed/);
+  page.controls.get('policy.worker_processes').value = '1';
+  await page.save();
+  assert.equal(requests[1].data.values['policy.worker_processes'], 1);
+  assert.equal(requests[1].data.revision, 'saved');
+  assert.match(page.message.textContent, /Restart to apply the remaining installation settings/);
 });
 
 test('compact daily energy keeps the frozen baseline across plans and rejects other dates/modes', () => {

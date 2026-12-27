@@ -4,6 +4,8 @@ import {userMessage} from './display.js';
 const activeStates = new Set(['requested', 'restarting', 'calculating', 'checking']);
 
 function stageLabel(stage = '') {
+  if (stage === 'joint service') return 'Finding a plan';
+  if (stage === 'candidate comparison') return 'Comparing schedules';
   if (/cautious_deadline/.test(stage)) return 'Checking EV deadline';
   if (/continuity|single_session|steady_grid|operational_polish|coherent_grid_reference/.test(stage)) return 'Smoothing charging';
   if (/minimum_necessary/.test(stage)) return 'Checking energy';

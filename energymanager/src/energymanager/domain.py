@@ -33,6 +33,8 @@ def json_data(value: Any) -> Any:
                     capabilities.pop(name)  # Retain historical snapshot checksums.
         if isinstance(getattr(value, "caps", None), Capabilities) and value.caps.ev_power_profile is None:
             data["caps"].pop("ev_power_profile")  # Keep pre-calibration request digests.
+        if isinstance(getattr(value, "policy", None), Policy) and value.policy.worker_processes == Policy.worker_processes:
+            data["policy"].pop("worker_processes")  # Preserve historical snapshot and request checksums.
         if isinstance(value,Snapshot) and value.appliance is None:
             data.pop("appliance",None)  # Preserve legacy snapshot evidence/checksums.
         if isinstance(value, Snapshot) and data["observation"].get("ev_progress") is None:
@@ -140,9 +142,12 @@ class Policy:
     control_period_seconds: float = 1.0
     sustained_deviation_seconds: float = 20.0
     control_enabled: bool = False
+    worker_processes: int = 4
 
     def __post_init__(self) -> None:
         ZoneInfo(self.timezone)
+        if type(self.worker_processes) is not int or self.worker_processes < 1:
+            raise ValueError("Worker processes must be a positive integer")
         if not 0 <= self.normal_soc_percent <= 100 or not 0 <= self.daily_soc_percent <= 100:
             raise ValueError("Invalid SoC policy")
         for name, value in asdict(self).items():

@@ -23,6 +23,67 @@ def configuration_file(tmp_path: Path) -> ConfigurationFile:
     return ConfigurationFile(path)
 
 
+def test_legacy_planning_settings_are_read_without_rewriting(tmp_path):
+    path = configuration_file(tmp_path).path
+    data = json.loads(path.read_bytes())
+    del data["policy"]["worker_processes"]
+    data["policy"]["planning_budget_seconds"] = 240
+    original = json.dumps(data).encode()
+    path.write_bytes(original)
+    editor = ConfigurationFile(path, mode="configured")
+    current = editor.read()
+    assert current["values"]["policy.worker_processes"] == 4
+    assert current["values"]["policy.planning_budget_seconds"] == 240
+    assert not current["restart_required"] and path.read_bytes() == original
+    for bad in (0, -1, 1.5, True, None, "4"):
+        with pytest.raises(SettingsValidationError) as err:
+            editor.save(current["revision"], {"policy.worker_processes": bad})
+        assert "policy.worker_processes" in err.value.errors and path.read_bytes() == original
+
+
+@pytest.mark.parametrize("demo", [False, True])
+async def test_live_planning_settings_only_change_future_configured_requests(tmp_path, demo):
+    editor = ConfigurationFile(configuration_file(tmp_path).path, mode="demo" if demo else "configured")
+    frozen = tiny(planning_budget_seconds=120)
+    application = Application(open_store(tmp_path / "live-settings"), snapshot=frozen, policy=frozen.policy,
+                              demo=demo)
+    headers = {"X-EnergyManager": "1"}
+    async with TestClient(TestServer(create_web(application, configuration=editor))) as client:
+        original = application.request_plan("first")["planning_activity"]
+        loaded = await (await client.get("/api/settings")).json()
+
+        async def change(changes, current):
+            response = await client.post("/api/settings", headers=headers, json={
+                "revision": current["revision"], "values": changes,
+            })
+            assert response.status == 200
+            return await response.json()
+
+        saved = await change({"policy.worker_processes": 2, "policy.planning_budget_seconds": 30}, loaded)
+        assert saved["restart_required"] is demo
+        assert application.planning_activity["request_id"] == original["request_id"]
+        assert (application.planning_activity["budget_seconds"], application.planning_activity["worker_processes"]) == (120, 4)
+        assert application.snapshot is frozen
+        application.start_planning(120)
+        first_policy = application.build_snapshot().policy
+        assert (first_policy.planning_budget_seconds, first_policy.worker_processes) == (120, 4)
+        new = application.request_plan("second", restart=True)["planning_activity"]
+        assert (new["budget_seconds"], new["worker_processes"]) == ((120, 4) if demo else (30, 2))
+        application.start_planning(new["budget_seconds"])
+        policy = application.build_snapshot().policy
+        assert (policy.planning_budget_seconds, policy.worker_processes) == ((120, 4) if demo else (30, 2))
+        assert json.loads(editor.path.read_bytes())["policy"]["worker_processes"] == 2
+        saved = await change({"policy.daily_soc_percent": 61, "policy.worker_processes": 1}, saved)
+        assert saved["restart_required"] and application.policy.daily_soc_percent == frozen.policy.daily_soc_percent
+        assert application.policy.worker_processes == (4 if demo else 1)
+        assert application.policy.planning_budget_seconds == (120 if demo else 30)
+        conflict = await client.post("/api/settings", headers=headers, json={
+            "revision": loaded["revision"], "values": {"policy.worker_processes": 6},
+        })
+        assert conflict.status == 409 and application.policy.worker_processes == (4 if demo else 1)
+    application.store.close()
+
+
 def test_editor_covers_template_and_preserves_future_fields_and_backup(tmp_path):
     editor = configuration_file(tmp_path)
     data = json.loads(editor.path.read_bytes())

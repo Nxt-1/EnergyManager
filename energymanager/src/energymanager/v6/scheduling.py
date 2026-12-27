@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from math import ceil
 from itertools import groupby, product
 from collections.abc import Iterator
@@ -365,7 +366,32 @@ def economic_orders(req: Request, starts: Starts, incumbent: Verified) -> Iterat
                 yield trimmed
 
 
-def opening_block(req: Request, proposal: Order) -> Order | None:
+def idle_application(req: Request) -> bool:
+    """Only a genuinely new start depends on receiving this calculation."""
+    execution = json.loads(req.execution_bytes)
+    if not execution.get("capture", {}).get("application"):
+        return False
+    charger = execution["charger"]
+    return not (entry(req)[1][1] or execution["commitments"] or charger.get("pending")
+                or charger.get("allowed") or charger.get("phase_committed") or charger.get("force") == 2)
+
+
+def ready_after_handover(req: Request) -> datetime:
+    release = entry(req)[0]
+    if not idle_application(req):
+        return release
+    return max(release, req.start + timedelta(seconds=req.policy.planning_budget_seconds))
+
+
+def idle_opening(req: Request) -> datetime:
+    """Prefer a real forecast edge the idle charger can still receive after handover."""
+    ready = ready_after_handover(req)
+    if ready == entry(req)[0]:
+        return ready
+    return min((p.start for s in req.series for p in s.periods if p.start >= ready), default=ready)
+
+
+def opening_block(req: Request, proposal: Order, *, after_handover: bool = False) -> Order | None:
     """Replace a deficient first tranche, keeping the guided suffix available."""
     c = req.caps
     needs = envelope(req.goals, req.start, req.end, req.observation.ev_kwh, c, req.policy)
@@ -373,6 +399,8 @@ def opening_block(req: Request, proposal: Order) -> Order | None:
         return None
     end, amount = needs[0]
     start, opening = entry(req)
+    if after_handover:
+        start = idle_opening(req)
     if end <= start or end >= req.end:
         return None
     delivered = sum(

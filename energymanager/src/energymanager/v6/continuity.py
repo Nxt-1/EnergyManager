@@ -29,9 +29,10 @@ class Group:
     latest: datetime
     active: bool
     runs: int
+    earliest: datetime
 
 
-def groups(req: Request, tape: Candidate, trace: Replay, whole: bool) -> list[Group]:
+def groups(req: Request, tape: Candidate, trace: Replay, whole: bool, *, singles: bool = False) -> list[Group]:
     """Use availability episodes and ON targets, including zero-power phase preparation."""
     commands = tape.commands
     times = [c.at for c in commands]
@@ -64,16 +65,18 @@ def groups(req: Request, tape: Candidate, trace: Replay, whole: bool) -> list[Gr
                 and not any(current[-1].end <= t <= left for t in cuts)
             ):
                 old = current.pop()
-                current.append(Group(old.start, right, end, old.active, old.runs + 1))
+                current.append(Group(old.start, right, end, old.active, old.runs + 1, old.earliest))
             else:
                 entered = not current and active and spans[0].start == req.start
-                current.append(Group(release if entered else left, right, end, entered, 1))
+                earliest = max(release, current[-1].end if current else spans[0].start)
+                earliest = max([earliest, *(t for t in cuts if t <= left)])
+                current.append(Group(release if entered else left, right, end, entered, 1, earliest))
         for index, group in enumerate(current):
-            if group.runs < 2 and not (group.active and openings[0][0] > release):
+            if not singles and group.runs < 2 and not (group.active and openings[0][0] > release):
                 continue
             limit = current[index + 1].start if index + 1 < len(current) else end
             latest = min((g.deadline for g in req.goals if group.end <= g.deadline < limit), default=limit)
-            result.append(Group(group.start, group.end, latest, group.active, group.runs))
+            result.append(Group(group.start, group.end, latest, group.active, group.runs, group.earliest))
     return result
 
 

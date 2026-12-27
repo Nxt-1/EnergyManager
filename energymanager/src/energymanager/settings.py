@@ -142,6 +142,7 @@ def setting_fields() -> tuple[SettingField, ...]:
         ("ev_value_eur_kwh", "EV residual energy value (€/kWh)", "Tariffs and peak policy", 0, None, 0.000001),
         ("ess_value_eur_kwh", "ESS residual energy value (€/kWh)", "Tariffs and peak policy", 0, None, 0.000001),
         ("planning_budget_seconds", "Planning budget (seconds)", "Advanced", 1, 600, 1),
+        ("worker_processes", "Worker processes", "Advanced", 1, None, 1),
         ("polish_tolerance_eur", "Plan comparison tolerance (€)", "Advanced", 0, None, 0.01),
         ("completion_margin_minutes", "Completion margin (minutes)", "Advanced", 0, None, 1),
         ("measurement_max_age_seconds", "HA connection watchdog (seconds)", "Advanced", 0.001, None, 1),
@@ -149,9 +150,11 @@ def setting_fields() -> tuple[SettingField, ...]:
         ("control_period_seconds", "Control period (seconds)", "Advanced", 0.001, None, 0.1),
         ("sustained_deviation_seconds", "Sustained deviation (seconds)", "Advanced", 0, None, 1),
     ):
-        kind = "integer" if key == "completion_margin_minutes" else "number"
-        help_text = ("Applies in configured mode after restart. Demo uses the add-on option or standalone --budget."
-                     if key == "planning_budget_seconds" else "")
+        kind = "integer" if key in ("completion_margin_minutes", "worker_processes") else "number"
+        help_text = {
+            "planning_budget_seconds": "Applies to the next configured calculation. Demo uses the add-on option or --budget.",
+            "worker_processes": "Maximum solver processes for the next configured calculation. Use 1 for sequential search.",
+        }.get(key, "")
         result.append(SettingField(f"policy.{key}", label, group, kind, minimum=minimum,
                                    maximum=maximum, step=step, help=help_text))
     result.append(SettingField("_description", "Configuration notes", "Advanced", "text", required=False))
@@ -159,6 +162,7 @@ def setting_fields() -> tuple[SettingField, ...]:
 
 
 SETTING_FIELDS = setting_fields()
+LIVE_PLANNING_FIELDS = ("policy.planning_budget_seconds", "policy.worker_processes")
 ENTITY_ID = re.compile(r"[a-z_][a-z0-9_]*\.[a-z0-9_]+")
 
 
@@ -213,7 +217,10 @@ class ConfigurationFile:
             "path": str(self.path), "revision": revision, "values": values,
             "fields": [asdict(field) for field in SETTING_FIELDS],
             "addon": self.addon, "mode": self.mode,
-            "restart_required": values != self.started_values,
+            "restart_required": any(
+                value != self.started_values[key] for key, value in values.items()
+                if self.mode != "configured" or key not in LIVE_PLANNING_FIELDS
+            ),
             "secrets": {"maps.api_key": bool(field_value(prepared, "maps.api_key"))},
             "issues": self.issues(prepared),
         }
@@ -243,6 +250,8 @@ class ConfigurationFile:
                         field.maximum is None or value <= field.maximum)
                 if valid and field.kind == "integer":
                     valid = int(value) == value
+                if field.path == "policy.worker_processes":
+                    valid = valid and type(value) is int
             elif field.kind == "phases":
                 valid = isinstance(value, list) and bool(value) and all(type(p) is int and p in (1, 3)
                                                                       for p in value)

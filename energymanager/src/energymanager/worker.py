@@ -1,4 +1,4 @@
-"""One cancellable planning process, with no actuator or database authority."""
+"""One cancellable planning request with isolated, parent-owned solver processes."""
 
 from __future__ import annotations
 
@@ -11,8 +11,6 @@ from threading import Thread
 from time import monotonic, sleep
 from traceback import format_exc
 from typing import Any, Protocol
-
-
 
 
 class Calculation(Protocol):
@@ -36,6 +34,7 @@ class WorkerPipe(Protocol):
 
     def send(self, value: Any) -> None: ...
     def recv(self) -> Any: ...
+    def poll(self, timeout: float = 0.0) -> bool: ...
     def close(self) -> None: ...
 
 
@@ -71,10 +70,12 @@ def stop_process(process: BaseProcess, receiver: WorkerPipe) -> None:
 
 
 class PlanningWorker:
-    """Own a fresh spawn process per solve, including cancellation and pipe cleanup."""
+    """Own the whole process group. Only the lead solver can report a result."""
 
-    def __init__(self, calculate: Calculation) -> None:
+    def __init__(self, calculate: Calculation, compare: Callable[[WorkerPipe], None] | None = None) -> None:
         self.calculate = calculate
+        self.compare = compare
+        self.helpers: list[tuple[BaseProcess, WorkerPipe]] = []
         self.process: BaseProcess | None = None
         self.receiver: WorkerPipe | None = None
         self.launch: asyncio.Task[None] | None = None
@@ -88,15 +89,41 @@ class PlanningWorker:
         context = get_context("spawn")
         receiver, sender = context.Pipe(duplex=False)
         self.checked_candidate = None
+        channels: list[WorkerPipe] = []
+        if self.compare and data.get("workers", 1) > 1:
+            data = dict(data, channels=channels)
         process = context.Process(target=calculate_in_process, args=(data, sender, self.calculate, deadline), daemon=True)
         self.process, self.receiver = process, receiver
 
         def start() -> None:
             try:
+                # All solvers are siblings. Killing a lead solver (even mid-solve)
+                # cannot orphan a pool or leave a grandson with an open parent pipe.
+                if self.compare:
+                    count = min(data.get("workers", 1), os.cpu_count() or 1)
+                    for _ in range(count - 1):
+                        if deadline is not None and monotonic() >= deadline:
+                            break
+                        try:
+                            lead, peer = context.Pipe()
+                        except OSError:
+                            break  # The lead can run comparisons sequentially.
+                        helper = context.Process(target=self.compare, args=(peer,), daemon=True)
+                        self.helpers.append((helper, peer))
+                        try:
+                            helper.start()
+                        except OSError:
+                            lead.close()
+                            break
+                        finally:
+                            peer.close()
+                        channels.append(lead)
                 process.start()
             finally:
                 # The spawn thread alone owns this end until serialization finishes.
                 sender.close()
+                for channel in channels:
+                    channel.close()
 
         self.launch = asyncio.create_task(asyncio.to_thread(start))
         try:
@@ -123,7 +150,14 @@ class PlanningWorker:
         # run() propagates a startup failure. Even if that caller was cancelled,
         # collect the launch result before releasing any handles.
         await asyncio.gather(launch, return_exceptions=True)
-        await asyncio.to_thread(stop_process, process, receiver)
+        results = await asyncio.gather(
+            *(asyncio.to_thread(stop_process, child, pipe) for child, pipe in [(process, receiver), *self.helpers]),
+            return_exceptions=True,
+        )
+        for result in results:
+            if isinstance(result, BaseException):
+                raise result
+        self.helpers.clear()
 
     async def close(self) -> None:
         if self.process is None:

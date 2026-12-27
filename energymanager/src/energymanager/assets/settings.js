@@ -231,7 +231,7 @@ export class SettingsPage {
     this.container.append(heading);
     const info = element('div', 'notice');
     info.append(element('strong', '', this.offline ? 'You can edit saved settings. Entity discovery is unavailable until PostgreSQL reconnects.' :
-      'Installation settings apply in configured mode after restart. Google Maps key changes apply immediately.'), element('p', '',
+      'In configured mode, planning budget and worker processes apply to the next calculation. Google Maps key changes apply immediately. Other changes need a restart.'), element('p', '',
       `Current input mode: ${this.document.mode}. ${this.document.restart_required ? 'Saved changes are waiting for a restart.' : ''}`),
       element('small', '', `Configuration: ${this.document.path}`));
     this.container.append(info);
@@ -436,7 +436,7 @@ export class SettingsPage {
       const restart = this.offline ? 'Reconnect to apply them in configured mode.' :
         result.mode === 'demo' && result.addon ?
         'Choose configured in the HA app Configuration tab and restart to apply them.' :
-        result.restart_required ? 'Restart EnergyManager in configured mode to apply them.' :
+        result.restart_required ? 'Restart to apply the remaining installation settings.' :
         'No restart is needed.';
       this.message.textContent = result.backup ?
         `Settings saved. ${restart} Previous settings backed up as ${result.backup}.` :

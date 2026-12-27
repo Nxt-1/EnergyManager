@@ -8,12 +8,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from .domain import DEFAULT_ESS_RECOVERY_HYSTERESIS_PP, instant
+from .domain import DEFAULT_ESS_RECOVERY_HYSTERESIS_PP, Policy, instant
 
 
 def installation_configuration(document: dict[str, Any]) -> dict[str, Any]:
     """Resolve the confirmed P1/go-e setup without replacing other saved settings."""
     prepared = deepcopy(document)
+    policy = prepared.get("policy")
+    if isinstance(policy, dict):
+        policy.setdefault("worker_processes", Policy.worker_processes)
+        policy.setdefault("planning_budget_seconds", Policy.planning_budget_seconds)
     capabilities = prepared.get("capabilities")
     if isinstance(capabilities, dict):
         capacity = capabilities.get("ess_capacity_kwh")

@@ -2,6 +2,41 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.18
+
+**December replay.** Fresh planning from the 26 December export, with its original charger model, 240-second allowance and no prior schedule, produced all 95 commands of the earlier two-window proposal as the second edit. The comparison used the reference only after generation. The full score fell from 23.95819 to 23.74382 for that edit. Further changes brought the first session forward from 05:40 to 23:25 the night before, kept noon and reduced the full score to 22.93473. Both sessions used one phase at 6 A. The independent 168-hour replay verified in 7.89 seconds on the test PC.
+
+| Forecast for the week | 6.2.17 | 6.2.18 |
+|---|---:|---:|
+| EV starts | 56 | 7 |
+| Required goals met | 7/7 | 7/7 |
+| Added EV energy, kWh | 13.62156 | 13.62156 |
+| Bill, EUR | 31.35847 | 31.08587 |
+| Stock-adjusted cost, EUR | 23.12223 | 22.84963 |
+| Highest planned import quarter, kW | 4.072 | 2.165 |
+
+Final EV and ESS energy remained 34.18826 and 15.36 kWh. The already recorded monthly peak did not change. Predicted costs and local timings give no guarantee of installed performance.
+
+**Placement order.** Under the same fixed EV commands, both versions verified the same 56 of 529 legal appliance combinations and agreed on every verified score and bill. Twelve tied for best. The original enumeration reached one at position 342. The new proposal order reached one first in both input orders. This check covers a particular fixed EV schedule, without a claim of global optimality.
+
+**Paired checks.** Across 237 offline comparisons with 6.2.17, verified results increased from 159 to 182. None was lost. Thirteen stayed unresolved. The remaining 42 kept their independent, partial or automatic outcomes. The 140 small cases supplied 17 gains in ESS recovery and eight more in score. The 36 harder cases supplied 19 new verified plans. The other four new results came close to time limits. On the largest winter case 15 seconds failed twice and 30 seconds left less than half a second before the search cutoff. Both 45-second runs verified with room to spare. A failed trial cannot prove infeasibility.
+
+**Trade-offs.** With the December Puma calibration, the previous start at snapshot time preceded handover. At 240 seconds the later 23:25 start passed the remaining delivery check at the same bill and energy, losing 0.000023 on readiness. On a summer week at 30 seconds the 21-start option beat the previous 16-start plan with lower cost and peak. At 15 seconds the previous version had 79 starts. Fewer starts alone do not decide selection.
+
+**Stopping and limits.** On five longer trip replays, moving precharging between visits and stopping repeated current variants reduced mean time from 48.63 to 10.79 seconds with identical commands, costs and energy. Both offline application fixtures passed. Mixed and winter benchmarks verified. The permission benchmark remained unresolved on both versions with the same snapshot at 120 seconds. All 267 V6 and 162 frontend tests passed locally. The complete Python run passed 1,409 of 1,410 tests with no skips. Windows denied the workspace process lookup on both revisions.
+
+**Joint schedules.** [Synthetic controls](../tests/test_v6_search.py) cover fixed and movable cycles, exact deadlines, future starts, calibrated charging, sequential and concurrent requests, retention and cancellation. [Settings tests](../tests/test_settings.py) cover old files, revision conflicts, demo isolation and independent restart requirements. The [search contract](specifications/OPTIMIZATION_MODEL.md#exploring-complete-schedules) preserves full-horizon replay, priorities and authority.
+
+| [F7 cases](research/V6_F7_CASES.md#owners-and-status) | Coverage for this release |
+|---|---|
+| 01–02 | Calendar, source validity and expiry rules are unchanged. Replay and capture tests cover DST, invalid inputs and historical digests. |
+| 03–05 | Each new order uses a fresh joint solve and physical checks. Mixed controls compare both ESS floors, solar priority and time to recover. |
+| 06–08 | Trip withdrawals and unknown returns, startup, calibrated delivery, checked handover, worker loss, expiry and cancellation. |
+| 09–11 | Manual refinement, permission reviews and partial service keep their own search paths. Service and authority tests check shortfalls, credits and conflicting goals. |
+| 12–15 | Continuity, forecast changes and economic reversals compare readiness, care, valuation, headroom and the existing ceiling on optional energy. |
+| 16–18 | Four winter limits, conditional grants, fixed and running profiles, movable starts, independent audit and retention after interruption. |
+| 19–20 | Explanations still yield to planning. Application and offline fixtures cover both stores, restart, activation, faults, notifications and export. |
+
 ## 6.2.17
 
 **P1 boundaries.** The 24 and 27 December exports and calibration trace showed four decreases 5.3–6.2 seconds before a clock boundary at the available sampling resolution. Replaying changes at observation times preserved closing totals of 29.5, 13.25, 9 and 244.25 Wh. The next quarters opened with 1.5, 0, 0 and 8 Wh respectively. The last total then advanced to 11.25 Wh. These times describe the recorded observations. They do not establish the meter's clock offset or a billed peak change.

@@ -20,7 +20,7 @@ from .adapters import HAServiceError
 from .domain import instant, json_data
 from .service import Application
 from .referee_calendar import DETAIL_ROLES
-from .settings import ConfigurationConflict, ConfigurationFile, SettingsValidationError
+from .settings import ConfigurationConflict, ConfigurationFile, LIVE_PLANNING_FIELDS, SettingsValidationError
 from .hardware import HardwareControl
 from .control import GuardedActuator
 from . import __version__
@@ -110,6 +110,10 @@ async def settings_response(request: web.Request, configuration: ConfigurationFi
             if application is None:
                 return web.json_response(result, headers={"Cache-Control": "no-store"})
             if not application.demo and not application.configuration_error:
+                if configuration.mode == "configured" and body["values"].keys() & set(LIVE_PLANNING_FIELDS):
+                    values = result["values"]
+                    application.configure_planning(values["policy.planning_budget_seconds"],
+                                                   values["policy.worker_processes"])
                 key = configuration.routing_settings().get("api_key", "")
                 if key != application.trips.maps_key:
                     application.trips.maps_key = key
@@ -446,8 +450,12 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             return web.json_response({"error": str(exc) if isinstance(exc, RuntimeError) else "Place search unavailable"}, status=503)
         return web.json_response({"result": result})
 
+    settings_lock = asyncio.Lock()
+
     async def settings(request: web.Request) -> web.Response:
-        return await settings_response(request, configuration, application)
+        # Keep file revisions and their in-memory planning settings in the same order.
+        async with settings_lock:
+            return await settings_response(request, configuration, application)
 
     async def entities(request: web.Request) -> web.Response:
         if configuration is None:

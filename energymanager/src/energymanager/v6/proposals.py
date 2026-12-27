@@ -15,7 +15,7 @@ from .replay import Candidate, Command, _waveform
 from .request import Request, envelope
 
 
-def placements(req: Request, *, executable: bool = False) -> Iterator[Starts]:
+def domains(req: Request, *, executable: bool = False) -> list[tuple[str, tuple[datetime, ...]]]:
     choices = [
         (a.identity, a.starts(req.start, req.end, req.hold, req.opportunities)) for a in req.appliances
     ]
@@ -27,6 +27,11 @@ def placements(req: Request, *, executable: bool = False) -> Iterator[Starts]:
         now = req.start + timedelta(seconds=max(0.0, monotonic() - req.started))
         running = {a.identity for a in req.appliances if a.actual_start}
         choices = [(key, tuple(t for t in times if key in running or t > now)) for key, times in choices]
+    return choices
+
+
+def placements(req: Request, *, executable: bool = False) -> Iterator[Starts]:
+    choices = domains(req, executable=executable)
     if not all(times for _, times in choices):
         return
     first = tuple((key, times[0]) for key, times in choices)

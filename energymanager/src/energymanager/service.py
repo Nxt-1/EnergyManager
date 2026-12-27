@@ -347,12 +347,18 @@ class Application:
         at = self.now()
         if ha and ha.planning_quarter_pending(self.snapshot.capabilities, at, self.observation):
             raise QuarterMeterPending
+        # A settings save can arrive while a request is waiting for its turn.
+        # Freeze the same values for the forecast, native digest and expected overlap.
+        policy = self.policy
+        if self.planning_activity["state"] == "calculating":
+            policy = replace(policy, planning_budget_seconds=self.planning_activity["budget_seconds"],
+                             worker_processes=self.planning_activity.get("worker_processes", policy.worker_processes))
         if self.forecast_data is not None:
             prepared = JsonForecastAdapter.snapshot(
                 self.forecast_data,
                 self.observation,
                 self.snapshot.capabilities,
-                self.policy,
+                policy,
                 self.goals,
                 self.revision,
                 at,
@@ -363,11 +369,13 @@ class Application:
                 start=self.now(),
                 goals=self.goals,
                 revision=self.revision,
-                policy=self.policy,
+                policy=policy,
             )
         else:
             prepared = replace(
-                self.snapshot, id=uuid4().hex, revision=self.revision, observation=self.observation
+                self.snapshot, id=uuid4().hex, revision=self.revision, observation=self.observation,
+                policy=replace(self.snapshot.policy, planning_budget_seconds=policy.planning_budget_seconds,
+                               worker_processes=policy.worker_processes),
             )
         native_digest=prepared.digest
         prepared = self.planning_evidence().adjusted(prepared)
@@ -404,7 +412,7 @@ class Application:
         self.save_required_work(reference)
         epoch=str(ha.subscription.epoch) if ha else "offline"
         prior=self.accepted or {}
-        until=at+timedelta(seconds=self.policy.planning_budget_seconds)
+        until=at+timedelta(seconds=prepared.policy.planning_budget_seconds)
         expected=[]
         if prior.get("format")==6:
             for i,row in enumerate(prior["intervals"]):
@@ -722,6 +730,10 @@ class Application:
                     self.error = str(exc)
             await asyncio.sleep(5)
 
+    def configure_planning(self, budget: float, workers: int) -> None:
+        """Only future requests pick up saved planning settings. Keep the active snapshot immutable."""
+        self.policy = replace(self.policy, planning_budget_seconds=budget, worker_processes=workers)
+
     def request_plan(self, reason: str, *, restart: bool = False) -> dict[str, Any]:
         """Replace obsolete work; routine same-revision requests never build a queue."""
         active = self.active_calculation is not None and not self.active_calculation.done()
@@ -734,11 +746,13 @@ class Application:
             "request_id": self.planning_request_id, "state": "restarting" if active else "requested",
             "requested_at": self.now(), "started_at": None, "finished_at": None,
             "stage": "inputs", "reason": reason, "budget_seconds": self.policy.planning_budget_seconds,
+            "worker_processes": self.policy.worker_processes,
         }
         self.requested.set()
         self.store.event("planning_requested", {"request_id": self.planning_request_id,
                                                "reason": reason, "replacing_active": active,
-                                               "budget_seconds": self.planning_activity["budget_seconds"]})
+                                               "budget_seconds": self.planning_activity["budget_seconds"],
+                                               "worker_processes": self.planning_activity["worker_processes"]})
         return {"requested": True, "planning_activity": json_data(self.planning_activity)}
 
     def start_planning(self, budget_seconds: float) -> float:
@@ -853,11 +867,14 @@ class Application:
             input_epoch = ha.subscription.epoch if ha else None
             request_id = self.planning_request_id
             budget = self.planning_activity.get("budget_seconds", self.policy.planning_budget_seconds)
+            workers = self.planning_activity.get("worker_processes", self.policy.worker_processes)
             deadline = self.start_planning(budget)
             try:
                 snapshot = self.build_snapshot()
-                if snapshot.policy.planning_budget_seconds != budget:
-                    snapshot = replace(snapshot, policy=replace(snapshot.policy, planning_budget_seconds=budget))
+                if (snapshot.policy.planning_budget_seconds, snapshot.policy.worker_processes) != (budget, workers):
+                    snapshot = replace(snapshot, policy=replace(
+                        snapshot.policy, planning_budget_seconds=budget, worker_processes=workers
+                    ))
             except QuarterMeterPending:
                 # The next valid control observation wakes the latest request with a fresh budget.
                 self.planning_activity.update(state="waiting", stage="quarter_meter", started_at=None)

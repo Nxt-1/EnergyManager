@@ -47,6 +47,7 @@
     "ev_value_eur_kwh": 0.3395111111,
     "ess_value_eur_kwh": 0.290282,
     "planning_budget_seconds": 120,
+    "worker_processes": 4,
     "polish_tolerance_eur": 0.02,
     "completion_margin_minutes": 15,
     "measurement_max_age_seconds": 30.0,

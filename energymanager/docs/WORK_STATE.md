@@ -6,17 +6,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 27 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.16** - [a059d85](https://github.com/Nxt-1/EnergyManager/commit/a059d854d329869b7e633c41956734a665c407f7) | [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52129923791) and [publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52129923791/job/161199711849) passed. |
+| Last confirmed publication | **6.2.17** - [46520e4](https://github.com/Nxt-1/EnergyManager/commit/46520e4b731a5c15be81c60005e27f19b598db8d) | [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52142355519) and [publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52142355519/job/161239529353) passed. |
 | Last independently verified image | **6.2.16** - a059d85 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:25ada155e9f965193d4b1912312187a44e98c9adeac858d30d3b3a9807ef227a`. |
-| Last operator-reported installation | **6.2.12** | The operator's dataset from 27 December identifies 6.2.12. |
+| Last operator-reported installation | **6.2.15** | Arne confirmed the PostgreSQL release to Review Main. See `checkpoints/postgres-6215.md`. |
 
 ## Active implementations
 
+**[Joint schedule search](specifications/OPTIMIZATION_MODEL.md#exploring-complete-schedules) — 6.2.18.** Schedule (`01a2b6ec-494b-7193-a886-157cb5cf9abb`, local) owns `codex/schedule-6218` from published 46520e4. Arne authorized candidate search, multiprocessing and live budget and worker settings for release. [Qualification](VERIFICATION.md#6218) covers the integrated solver and the two baseline limitations. Review with Arne and check the exact branch revision before adoption on main. Confirm publication and registry separately. See `checkpoints/schedule-6218.md`. No installation.
+
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.
-
-**[Python base and Docker CI](RUNBOOK.md#release-and-package-verification).** Review Main `01a2a864-59b2-7770-8d29-194e6bd62873` on `local` owns `codex/ghcr-python-ci` from `b9a0cac`. Arne authorized mirroring the approved Python image in GHCR and moving image verification to a separate required job. Verify the pinned linux/amd64 image, independent retries and release gate. See `checkpoints/ghcr-python-ci.md`. No app version change or installation.
-
-**PostgreSQL only · 6.2.15.** Review Main `01a2a864-59b2-7770-8d29-194e6bd62873` on `local` owns `codex/postgres-6215` from `aef0ec3`. Arne authorized removal of the alternative stores and InfluxDB distribution, access to settings and diagnostics without PostgreSQL and manual hardware resumption after an outage. [Isolated upgrade, recovery and export checks](VERIFICATION.md#6215) passed. Windows denies tasklist on unchanged 6.2.14 as well. See `checkpoints/postgres-6215.md`. On main at `b9a0cac`. [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52119648476) hit an ECR rate limit after the application tests passed. Image verification, publication and registry confirmation remain pending on the retry. No installation, migration or live testing.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 
