@@ -2,6 +2,25 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.16
+
+**Measured EV power.** The 27 December Puma and go-e traces starting at 13:33:58 and 14:09:00 UTC provide one pass on each phase setting. The first run stopped after capturing all one-phase points. The second supplied all three-phase points. Each integer current from 6 to 16 A contributed nine charger readings in the stable part of the step. The [22 medians](../src/energymanager/ev_power.py) give a mean absolute error of 4.1 W when withholding each of the 198 readings in turn. Rated power gives 328.6 W, a single fitted factor 94.9 W and a factor per phase 42.5 W. These readings measure consistency within one session. Grid voltage, battery conditions and other vehicles can change the result.
+
+**27 December replay.** All four offline plans met seven goals each. The 12:47 capture used its original 240 s budget. Both versions requested 1 phase and 6 A at the start. Across the week, the calibrated forecast allocates about 11 h 26 min of positive power instead of 9 h 39 min to deliver 11.99 kWh to the battery. Applying the measured powers to the original commands predicts only 10.13 kWh. The application independently verified both schedules. All four archived 6.2.12 decisions still validated under their original model and were rejected against calibrated inputs. The [controller tests](../tests/test_ev_power.py) retain full-rated electrical checks during starts and steady operation. The P1 wait is a separate issue.
+
+**Frozen comparison.** The baseline was `5aacb04`, with the same solver as 6.2.14. Frozen input, eligibility, prior state and budgets matched apart from the power model. Each plan had to pass the normal checks. No simulated later battery stock or peak was copied from the original schedule.
+
+| Full run | Results with calibration |
+|---|---|
+| 003 | Eight goals met and five starts. Comparing continuity before individual blocks also restores five starts at 15 s. |
+| 004 | Thirteen goals met, 20 charging blocks versus 18, same nine interruptions. Cash cost rose €0.129. Four deadlines fail if the original commands deliver the measured power. |
+| 005 | Eleven goals met at 3.5 and 4 kW with eight starts. At 3.5 kW the quarter peak fell from 3.484 to 3.398 kW, cash cost fell €0.407 and aggregate energy above ordinary caps rose 0.679 kWh. The 2.5 and 3 kW cases kept partial service separate from proposals requiring review. |
+| 19 December | Nine goals met. Lower optional EV delivery left 1.397 kWh more in stationary storage. |
+
+**Coverage and limits.** On the [20-case map](research/V6_F7_CASES.md#owners-and-status), cases 01–02 retain calendar and input rules. Cases 03–08 check balances, recovery, trip stock, ramps, worker and handover. Cases 09–15 cover priorities, supplied and generated economic choices and the two partial-service limits. Cases 16–18 cover the four winter ceilings, joint appliance work, certificates and retention at interruption. Cases 19–20 retain strategic ESS diagnostics and application lifecycle. The comparison used 35 matched pairs, plus eight pairs run in alternating order at restricted budgets. Totals include synthetic controls, worker runs and forced interruptions.
+
+At a fixed 6 A, the three 207 Wh requests with 10–11 minutes available correctly returned partial delivery of 176–182 Wh after the start delay. Allowing 7 A met the 11-minute request. A 1.75 kW physical connection with 300 W of house demand still limits the car to 6 A. The 005 automatic plan at 3.5 kW had more total current movement, 134 A versus 39 A across the week. The two-second 003 run missed its cutoff once and passed twice on repeat. The five-second 005 worker retained the first checked plan in the final run and two repeats. Earlier trials missed the cutoff. The 15 s worker found the cheaper plan. None of these timings guarantees live response. The configured and routed synthetic application fixtures passed with local fake endpoints and disposable PostgreSQL databases.
+
 ## 6.2.15
 
 [Connection and recovery tests](../tests/test_database_recovery.py) used private PostgreSQL 18.7 databases, loopback HTTP and simulated devices. They blocked a read-only server with saved master On, terminated one connection and suspended all connections to a test database. Both permitted stops ran independently. With EV hands-off only the ESS clear ran. Retry and restart left master Off until explicit enable. [Startup checks](../tests/test_configuration_bootstrap.py) also covered missing, invalid and unreachable logins, redaction and blocked actions.

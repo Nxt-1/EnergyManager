@@ -261,7 +261,7 @@ class ConfigurationFile:
         try:
             for group, model in (("capabilities", Capabilities), ("policy", Policy)):
                 missing = {field.name for field in fields(model)
-                           if field.name not in ("control_enabled", "phase_dwell_seconds", "ess_min_kwh")} - set(document.get(group, {}))
+                           if field.name not in ("control_enabled", "phase_dwell_seconds", "ess_min_kwh", "ev_power_profile")} - set(document.get(group, {}))
                 if missing:
                     raise ValueError(f"Missing {group}: {', '.join(sorted(missing))}")
             Capabilities(**document["capabilities"])

@@ -6,9 +6,9 @@ import json
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from itertools import product
-from math import ceil, floor
 
 from ..domain import instant
+from ..ev_power import bracket_amps, expected_kw
 from .chronology import Order, Starts, Window
 from .joint import Joint
 from .replay import Candidate, Command, _waveform
@@ -44,16 +44,15 @@ def options(req: Request, power: float) -> list[tuple[int, int]]:
     c = req.caps
     result = [(0, 0)]
     for phase in c.phases:
-        current = power * 1000 / (phase * c.voltage)
-        for amps in (floor(current), ceil(current)):
-            pair = phase, max(c.minimum_current_a, min(amps, c.maximum_current_a))
+        for amps in bracket_amps(c, phase, power):
+            pair = phase, max(c.minimum_current_a, amps)
             if pair not in result:
                 result.append(pair)
     return result
 
 
 def target(req: Request, phase: int, amps: int) -> float:
-    return phase * amps * req.caps.voltage / 1000
+    return expected_kw(req.caps, phase, amps)
 
 
 def compress(
@@ -246,8 +245,7 @@ def bracket(req: Request, kept: Candidate, left: datetime, right: datetime, powe
     if not current.amps or any(c.phases != current.phases for c in active):
         return
     phase = current.phases
-    amps = power * 1000 / (phase * req.caps.voltage)
-    low, high = floor(amps), ceil(amps)
+    low, high = bracket_amps(req.caps, phase, power)
     if not req.caps.minimum_current_a <= low < high <= req.caps.maximum_current_a:
         return
     total = sum(
@@ -256,7 +254,8 @@ def bracket(req: Request, kept: Candidate, left: datetime, right: datetime, powe
         if d.start < right and left < d.end
     )
     seconds = (right - left).total_seconds()
-    above = (total - seconds * target(req, phase, low)) / target(req, phase, 1)
+    lower_kw = target(req, phase, low)
+    above = (total - seconds * lower_kw) / (target(req, phase, high) - lower_kw)
     if not 0 < above < seconds:
         return
     for a, b, first in ((low, high, seconds - above), (high, low, above)):

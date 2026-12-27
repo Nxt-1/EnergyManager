@@ -10,6 +10,7 @@ from itertools import groupby
 from math import fsum
 
 from ..domain import instant
+from ..ev_power import expected_kw
 from .replay import Candidate, Replay
 from .request import Request
 
@@ -126,7 +127,7 @@ def continuity(req: Request, c: Candidate, trace: Replay) -> tuple[int, int, int
     gaps = phases = amps = 0
     variation = burst = 0.0
     times = [x.at for x in c.commands]
-    minimum = req.caps.voltage * req.caps.minimum_current_a / 1000
+    minimum = expected_kw(req.caps, 1, req.caps.minimum_current_a)
     for available, episode in groupby(trace.segments, key=lambda row: row.available):
         if not available:
             seen = active = False

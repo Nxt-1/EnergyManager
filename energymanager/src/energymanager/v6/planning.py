@@ -237,7 +237,7 @@ class Search:
             if option:
                 self.export_trial = self.best, option
 
-    def smooth(self, certified: Certificate | None = None) -> None:
+    def smooth(self, certified: Certificate | None = None, *, trial_limit: int = 3) -> None:
         kept = certified.witness if certified else self.best
         scope = Scope.capture(self.request) if certified else self.scope
         if not kept or not kept.audit.preferences.interruptions or not self.allow_peak:
@@ -249,7 +249,7 @@ class Search:
         cost = 2 if certified else 1
 
         def available() -> bool:
-            return self.continuity_trials + cost <= 3 and self.open()
+            return self.continuity_trials + cost <= trial_limit and self.open()
 
         if not available():
             self.continuity_notes.append("No remaining comparison budget")
@@ -853,6 +853,11 @@ class Search:
                                     self.trial(proposal_block, "allocation")
                     except (Miss, ValueError) as err:
                         self.misses.append(str(err))
+                # Measured levels often bracket more blocks. Use one of the
+                # existing continuity trials before single-block refinements
+                # can consume the time needed to remove repeated starts.
+                if self.request.caps.ev_power_profile and not self.continuity_trials:
+                    self.smooth(trial_limit=1)
                 for left, right, power in blocks(lp1, powers):
                     if not self.open():
                         break
@@ -860,7 +865,7 @@ class Search:
                         self.trial(sibling, "block")
                 if self.open() and not self.scope.recovery:
                     try:
-                        for peer in economic_orders(self.request, starts):
+                        for peer in economic_orders(self.request, starts, self.best):
                             if not self.open():
                                 break
                             self.trial(peer, "comparison")

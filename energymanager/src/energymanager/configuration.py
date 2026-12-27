@@ -11,6 +11,7 @@ from typing import Any
 from .adapters import HomeAssistantAdapter
 from .control import GuardedActuator
 from .domain import Capabilities, Policy
+from .ev_power import PUMA_PROFILE, PUMA_VOLTAGE
 from .forecasts import demo_snapshot
 from .service import Application
 from .store import Store
@@ -43,7 +44,9 @@ def create_configuration_if_missing(path: Path) -> bool:
 def configured_application(path: Path, store: Store, *, weather_url: str = FORECAST_URL,
                            addon: bool = False) -> Application:
     data: dict[str, Any] = installation_configuration(json.loads(path.read_text(encoding="utf-8")))
-    required_capabilities = {f.name for f in fields(Capabilities) if f.name not in ("phase_dwell_seconds", "ess_min_kwh")}
+    required_capabilities = {
+        f.name for f in fields(Capabilities) if f.name not in ("phase_dwell_seconds", "ess_min_kwh", "ev_power_profile")
+    }
     if required_capabilities - set(data.get("capabilities", {})):
         return pending_configuration(store,
             "All physical capabilities must be explicitly configured; no synthetic commissioning defaults"
@@ -61,7 +64,9 @@ def configured_application(path: Path, store: Store, *, weather_url: str = FOREC
     if required_policy - set(data.get("policy", {})):
         return pending_configuration(store, "Tariffs, valuations, timezone and permission limits must be explicit")
     try:
-        c = Capabilities(**data["capabilities"])
+        configured = data["capabilities"]
+        profile = PUMA_PROFILE if configured["voltage"] == PUMA_VOLTAGE else None
+        c = Capabilities(**{**configured, "ev_power_profile": profile})
         # The Overview switch is the sole authority; old commissioning flags cannot activate it.
         p = Policy(**{**data["policy"], "control_enabled": False})
         budget = p.planning_budget_seconds

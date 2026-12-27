@@ -224,6 +224,13 @@ async def test_hands_off_does_not_require_live_charger_writes(installation, enti
     assert app.actuator.enabled and not app.actuator.ev_enabled
 
 
+async def test_installed_charger_uses_calibration_without_a_new_setting(installation):
+    app, editor, *_ = installation
+    assert "ev_power_profile" not in json.loads(editor.path.read_bytes())["capabilities"]
+    assert app.snapshot.capabilities.ev_power_profile == "puma-2026-12"
+    assert app.controller.c == app.snapshot.capabilities
+
+
 async def test_ev_reengagement_checks_live_charger_controls_only(installation):
     app, editor, control, rows, _ = installation
     await control.set_ev_requested(False)

@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from .domain import Capabilities, Observation, Policy, instant
+from .ev_power import exposure_kw
 from .live_peak import DirectPeak
 
 # Leave three 10 W setpoint steps exporting to limit reversals near zero.
@@ -64,7 +65,7 @@ def surplus_charge_kw(
         row = rows[index]
         if instant(row["start"]) > until:
             break
-        ev = max(ev, flows["ev_kw"][index])
+        ev = max(ev, exposure_kw(c, flows["ev_kw"][index]))
         upcoming = max(upcoming, row.get("dishwasher_kw", 0.))
         # Do not rely on discharge we could displace during the response.
         if energy[index] > energy[index + 1]:

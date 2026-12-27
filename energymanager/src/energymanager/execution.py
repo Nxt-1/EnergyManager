@@ -8,6 +8,7 @@ from hashlib import sha256
 from typing import Any
 
 from .domain import Capabilities, Snapshot, encode, instant
+from .ev_power import bracket_amps, expected_kw
 from .ev_timing import (
     CURRENT_EXECUTION_PROTOCOL, CURRENT_READBACK_SECONDS, CURRENT_STEP_SECONDS, PHASE_SWITCH_SECONDS, execution_protocol, initial_ev_phase_clock, observed_ev_phase_clock,
     ExecutionTimeline, response_remaining,
@@ -136,7 +137,13 @@ def transition_trace(snapshot: Snapshot | ExecutionTimeline, one: list[float], t
     waits = dict(wait_events(snapshot, modes, currents=currents, contacts=contacts))
     phase = initial_ev_phase_clock(snapshot).phase
     initial = ((snapshot.execution or {}).get("charger") or {}).get("current_a")
-    current = int(initial if initial is not None else round(max(0., o.ev_power_kw) * 1000 / (c.voltage * phase)))
+    if initial is None:
+        if c.ev_power_profile:
+            initial = min(bracket_amps(c, phase, o.ev_power_kw),
+                          key=lambda a: abs(expected_kw(c, phase, a) - o.ev_power_kw))
+        else:
+            initial = round(max(0., o.ev_power_kw) * 1000 / (c.voltage * phase))
+    current = int(initial)
     on = o.ev_power_kw >= .1
     charger = (snapshot.execution or {}).get("charger") or {}
     last_down = instant(charger["last_downward_at"]) if charger.get("last_downward_at") else None
@@ -184,7 +191,7 @@ def transition_trace(snapshot: Snapshot | ExecutionTimeline, one: list[float], t
                 until = (min(interval.end, last_down + timedelta(seconds=CURRENT_STEP_SECONDS))
                          if current > target and last_down is not None else interval.end)
             on = True
-            power = current * phase * c.voltage / 1000
+            power = expected_kw(c, phase, current)
             if remaining_area is not None and power > 0.:
                 until = min(until, at + timedelta(seconds=remaining_area / power))
                 remaining_area = max(0., remaining_area - power * (until - at).total_seconds())

@@ -10,6 +10,7 @@ from fractions import Fraction
 from math import ceil, lcm
 
 from ..domain import instant
+from ..ev_power import expected_kw
 from ..ev_timing import RESTART_SETTLE_SECONDS, SAME_PHASE_START_DELIVERY_SECONDS, STOP_CONFIRM_SECONDS
 from .chronology import Order, Sources
 from .replay import Candidate, Command, _waveform
@@ -28,13 +29,16 @@ class Margin:
 
 
 class Delivery:
-    """Integrate the executable waveform in phase × ampere × microseconds."""
+    """Count exact power × microseconds for transfers between different settings."""
 
     def __init__(self, req: Request, commands: tuple[Command, ...]) -> None:
-        voltage = req.caps.voltage
-        self.unit = Fraction(str(voltage)) * Fraction(str(req.caps.ev_efficiency)) / 3_600_000_000_000
+        # Calibrated levels have 0.1 W resolution. The nominal model uses
+        # one ampere at its configured voltage, including fractional volts.
+        watts = Fraction(1, 10) if req.caps.ev_power_profile else Fraction(str(req.caps.voltage))
+        self.kw_per_unit = float(watts / 1000)
+        self.unit = watts * Fraction(str(req.caps.ev_efficiency)) / 3_600_000_000_000
         self.spans = [
-            (start, end, round(1000 * power / voltage))
+            (start, end, self.units(power))
             for start, end, power in _waveform(req, commands, [])
             if power
         ]
@@ -51,9 +55,12 @@ class Delivery:
             self.margins.append(Margin(at, stock - target, capacity - stock))
             opening -= withdrawal
 
+    def units(self, kw: float) -> int:
+        return round(kw / self.kw_per_unit)
+
     def area(self, at: datetime) -> int:
         return sum(
-            amps * ((min(end, at) - start) // MICROSECOND) for start, end, amps in self.spans if start < at
+            units * ((min(end, at) - start) // MICROSECOND) for start, end, units in self.spans if start < at
         )
 
     def acceptable(self) -> bool:
@@ -97,16 +104,17 @@ def defer_opening(req: Request, candidate: Candidate) -> Order | None:
         return None
     rows = candidate.dispatch
     begin = next((row for row in rows if row.ev_kw), None)
-    opening = first.phases * first.amps
+    opening_kw = expected_kw(req.caps, first.phases, first.amps)
     if (
         not begin
         or begin.start >= stop.at
         or begin.export_kw > 0
-        or abs(begin.ev_kw - opening * req.caps.voltage / 1000) > 1e-9
+        or abs(begin.ev_kw - opening_kw) > 1e-9
     ):
         return None
 
     delivery = Delivery(req, commands)
+    opening = delivery.units(opening_kw)
     preferred = delivery.preferred_surplus(req)
     # Reserve enough whole opening microseconds to avoid reproducing a rounded capacity overshoot.
     excess = max(Fraction(), -min(m.headroom for m in delivery.margins))
@@ -123,8 +131,8 @@ def defer_opening(req: Request, candidate: Candidate) -> Order | None:
         j = bisect_right(times, cmd.at) - 1
         if j < 1 or rows[j].start != cmd.at:
             continue
-        tail = commands[i - 1].phases * commands[i - 1].amps
-        power = tail * req.caps.voltage / 1000
+        power = expected_kw(req.caps, commands[i - 1].phases, commands[i - 1].amps)
+        tail = delivery.units(power)
         if not tail or abs(rows[j - 1].ev_kw - power) > 1e-9 or rows[j].export_kw < power:
             continue
         if prices.at("sale", cmd.at) >= prices.at("purchase", begin.start):
@@ -217,14 +225,14 @@ def peak_order(req: Request, order: Order, guide: Candidate, required_kwh: float
         else:
             return None
 
-    # Measure delivery at the lower current first. One extra ampere on each
-    # phase buys exactly this many whole microseconds without rounding up.
+    # The adjacent settings can have a different power increment at each amp.
     first, last = commands[index], commands[-1]
     low = min(c.amps for c in commands[index:-1])
     prefix = commands[:index]
     base = Delivery(req, prefix + (replace(first, amps=low), last))
     upper = Fraction(str(required_kwh)) // base.unit
-    duration = (upper - base.total) // first.phases
+    increment = expected_kw(req.caps, first.phases, low + 1) - expected_kw(req.caps, first.phases, low)
+    duration = (upper - base.total) // base.units(increment)
     begin = next((at for at, _, _ in base.spans if at >= first.at), None)
     if begin is None or duration <= 0 or duration >= (last.at - begin) // MICROSECOND:
         return None

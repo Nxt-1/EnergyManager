@@ -2,6 +2,8 @@
 
 Read the linked specification for the requirement. This record preserves why consequential choices were made.
 
+**27 December 2026 · Ford Puma charging power.** The difference between rated and metered AC power varies by current and phase. A single efficiency adjustment would conflate the charger reading with losses between that meter and the battery. Use the [measured AC levels](specifications/EV.md#planning-forecast) to predict delivery. Keep independent electrical limits for control. [Calibration and paired schedules](VERIFICATION.md#6216) include a replay of the old commands.
+
 **27 December 2026 — ESS household support.** Adding one P1 import value to successive inverter readings made the controller increase its target as the inverter responded. [Pair the readings for ordinary support](specifications/ESS.md#planned-dispatch-and-delivery) while retaining current measurements for other decisions. [Incident replay](VERIFICATION.md#6214) covers the original gap and the return to export.
 
 **27 December 2026 · Overview totals.** Repeatedly reading all measurements since midnight exceeded the archive deadline on busy days. [Reuse completed intervals](specifications/PERSISTENCE.md#backend-selection-and-ownership) and keep the latest measurements open for correction. The [offline comparison](VERIFICATION.md#6213) checks the result against a fresh reconstruction.

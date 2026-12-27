@@ -11,6 +11,7 @@ from itertools import groupby, islice
 from math import fsum
 
 from ..domain import instant
+from ..ev_power import expected_kw
 from .chronology import Order, Sources, Starts
 from .evaluation import Verified
 from .linear import Miss
@@ -121,7 +122,7 @@ class Continuity:
             return False
         duration = (right - left).total_seconds()
         powers = sorted(
-            (p * a * caps.voltage / 1000, p, a)
+            (expected_kw(caps, p, a), p, a)
             for p in caps.phases
             for a in range(caps.minimum_current_a, caps.maximum_current_a + 1)
         )

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from ..domain import instant
+from ..ev_power import expected_kw
 from ..ev_timing import routine_off_remaining
 from .linear import Miss
 from .replay import Command, Replay
@@ -151,7 +152,7 @@ def supply_proof(req: Request) -> Proof | None:
     stock = req.observation.ev_kwh
     for t, end in zip(points, points[1:]):
         supply = c.grid_connection_kw + src.at("pv_ac", t) + c.ac_discharge_kw - src.at("house", t)
-        power = min(max(c.phases) * c.maximum_current_a * c.voltage / 1000, max(0.0, supply))
+        power = min(expected_kw(c, max(c.phases), c.maximum_current_a), max(0.0, supply))
         stock = min(c.ev_capacity_kwh, stock + (end - t).total_seconds() * power * c.ev_efficiency / 3600)
         group = [g for g in req.goals if g.deadline == end]
         for g in group:

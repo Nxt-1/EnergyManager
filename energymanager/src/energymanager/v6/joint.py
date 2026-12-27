@@ -9,6 +9,7 @@ from datetime import datetime
 from math import inf
 from zoneinfo import ZoneInfo
 
+from ..ev_power import expected_kw, exposure_kw
 from .chronology import Order, Span, Starts, timeline
 from .linear import Matrix, Miss, Session, Solution
 from .preferences import ALLOCATION, KNEES, PRESSURE
@@ -168,7 +169,7 @@ class Joint:
                     terms[j] = terms.get(j, 0.0) - 1.0
                 m.equal(terms, (a.end - a.start).total_seconds())
             peak_ev = (
-                max(c.phases) * c.maximum_current_a * c.voltage / 1000
+                expected_kw(c, max(c.phases), c.maximum_current_a)
                 if s.available and not scope.unknown and (not terminal or a.start < terminal)
                 else 0.0
             )
@@ -207,6 +208,17 @@ class Joint:
                     elif limit:
                         m.row({duration: limit, idx: -1}, 0)
             ev, buy, sell, ac_in, ac_out, store, invert, charge, discharge, unused_ac, unused_dc = ids
+            # Keep full current within the physical connection even after
+            # startup. Charge energy and cost at the forecast level. Skip the
+            # row if even zero generation and maximum AC charging fit.
+            if s.ev and c.ev_power_profile:
+                rated = exposure_kw(c, s.ev)
+                if a.house_kw + s.appliance + c.ac_charge_kw + rated > c.grid_connection_kw:
+                    headroom = c.grid_connection_kw - (rated - s.ev)
+                    if duration is None:
+                        m.row({buy: 1, sell: -1}, -inf, headroom * a.hours)
+                    else:
+                        m.row({buy: 1, sell: -1, duration: -headroom}, -inf, 0)
             for row, power in (
                 (
                     {buy: 1, ac_out: 1, sell: -1, ac_in: -1, ev: -1, unused_ac: -1},
@@ -343,7 +355,7 @@ class Joint:
         def band(power: float) -> tuple[float, float]:
             return min(
                 (
-                    (k * c.voltage * c.minimum_current_a / 1000, k * c.voltage * c.maximum_current_a / 1000)
+                    (expected_kw(c, k, c.minimum_current_a), expected_kw(c, k, c.maximum_current_a))
                     for k in c.phases
                 ),
                 key=lambda b: max(0.0, b[0] - power, power - b[1]),

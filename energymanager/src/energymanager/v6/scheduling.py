@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from math import ceil, floor
+from math import ceil
 from itertools import groupby, product
 from collections.abc import Iterator
 from dataclasses import replace
@@ -10,9 +10,11 @@ from datetime import datetime, timedelta
 from time import monotonic
 from zoneinfo import ZoneInfo
 
+from ..ev_power import bracket_amps, expected_kw, exposure_kw
 from ..ev_timing import ROUTINE_OFF_SECONDS, SAME_PHASE_START_DELIVERY_SECONDS, STOP_CONFIRM_SECONDS
 
 from .chronology import Order, Sources, Starts, Window, timeline
+from .evaluation import Verified
 from .joint import Joint
 from .linear import Miss
 from .proposals import compress
@@ -99,6 +101,14 @@ def crossing_orders(req: Request, order: Order, end: datetime) -> Iterator[Order
     on = next((c for c in order.commands if c.amps), None)
     if not on or on.at != release or on.phases != req.observation.ev_phases:
         return
+    # The measured level that covers a short deadline can finish before a
+    # concurrent appliance, expiring their shared grant. Also try the same
+    # block ending at the deadline. The usual proof checks both endpoints.
+    if req.caps.ev_power_profile and order.starts and len(order.commands) == 2:
+        off = order.commands[-1]
+        if not off.amps and off.at < end:
+            delayed = end - (off.at - on.at)
+            yield compress({req.start: (0, 0), delayed: (on.phases, on.amps), end: (0, 0)}, order.starts, {})
     events: list[Event] = []
     _waveform(req, order.commands, events)
     first = next((e.at for e in events if e.kind == "start"), None)
@@ -229,9 +239,8 @@ def steady(req: Request, starts: Starts, partial: bool) -> Iterator[Order]:
                             continue
                         # First compatible bracket for this start. Full
                         # guidance and subsequent trials remain independent.
-                        if (
-                            end - t
-                        ).total_seconds() * amps * phase * c.voltage * c.ev_efficiency / 3600000 < need:
+                        hours = (end - t).total_seconds() / 3600
+                        if hours * expected_kw(c, phase, amps) * c.ev_efficiency < need:
                             continue
                         order = endpoint(req, edits, starts, end, need)
                         if order:
@@ -292,15 +301,15 @@ def plausible_supply(req: Request, order: Order) -> bool:
     discharge = c.ac_discharge_kw if req.observation.ess_kwh >= c.ess_automatic_kwh else 0.0
     for s in spans:
         a = s.interval
-        load = a.house_kw + s.appliance + (s.ev or 0.0) - a.pv_ac_kw
+        load = a.house_kw + s.appliance + exposure_kw(c, s.ev or 0.0) - a.pv_ac_kw
         output = max(discharge, min(c.ac_discharge_kw, a.pv_dc_kw * c.ac_discharge_efficiency))
         if load > c.grid_connection_kw + output + 1e-9 or (s.ev and not s.available):
             return False
     return True
 
 
-def economic_orders(req: Request, starts: Starts) -> Iterator[Order]:
-    """Bounded uninterrupted peers alongside the guided block search.
+def economic_orders(req: Request, starts: Starts, incumbent: Verified) -> Iterator[Order]:
+    """Bounded economic comparisons alongside the guided block search.
 
     Reuse the hardware trace to price real alternatives near the lead,
     latest completion and forecast edges. Recheck the whole horizon.
@@ -320,9 +329,8 @@ def economic_orders(req: Request, starts: Starts) -> Iterator[Order]:
     edges = sorted({p.start for series in req.series for p in series.periods if release < p.start < end})
     for phase in c.phases:
         for amps in range(c.minimum_current_a, c.maximum_current_a + 1):
-            if (
-                end - release
-            ).total_seconds() * amps * phase * c.voltage * c.ev_efficiency / 3600000 < amount:
+            hours = (end - release).total_seconds() / 3600
+            if hours * expected_kw(c, phase, amps) * c.ev_efficiency < amount:
                 continue
             edits = {req.start: entered, release: (phase, amps)}
             first = endpoint(req, edits, starts, end, amount)
@@ -344,6 +352,17 @@ def economic_orders(req: Request, starts: Starts) -> Iterator[Order]:
                     if peer:
                         yield peer
             break
+
+    # A lower measured level may require both sides of a price spike.
+    # Compare finishing the split run at the required amount as well.
+    if c.ev_power_profile and incumbent.audit.preferences.interruptions:
+        needs = envelope(req.goals, req.start, req.end, req.observation.ev_kwh, c, req.policy)
+        if needs and incumbent.audit.charged > needs[-1][1] + 1e-9:
+            kept = incumbent.candidate
+            schedule = {cmd.at: (cmd.phases, cmd.amps) for cmd in kept.commands}
+            trimmed = endpoint(req, schedule, kept.starts, *needs[-1], cover=True)
+            if trimmed:
+                yield trimmed
 
 
 def opening_block(req: Request, proposal: Order) -> Order | None:
@@ -420,14 +439,19 @@ def service_windows(model: Joint, starts: Starts, powers: tuple[float, ...]) -> 
             for d, k in [*checks, (due, total)]
         )
         phase = next(
-            (x for x in sorted(c.phases) if x * c.maximum_current_a * c.voltage / 1000 >= rate), max(c.phases)
+            (x for x in sorted(c.phases) if expected_kw(c, x, c.maximum_current_a) >= rate), max(c.phases)
         )
-        unit = c.voltage * phase / 1000
+        minimum_kw = expected_kw(c, phase, c.minimum_current_a)
         # A long sparse tail can follow the first checkpoint at minimum
         # current. Otherwise propose a single continuous block across it.
         edge = checks[0][0] if checks else due
-        tail = (due - edge).total_seconds() * c.minimum_current_a * unit * c.ev_efficiency / 3600
-        if rate >= c.minimum_current_a * c.voltage / 1000 and (not checks or tail >= total - checks[0][1]):
+        tail = (due - edge).total_seconds() * minimum_kw * c.ev_efficiency / 3600
+        _, first_amp = bracket_amps(c, phase, rate)
+        # With another checkpoint inside the visit and room to increase
+        # current, try a steady setting before introducing repeated steps.
+        steady_room = c.ev_power_profile is not None and bool(checks) and first_amp < c.maximum_current_a
+        split = rate >= expected_kw(c, 1, c.minimum_current_a) and not steady_room
+        if split and (not checks or tail >= total - checks[0][1]):
             for q, grp in groupby(cells, key=lambda x: x[2]):
                 rows = [(t, y) for t, y, _ in grp if t.start < edge]
                 if not rows:
@@ -438,15 +462,20 @@ def service_windows(model: Joint, starts: Starts, powers: tuple[float, ...]) -> 
                 else:
                     background = sum(t.hours * (t.house_kw - t.pv_ac_kw) for t, _ in rows) / h
                     value = max(0.0, min(rate, model.caps[q] * 4 + c.ac_discharge_kw - background))
-                amps = value / unit
-                low = min(c.maximum_current_a, floor(amps))
-                if low < c.minimum_current_a:
-                    low = 0
-                high = min(c.maximum_current_a, max(c.minimum_current_a, ceil(amps)))
+                low, high = bracket_amps(c, phase, value)
                 t = rows[0][0].start
-                edits[t] = (phase, high) if amps else (0, 0)
-                if high > low and low < amps < high:
-                    mid = t + timedelta(hours=h * (amps - low) / (high - low))
+                edits[t] = (phase, high) if high else (0, 0)
+                if high > low:
+                    lower_kw = expected_kw(c, phase, low)
+                    delta = expected_kw(c, phase, high) - lower_kw
+                    share = (value - lower_kw) / delta
+                    if c.ev_power_profile and phase == 1 and not checks:
+                        # If the two measured levels put the switch near the
+                        # start, the first source cell alone can leave too
+                        # little room for the next visit. Let the LP move a
+                        # switch in the middle cell instead.
+                        share = max(share, 0.5)
+                    mid = t + timedelta(hours=h * share)
                     for cell, _ in rows:
                         if cell.start <= mid < cell.end:
                             if mid == cell.start:
@@ -462,7 +491,7 @@ def service_windows(model: Joint, starts: Starts, powers: tuple[float, ...]) -> 
             proposal = endpoint(req, edits, starts, end, total, cover=True)
         else:
             proposal = None
-            for amp in range(max(c.minimum_current_a, ceil(rate / unit)), c.maximum_current_a + 1):
+            for amp in range(max(c.minimum_current_a, first_amp), c.maximum_current_a + 1):
                 edits[start] = (phase, amp)
                 proposal = endpoint(req, edits, starts, due, total, cover=True)
                 if proposal:

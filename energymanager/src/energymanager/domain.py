@@ -10,6 +10,8 @@ from hashlib import sha256
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .ev_power import PUMA_PROFILE, PUMA_VOLTAGE
+
 DEFAULT_ESS_RECOVERY_HYSTERESIS_PP = 2.0
 
 
@@ -25,9 +27,12 @@ def json_data(value: Any) -> Any:
         data = asdict(value)
         if isinstance(value, (Snapshot, Capabilities)):
             capabilities = data["capabilities"] if isinstance(value, Snapshot) else data
-            for name in ("ess_automatic_soc_percent", "ess_lower_soc_percent", "ess_recovery_hysteresis_pp"):
+            for name in ("ess_automatic_soc_percent", "ess_lower_soc_percent", "ess_recovery_hysteresis_pp",
+                         "ev_power_profile"):
                 if capabilities[name] is None:
                     capabilities.pop(name)  # Retain historical snapshot checksums.
+        if isinstance(getattr(value, "caps", None), Capabilities) and value.caps.ev_power_profile is None:
+            data["caps"].pop("ev_power_profile")  # Keep pre-calibration request digests.
         if isinstance(value,Snapshot) and value.appliance is None:
             data.pop("appliance",None)  # Preserve legacy snapshot evidence/checksums.
         if isinstance(value, Snapshot) and data["observation"].get("ev_progress") is None:
@@ -74,10 +79,15 @@ class Capabilities:
     ess_automatic_soc_percent: float | None = None
     ess_lower_soc_percent: float | None = None
     ess_recovery_hysteresis_pp: float | None = None  # Absent in historical snapshots.
+    ev_power_profile: str | None = None  # Recorded by the installation, absent in nominal fixtures and older plans.
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phases", tuple(self.phases))
         for name, value in asdict(self).items():
+            if name == "ev_power_profile":
+                if value is not None and (value != PUMA_PROFILE or self.voltage != PUMA_VOLTAGE):
+                    raise ValueError("Invalid EV power calibration")
+                continue
             if name != "phases" and value is not None and (not math.isfinite(value) or value < 0):
                 raise ValueError(f"Invalid capability {name}")
         for name in ("ev_efficiency", "ac_charge_efficiency", "ac_discharge_efficiency", "dc_efficiency"):

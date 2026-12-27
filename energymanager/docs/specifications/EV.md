@@ -145,6 +145,12 @@ A one-time manual phase action through either dashboard accepts only a fixed pha
 
 Requirement: ARCH-037
 
+For a configured 230 V installation, use the [Puma and go-e calibration](../../src/energymanager/ev_power.py) for each whole current from 6 through 16 A on one and three phases. The [27 December measurements](../VERIFICATION.md#6216) are AC power at the charger. Apply the configured efficiency once to that energy to estimate the battery gain. Use the level actually reached at each step of a ramp. OFF delivers zero. Outside the measured range or at another configured voltage use rated AC power.
+
+Record `puma-2026-12` in the capabilities of each calibrated snapshot and planning request. Preserve the nominal model and checksums of older captures and synthetic inputs without this field. A changed model requires a fresh plan before dispatch. No user setting selects the table.
+
+Keep the phase and current command and its full electrical rating for live peak and surplus checks, including during reductions. At 230 V, 1 phase and 6 A forecast 1,165.7 W and reserve 1,380 W. Only the [meter and vehicle readings](#delivered-energy-return-stock-and-reconciliation) establish live progress.
+
 Apply the [same-phase limits](#ordinary-same-phase-starts-and-stops) on the successful-response forecast. Let S be the force-start after configuration and F a routine OFF. Forecast permission at S + 3 s, earliest F at S + 8 s and the next same-phase start at F + 5 s, including 3 s for stop confirmation. Same-phase delivery begins at S + 35 s. A current change within an active start preserves its clock. Keep permission, stop confirmation and delivery distinct in planning and replay. A start interrupted before forecast delivery earns no charging energy. The waits do not set a minimum duration of positive power or a solver time step.
 
 Freeze protocol 4 for all new planning routes. Record measured delivery, reported settings, the last issued current, connection epoch and evidence times, continuous stop and permission ages, selector readiness, response stage and pending writes. Low power alone earns no dwell credit. Reject retired, unknown or inconsistent execution metadata in original or effective planning inputs and admission. Keep historical evidence under its recorded version. A fresh calculation uses current observations.

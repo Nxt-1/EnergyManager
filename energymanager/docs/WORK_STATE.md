@@ -7,16 +7,16 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 | Evidence as of 27 December 2026 | Version | Source |
 |---|---|---|
 | Last confirmed publication | **6.2.14** - [aef0ec3](https://github.com/Nxt-1/EnergyManager/commit/aef0ec38a8d34d1abb7eac0393b0c338e40e9c09) | [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52111705694) and [publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52111705694/job/161142151513) passed. |
-| Last independently verified image | **6.2.13** - f41c214 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:b31e72c2686f173a31a164ffa5b172b4fa1a1b0ebfcb6cd3482b95fb9773207a`. |
+| Last independently verified image | **6.2.14** - aef0ec3 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:85d21d503f737ce130167fbbf5c056adcd6729113e809d24d49ad4972dbbaea5`. |
 | Last operator-reported installation | **6.2.12** | The operator's dataset from 27 December identifies 6.2.12. |
 
 ## Active implementations
 
+**[Puma charging power](specifications/EV.md#planning-forecast) · 6.2.16.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/puma-power` from 5aacb04. Arne authorized the 22 measured AC powers and direct release to main. The [calibration, joint plan comparisons and controller checks](VERIFICATION.md#6216) are complete. Leave P1 timing, electrical protection and efficiency unchanged. See `evpower/checkpoints/puma-power.md` under the chat workspace. Check the main revision, Linux CI, publication and image provenance on resumption. No installation.
+
 **[Python base and Docker CI](RUNBOOK.md#release-and-package-verification).** Review Main `01a2a864-59b2-7770-8d29-194e6bd62873` on `local` owns `codex/ghcr-python-ci` from `b9a0cac`. Arne authorized mirroring the approved Python image in GHCR and moving image verification to a separate required job. Verify the pinned linux/amd64 image, independent retries and release gate. See `checkpoints/ghcr-python-ci.md`. No app version change or installation.
 
 **PostgreSQL only · 6.2.15.** Review Main `01a2a864-59b2-7770-8d29-194e6bd62873` on `local` owns `codex/postgres-6215` from `aef0ec3`. Arne authorized removal of the alternative stores and InfluxDB distribution, access to settings and diagnostics without PostgreSQL and manual hardware resumption after an outage. [Isolated upgrade, recovery and export checks](VERIFICATION.md#6215) passed. Windows denies tasklist on unchanged 6.2.14 as well. See `checkpoints/postgres-6215.md`. On main at `b9a0cac`. [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52119648476) hit an ECR rate limit after the application tests passed. Image verification, publication and registry confirmation remain pending on the retry. No installation, migration or live testing.
-
-**[ESS household support](specifications/ESS.md#planned-dispatch-and-delivery) · 6.2.14.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/ess-meter-pair` from f41c214. User authorised pairing P1 and inverter measurements for ordinary dispatch and releasing directly to main. [Offline replay and tests](VERIFICATION.md#6214) cover the December 27 incident and independent peak protection. Main CI and publication passed. Independent registry image verification pending. No installation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 

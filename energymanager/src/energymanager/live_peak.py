@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from .appliance_plan import CycleCurve
 from .domain import Capabilities, Observation, Policy, instant
+from .ev_power import exposure_kw
 from .ev_timing import CURRENT_STEP_SECONDS, ROUTINE_OFF_SECONDS, routine_off_remaining
 
 
@@ -380,7 +381,7 @@ class LivePeak:
                 household_energy += (right - left).total_seconds() / 3600 * max(0.0, net)
                 f = plan["flows"]
                 net += max(0.0, f["grid_store"][t])
-                ev = f["ev_kw"][t] if ev_controllable else 0.
+                ev = exposure_kw(self.c, f["ev_kw"][t]) if ev_controllable else 0.
                 shape.append(((right - left).total_seconds() / 3600, net, max(0.0, ev)))
         covered = sum(row[0] for row in shape)
         if covered < hours - 1e-9:

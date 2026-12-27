@@ -1,3 +1,9 @@
+## 6.2.16 - Measured charging power for the Ford Puma
+
+- Charging plans now use the power measured on the Puma and go-e at each setting from 6 to 16 A on one or three phases. At 1 phase and 6 A, for example, the planner expects 1,165.7 W. It can allow more time or choose a higher setting to meet a deadline.
+- The calibration applies automatically at 230 V. Charging efficiency, metered progress, current limits and live peak protection stay unchanged.
+- Upgrading from a version before 6.2.15 also brings the PostgreSQL requirement described below.
+
 ## 6.2.15 - PostgreSQL and database recovery
 
 - EnergyManager now uses PostgreSQL throughout. Existing PostgreSQL installations keep their schema and data. Before upgrading from a file database, preserve a backup and prepare PostgreSQL. This release does not import or delete old files.

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from ..appliance_plan import CycleCurve
 from ..domain import Capabilities, Goal, Interval, instant
+from ..ev_power import exposure_kw
 from ..ev_timing import ExecutionTimeline
 from ..execution import transition_trace
 from ..forecasts import apply_requirements
@@ -170,6 +171,9 @@ def _check_power(row: Dispatch, caps: Capabilities) -> None:
     ):
         if value > limit:
             raise ValueError("Instantaneous device or connection limit")
+    reserve = exposure_kw(caps, row.ev_kw) - row.ev_kw
+    if row.import_kw - row.export_kw + reserve > caps.grid_connection_kw + 1e-9:
+        raise ValueError("Insufficient connection capacity for rated EV power")
     _equal(row.ac_out, (row.dc_invert + row.discharge) * caps.ac_discharge_efficiency, "converter")
     _equal(row.charge, row.ac_in * caps.ac_charge_efficiency + row.dc_store * caps.dc_efficiency, "charge")
 
