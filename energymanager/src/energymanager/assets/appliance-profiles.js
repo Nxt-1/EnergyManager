@@ -198,7 +198,8 @@ export class ApplianceProfilesPage {
       <label>${bosch ? 'Finish after idle' : 'Idle timeout without a final spin'} (minutes)<input name="idle_timeout_minutes" type="number" min="1" max="120" step="0.1" required value="${settings.idle_timeout_minutes}"></label>
       <button type="submit">Save recording settings</button></form>
       <p class="muted" data-manual-idle>${bosch ? 'Idle settings apply to manually armed captures. Bosch automatic captures finish from operation feedback.' :
-        'After the final spin, recording continues for up to 15 minutes to check when laundry was ready. Without a spin, the idle timeout is at least three minutes. Suspected dryer overlap stays outside the average.'}</p></details>
+        'With a washer sensor and phone destination set, you can get a ready alert about three minutes after the final spin, even without recording. ' +
+        'Recording continues for up to 15 minutes after the spin. Without a spin, the idle timeout is at least three minutes. Suspected dryer overlap stays outside the average.'}</p></details>
       <form data-profile-form="arm" data-machine="${machine}" class="profile-form" ${bosch ? 'data-dishwasher-arm' : ''}>
       ${machine === 'washing_machine' ? `<div class="profile-program-field">
       <span id="washer-program-label">Program</span>

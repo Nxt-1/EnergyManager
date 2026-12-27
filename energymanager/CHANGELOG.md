@@ -1,3 +1,9 @@
+## 6.2.12 - Washing machine ready alerts
+
+- EnergyManager sends one phone alert when the readings indicate that your laundry is ready, usually about three minutes after the final spin. This works even if you didn't arm a recording.
+- Recorded washes still complete their full checks. Unarmed washes leave program averages and planning unchanged.
+- No settings changes are needed if the washer power sensor and phone destination are already configured. Missing readings or overlapping dryer use can prevent detection.
+
 ## 6.2.11 - Reuse home coordinates for trip routing
 
 - Trips to and from Home use the live Home Assistant coordinates once available. A failed extra lookup can no longer interrupt routing when the live coordinates are valid.

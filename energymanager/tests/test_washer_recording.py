@@ -6,8 +6,10 @@ from types import SimpleNamespace
 import pytest
 
 from energymanager.appliance_profiles import ApplianceProfiles
+from energymanager.notifications import Notifications, NotificationTarget
 from energymanager.store import Store
 from test_first_slice import tiny
+from test_planning_attention import FakePhone
 
 
 START = datetime(2026, 12, 1, tzinfo=UTC)
@@ -25,9 +27,8 @@ def recorder(tmp_path):
     store.close()
 
 
-def cycle(profiles, *, rise=60, fall=True, background=2, change=None, tail=900, program="whites_60"):
-    identity = profiles.arm(dict(machine="washing_machine", program=program, notes="SYNTHETIC"))["id"]
-    profiles.ingest(identity, START, background)
+def readings(*, rise=60, fall=True, background=2, change=None, tail=900):
+    yield -5, background
     for t in range(0, SPIN+tail+1, 5):
         if t < 300:
             load = 2000
@@ -42,9 +43,136 @@ def cycle(profiles, *, rise=60, fall=True, background=2, change=None, tail=900, 
         power = change(t, background+load) if change else background+load
         if power == "skip":
             continue
+        yield t, power
+
+
+def cycle(profiles, *, program="whites_60", **options):
+    identity = profiles.arm(dict(machine="washing_machine", program=program, notes="SYNTHETIC"))["id"]
+    for t, power in readings(**options):
         profiles.ingest(identity, START+timedelta(seconds=t+5), power,
                         "Synthetic missing" if power is None else None)
     return identity
+
+
+@pytest.fixture
+def phone(recorder):
+    client = FakePhone()
+    recorder.app.notifications = Notifications(
+        recorder.store, client, NotificationTarget("notify.synthetic_phone", "action"))
+    return client
+
+
+async def frame(recorder, t, power, origin=START):
+    row = {"state": str(power) if power is not None else "unavailable", "attributes": {"unit_of_measurement": "W"}}
+    await recorder.capture_frame(origin + timedelta(seconds=t+5), {"sensor.synthetic_washer": row})
+
+
+@pytest.mark.parametrize("armed", [False, True])
+async def test_washer_ready_once_before_profile_finishes(recorder, phone, armed):
+    revision = recorder.settings["revision"]
+    if armed:
+        identity = recorder.arm(dict(machine="washing_machine", program="whites_60"))["id"]
+    alerts = recorder.app.notifications
+    for t, power in readings():
+        await frame(recorder, t, power)
+        if t < SPIN+180:
+            assert not alerts.pending
+        elif t == SPIN+180:
+            assert len(alerts.pending) == 1
+            if armed:
+                assert recorder.get(identity)["status"] == "recording"
+                assert not recorder.members(PROGRAM)
+            await alerts.send_pending(recorder.app)
+            assert phone.calls == [("notify", "synthetic_phone", {
+                "title": "EnergyManager", "message": "The washing machine is done. Your laundry is ready to unload."
+            })]
+        else:
+            assert not alerts.pending
+
+    if armed:
+        assert recorder.members(PROGRAM) == [identity]
+        assert recorder.detail(identity)["detection"]["confidence"] == "high"
+    else:
+        assert not recorder.library()["recordings"] and recorder.wash is None
+        assert recorder.settings["revision"] == revision
+    ApplianceProfiles(recorder.app)
+    assert not alerts.pending and len(phone.calls) == 1
+
+
+@pytest.mark.parametrize("change", [
+    lambda t, w: 200 if 1400 <= t < 1750 else w,  # Sustained shared load.
+    lambda t, w: None if t == SPIN+30 else w,
+    lambda t, w: "skip" if SPIN+120 <= t < SPIN+135 else w,
+    lambda t, w: 70 if t >= SPIN+165 else w,  # Washing resumes just before the check.
+    lambda t, w: 5 if t >= SPIN-210 else w,  # No spin.
+])
+async def test_uncertain_wash_does_not_notify(recorder, phone, change):
+    for t, power in readings(change=change):
+        await frame(recorder, t, power)
+    assert not recorder.app.notifications.pending
+
+
+async def test_no_rise_requires_a_learned_delay_and_phone_retry_survives_restart(recorder, phone):
+    app = recorder.app
+    for t, power in readings(rise=None):
+        await frame(recorder, t, power)
+    assert not app.notifications.pending
+    cycle(recorder)  # Saved high-confidence history alone cannot generate an alert.
+    assert not app.notifications.pending
+    for day in (1, 2):
+        for t, power in readings(rise=None, tail=180):
+            await frame(recorder, t, power, START+timedelta(days=day))
+    assert len(app.notifications.pending) == 2
+    phone.fail = True
+    await app.notifications.send_pending(app)
+    assert len(app.notifications.pending) == 2 and not phone.calls
+    phone.fail = False
+    app.notifications = Notifications(recorder.store, phone, app.notifications.target)
+    await app.notifications.send_pending(app)
+    assert len(phone.calls) == 2 and not app.notifications.pending
+
+
+async def test_late_rise_can_confirm_a_wash_without_history(recorder, phone):
+    def late_rise(t, power):
+        if t < SPIN:
+            return power
+        return 3 if t < SPIN+145 else 3.5
+
+    # With a steady higher level from +145, the detector first finds the rise at +185.
+    for t, power in readings(change=late_rise, tail=225):
+        await frame(recorder, t, power)
+        assert len(recorder.app.notifications.pending) == int(t >= SPIN+185)
+
+
+async def test_unarmed_dryer_and_meter_change_cannot_finish_a_wash(recorder, phone):
+    cycle(recorder)  # A learned delay must not turn a sustained dryer load into a wash.
+    for t in range(-5, 3600, 5):
+        await frame(recorder, t, 500 if 0 <= t < 3000 else 2)
+    assert not recorder.app.notifications.pending
+
+    origin = START+timedelta(days=1)
+    for t, power in readings(tail=175):
+        await frame(recorder, t, power, origin)
+    recorder.configure(dict(revision=recorder.settings["revision"], machine="washing_machine",
+                            entity_id="sensor.replaced", start_threshold_w=10, idle_timeout_minutes=1))
+    row = {"state": "0.0035", "attributes": {"unit_of_measurement": "kW"}}
+    await recorder.capture_frame(origin+timedelta(seconds=SPIN+185), {"sensor.replaced": row})
+    assert not recorder.app.notifications.pending
+
+
+async def test_washer_uses_one_cached_read_per_frame_with_or_without_recording(recorder, phone):
+    calls = []
+
+    async def current_state(entity):
+        calls.append(entity)
+        return {"state": "2", "attributes": {"unit_of_measurement": "W"}}
+
+    recorder.app.ha = SimpleNamespace(current_state=current_state)
+    await recorder.capture_frame(START)
+    assert calls == ["sensor.synthetic_washer"]
+    recorder.arm(dict(machine="washing_machine", program="whites_60"))
+    await recorder.capture_frame(START+timedelta(seconds=5))
+    assert calls == ["sensor.synthetic_washer"] * 2
 
 
 async def test_ready_rise_return_relative_to_standby_and_exactly_once(recorder):

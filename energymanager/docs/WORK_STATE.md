@@ -6,15 +6,15 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 27 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.9** - [5888071](https://github.com/Nxt-1/EnergyManager/commit/5888071ac65bcbf78b2be8214fdb326ab0df4971) | [CI and publication passed](https://github.com/Nxt-1/EnergyManager/actions/runs/52084686634). |
-| Last independently verified image | **6.2.9** - 5888071 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:5d2d608ff595c26624a5794199d70979b23b4fc2183190be254cd39e746841c2`. |
+| Last confirmed publication | **6.2.11** - [d2e39f5](https://github.com/Nxt-1/EnergyManager/commit/d2e39f5ab6b03ef076d2ee74b3cf05b51c64ec4b) | [CI and publication passed on retry](https://github.com/Nxt-1/EnergyManager/actions/runs/52090695136/attempts/2). |
+| Last independently verified image | **6.2.11** - d2e39f5 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:0f97b11a9bb88ea32c160fb0a9f5ff5bf2bb6fc125e5c23e79b72819ca40d9d2`. |
 | Last operator-reported installation | **6.2.3** | Operator and diagnostics confirmed on 26 December. |
 
 ## Active implementations
 
 **[Offline master-off check](RUNBOOK.md#offline-fixtures-and-diagnosis).** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns `codex/offline-stop-test` from d2e39f5. User authorised a test-only fix on main, without an application release. Verify delayed delivery, independent device order and enforcement of exactly one stop and clear. Confirm push CI. See `checkpoints/ui-overhaul.md`.
 
-**[Calendar home coordinates](specifications/EV.md#drive-routing-and-maps) · 6.2.11.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/calendar-home-6211` from 986ea87. User authorised J directly to main. Reuse live home coordinates for routes and preserve the direct lookup during startup. Verify locally, then confirm CI, publication and the registry image.
+**[Washing machine ready alerts](specifications/APPLIANCES.md#washer-ready-alert) · 6.2.12.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` on `codex/washer-ready-6212` from 5090103. User authorised release directly to main. [Verified offline](VERIFICATION.md#automatic-washer-recording) for armed and unarmed washes. A mapped meter and configured phone destination suffice. Unarmed washes leave profiles and planning unchanged. Confirm CI, publication and the registry image. No installation.
 
 **[Local dates and times](specifications/FRONTEND.md#display-and-source-attribution) · 6.2.10.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns both dashboards on `codex/ui-date-time` from 5888071. Integrated on [986ea87](https://github.com/Nxt-1/EnergyManager/commit/986ea87a3c18501dbaf523b77060a607541cd9c7). [CI passed on retry](https://github.com/Nxt-1/EnergyManager/actions/runs/52089510189/job/161073437018). Confirm publication and the registry image. See `checkpoints/ui-overhaul.md`.
 

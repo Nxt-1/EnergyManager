@@ -61,13 +61,14 @@ def power_reading(state: dict[str, Any]) -> float:
 
 
 class ApplianceProfiles:
-    """Persist explicit manual captures and mapped Bosch runs; never recognize other loads."""
+    """Persist armed and Bosch captures. Unarmed washer observations only inform ready alerts."""
 
     def __init__(self, application: Application) -> None:
         self.app: Application = application
         self.store: Store = application.store
         self.mode = "demo" if application.demo else "configured"
         self.wash: WasherRun | None = None
+        self.washer_ready = washer.ReadyMonitor()
         self.key = f"appliance_profiles_{self.mode}"
         self.task: asyncio.Task[None] | None = None
         self.input_changed = asyncio.Event()
@@ -400,7 +401,10 @@ class ApplianceProfiles:
                 sensor["start_threshold_w"] = number(body.get("start_threshold_w"), "Start threshold W", 0.1, 100000)
                 sensor["idle_timeout_minutes"] = number(body.get("idle_timeout_minutes"), "Idle timeout minutes", 1, 120)
             settings["machines"][machine] = sensor
+        changed_washer = settings["machines"]["washing_machine"] != self.settings["machines"]["washing_machine"]
         self._persist_settings(settings)
+        if changed_washer:
+            self.washer_ready = washer.ReadyMonitor()
         return self.library()
 
     def configure_bosch(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -740,24 +744,42 @@ class ApplianceProfiles:
             run.valid = False
             self.store.event("washer_forecast_unavailable", {"id": run.identity, "reason": str(exc)})
 
-    async def _sample(self, recording: dict[str, Any], at: datetime | None = None,
+    async def _sample(self, recording: dict[str, Any] | None, at: datetime | None = None,
                       rows: dict[str, dict[str, Any]] | None = None) -> None:
+        """Read one mapped meter. The washer is also sampled without an armed recording."""
         if self.app.demo or self.app.ha is None:
             return
+        settings = self.settings["machines"]["washing_machine"]
+        entity = recording["entity_id"] if recording else settings["entity_id"]
         try:
-            entity = recording["entity_id"]
             reading = rows.get(entity, {}) if rows is not None else await self.app.ha.current_state(entity)
             power, error = power_reading(reading), None
         except (aiohttp.ClientError, TimeoutError, ValueError, RuntimeError) as exc:
             power, error = None, f"Power read failed: {type(exc).__name__}: {str(exc)[:160]}"
-        self.ingest(recording["id"], at or self.app.now(), power, error)
-        if recording.get("machine") == "washing_machine":
+        at = at or self.app.now()
+        if recording:
+            self.ingest(recording["id"], at, power, error)
+        if entity != settings["entity_id"] or settings != self.settings["machines"]["washing_machine"]:
+            return
+        start = self.washer_ready.sample(
+            at.timestamp(), power, settings, max_gap=MAX_GAP_SECONDS, max_duration=MAX_CAPTURE_SECONDS,
+            learned_delay=lambda: self._washer_delay(self._rows("status='saved'"), entity),
+        )
+        if start is not None:
+            self.app.notifications.enqueue(f"washer-ready:{entity}:{start}", {
+                "kind": "washer_ready", "message": "The washing machine is done. Your laundry is ready to unload."
+            })
+        if recording:
             await self.prepare_wash()
 
     async def capture_frame(self, at: datetime, rows: dict[str, dict[str, Any]] | None = None) -> None:
-        await asyncio.gather(self.bosch.poll(at, rows), *(self._sample(recording, at, rows) for recording in
-                             self._rows("status IN ('armed','recording')")
-                             if recording.get("source") != "bosch"))
+        recordings = self._rows("status IN ('armed','recording')")
+        samples = [self._sample(row, at, rows) for row in recordings if row.get("source") != "bosch"]
+        # Use the same meter sample for alerts whether or not a program was armed.
+        if self.settings["machines"]["washing_machine"]["entity_id"] and not any(
+                row["machine"] == "washing_machine" for row in recordings):
+            samples.append(self._sample(None, at, rows))
+        await asyncio.gather(self.bosch.poll(at, rows), *samples)
 
     async def _loop(self) -> None:
         while True:

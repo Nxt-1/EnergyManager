@@ -1,18 +1,20 @@
-"""Streaming candidate selection and evidence checks for manually armed washer cycles."""
+"""Shared final-spin and laundry readiness checks for live alerts and recorded washes."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from statistics import median, pstdev
 from typing import Any
 
 SPIN_SECONDS = 180
 OBSERVE_SECONDS = 900
 MIN_TAIL_SECONDS = 180
+RISE_SECONDS = 300
 OVERLAP = "Possible dryer overlap or unexplained sustained load on the washer circuit"
 
 
 def observe(state: dict[str, float], seconds: float, power: float | None, background: float) -> bool:
-    """Track only the current motor plateau and drop. Read the stored curve once at completion."""
+    """Track the current motor plateau and drop while collecting evidence of readiness."""
     if power is None:
         state.pop("motor", None)
         return "drop" in state and seconds - state["drop"] >= MIN_TAIL_SECONDS
@@ -131,7 +133,7 @@ def detect(points: list[dict[str, Any]], state: dict[str, float], background: fl
         return {"reason": "No quiet readings after the spin, possible dryer overlap"}
     centre = median(early)
     quiet = [(offset, power) for offset, power in quiet if abs(power - centre) <= 0.85]
-    rise = _step([(t, w) for t, w in quiet if t < 300], 1)
+    rise = _step([(t, w) for t, w in quiet if t < RISE_SECONDS], 1)
     result: dict[str, Any] = {"spin_seconds": spin}
     if rise and 15 <= rise[0] <= 150:
         result.update(confidence="medium", end_seconds=spin + rise[0],
@@ -148,3 +150,62 @@ def detect(points: list[dict[str, Any]], state: dict[str, float], background: fl
     else:
         result.update(reason="No clear rise or learned delay yet", awaiting_delay=True)
     return result
+
+
+class ReadyMonitor:
+    """Observe the mapped circuit independently of recording, program choice and forecast demand."""
+
+    def __init__(self) -> None:
+        self.last_at: float | None = None
+        self.background: float | None = None
+        self.started_at: float | None = None
+        self.idle_since: float | None = None
+        self.state: dict[str, float] = {}
+        self.points: list[dict[str, Any]] = []
+        self.checked_drop: float | None = None
+
+    def _reset(self, background: float | None) -> None:
+        self.background = background
+        self.started_at = self.idle_since = self.checked_drop = None
+        self.state.clear()
+        self.points.clear()
+
+    def sample(self, at: float, power: float | None, settings: dict[str, Any], *,
+               max_gap: int, max_duration: int, learned_delay: Callable[[], float | None]) -> float | None:
+        """Return the measured start once, when this wash first shows a usable end."""
+        if self.last_at is not None and at <= self.last_at:
+            return None
+        gap = self.last_at is not None and at - self.last_at > max_gap
+        self.last_at = at
+        idle = power is not None and power <= settings["start_threshold_w"]
+        if power is None or gap or self.background is None:
+            self._reset(power if idle else None)
+            return None
+        if self.started_at is None:
+            if idle:
+                self.background = power
+                return None
+            self.started_at = at
+
+        elapsed = at - self.started_at
+        self.points.append({"seconds": elapsed, "power_w": power})
+        self.idle_since = (self.idle_since or at) if idle else None
+        finished = observe(self.state, elapsed, power, self.background)
+        drop = self.state.get("drop")
+        idle_timeout = max(MIN_TAIL_SECONDS, settings["idle_timeout_minutes"] * 60)
+        timed_out = drop is None and self.idle_since is not None and at - self.idle_since >= idle_timeout
+        if finished or elapsed >= max_duration or timed_out:
+            self._reset(power if idle else None)
+            return None
+        if drop is None or elapsed - drop < MIN_TAIL_SECONDS or "active" in self.state:
+            return None
+
+        # Read history once per spin. Without a learned delay a late rise may still become visible.
+        delay = learned_delay() if self.checked_drop != drop else None
+        self.checked_drop = drop
+        evidence = detect(self.points, self.state, self.background, delay, max_gap)
+        if evidence.get("awaiting_delay") and elapsed - drop < RISE_SECONDS:
+            return None
+        start = self.started_at
+        self._reset(power if idle else None)
+        return start if "end_seconds" in evidence else None
