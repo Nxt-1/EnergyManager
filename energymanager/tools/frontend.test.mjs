@@ -3,9 +3,10 @@ import {DiagnosticsPage, consumptionSummary, collectionSummary, marketSummary, c
 import {sessionContributionMarkup, sessionPowerProfile, plannedPowerProfileMarkup, goalPowerProfileMarkup} from '../src/energymanager/assets/session-details.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {dailyEnergyRows, goalStatus, connectionIcon, displaySetting, entityState, evFaultText, evIncidentTime, monthlyPeakWatts, notificationStatus, powerText, settingLabel, storedSetting, userMessage, watts}
+import {dailyEnergyRows, incidentPreview, goalStatus, connectionIcon, displaySetting, entityState, evFaultText, evIncidentTime, monthlyPeakWatts, notificationStatus, powerText, settingLabel, storedSetting, userMessage, watts}
   from '../src/energymanager/assets/display.js';
-import {clockValue, localDateTime, localInstant, localInstants, monthDays, validLocal}
+import {clockValue, contextualTime, localClock, localDateTime, localInstant, localInstants, localRange, localStamp,
+  monthDays, parseDayFirst, readingTime, validLocal}
   from '../src/energymanager/assets/date-time.js';
 import {EVSchedulePage, eventsOnDay, evSchedule, scheduleDays} from '../src/energymanager/assets/ev-schedule.js';
 import {TripCalendarPage} from '../src/energymanager/assets/trip-calendar.js';
@@ -36,11 +37,13 @@ test('plan status stays visible and reports actual acceptance across later reque
     policy: {timezone: 'Europe/Brussels'}, plan_authority: {ev: false, ess: true}, status: 'ready'};
   const model = planningActivityModel({state: 'ready', finished_at: '2026-10-25T01:32:19Z'}, state);
   assert.equal(model.tone, 'ready');
-  assert.match(model.detail, /02:32:18 · Calculation took 7.6 s/);
+  assert.equal(planningActivityModel({state:'ready'}, {...state,now:'2026-10-25T02:00:00Z'}).detail,
+    '02:32 · Calculation took 7.6 s');
+  assert.match(model.detail, /25\/10\/2026 02:32 · Calculation took 7.6 s/);
   assert.doesNotMatch(model.detail, /GMT|UTC|Brussels/);
   const next = planningActivityModel({state: 'checking'}, state);
   assert.equal(next.tone, 'busy');
-  assert.match(next.detail, /Previous plan accepted at .*02:32:18/);
+  assert.match(next.detail, /Previous plan accepted at 25\/10\/2026 02:32$/);
   assert.equal(planningActivityModel({state: 'error'}, state).tone, 'error');
   assert.equal(planningActivityModel({}, {...state, accepted: null}).tone, 'error');
   assert.equal(planningActivityModel({}, {...state, plan_authority: {ev: false, ess: false}}).tone, 'error');
@@ -544,13 +547,50 @@ test('power display preserves signs, missing values and energy units', () => {
   assert.equal(entityState({state: 'unavailable', unit: 'kW'}), 'unavailable kW');
 });
 
+test('Synthetic local dates use the installation clock, keep date-only values and cross midnight', () => {
+  const zone = 'Europe/Brussels', start = '2026-12-27T10:56:16+00:00';
+  assert.equal(localClock(Date.parse(start), zone), '11:56');
+  assert.equal(localClock('2026-07-27T10:56:16Z', zone), '12:56');
+  assert.equal(localStamp(0, 'UTC'), '01/01/1970 00:00');
+  assert.equal(localStamp(null, zone), 'Unknown time');
+  assert.equal(localClock('unavailable', zone), 'Unknown time');
+  assert.equal(entityState({state:'2026-07-27 10:56:16+00:00'},zone), '27/07/2026 12:56');
+  assert.equal(readingTime('18:01:07',zone,true), '18:01');
+  assert.equal(localRange(start, '2026-12-27T12:15:00Z', zone), '27/12/2026 11:56 – 13:15');
+  assert.equal(localRange(start, '2026-12-27T10:56:49Z', zone), '27/12/2026 11:56:16 – 11:56:49');
+  assert.equal(localRange('2026-12-31T22:30Z', '2026-12-31T23:15Z', zone), '31/12/2026 23:30 – 01/01/2027 00:15');
+  assert.equal(contextualTime(start, zone, '2026-12-27T11:00Z'), '11:56');
+  assert.equal(entityState({state:start},zone), '27/12/2026 11:56');
+  assert.equal(entityState({state:'2026-12-27'},'America/New_York'), '27/12/2026');
+  assert.equal(entityState({state:'08:16:10'},zone), '08:16');
+  assert.equal(entityState({state:'42',unit:'W'},zone), '42 W');
+  for (const bad of [null, 'unavailable', 'unknown', '24:05', '0', '2026-02-31T16:00:00Z'])
+    assert.equal(readingTime(bad, zone, true), null);
+  const page = Object.assign(Object.create(TripCalendarPage.prototype), {state:{policy:{timezone:zone}}});
+  assert.equal(page.eventTime('2026-12-27'), '27/12/2026');
+  assert.equal(page.eventRange({start,end:'2026-12-27T11:15Z'}), '27/12/2026 11:56 – 12:15');
+  assert.equal(page.eventTime('invalid'), '');
+  const exact = '2026-10-25T01:30:18.123456+00:00';
+  assert.equal(localInstant(parseDayFirst(localStamp(exact, zone)), zone, exact), exact);
+  assert.equal(localInstant(parseDayFirst('29/03/2026 02:15'), zone), undefined);
+});
+
+test('Synthetic incident preview formats nested evidence without changing the download', () => {
+  const events = [{at:'2026-12-27T10:56:16.125789+00:00', timezone:'Europe/Brussels',
+    detail:{text:'Last read 2026-12-27T10:55:03Z', power_w:42}}];
+  const before = JSON.stringify(events);
+  const preview = incidentPreview(events, 'Europe/Brussels');
+  assert.deepEqual(JSON.parse(preview), [{at:'27/12/2026 11:56:16',detail:{text:'Last read 27/12/2026 11:55:03',power_w:42}}]);
+  assert.equal(JSON.stringify(events), before);
+});
+
 test('EV incident text includes local seconds and recovery phase without offsets', () => {
   const incident = {detected_at: '2026-10-25T12:01:30Z', status:'unresolved', reason:'No delivery'};
   assert.match(evFaultText(incident,'Europe/Brussels'), /stopped · check the charger.*13:01:30 · No delivery/);
   assert.equal(evFaultText(null,'Europe/Brussels'), '');
   assert.equal(evFaultText({...incident,status:'recovered'},'Europe/Brussels'), '');
   for (const instant of ['2026-10-25T00:30Z', '2026-10-25T01:30Z'])
-    assert.equal(evIncidentTime(instant,'Europe/Brussels'), '25 Oct, 02:30:00');
+    assert.equal(evIncidentTime(instant,'Europe/Brussels'), '25/10/2026 02:30:00');
 });
 
 test('watt settings round-trip power limits and the capacity tariff without changing cost', () => {
@@ -867,7 +907,7 @@ test('compact daily energy keeps the frozen baseline across plans and rejects ot
     [['→', '1.50'], ['←', '1.00']]);
   assert.equal(dailyEnergyRows(summary, 'house', {...state, revision: 3, accepted: null})[0].predicted, '5.00');
   assert.equal(dailyEnergyRows(null, 'house', state)[0].predicted, '5.00');
-  assert.match(dailyEnergyRows(null, 'house', state)[0].capture, /Fixed midnight estimate; captured.*00:00:01/);
+  assert.match(dailyEnergyRows(null, 'house', state)[0].capture, /Fixed midnight estimate; captured 00:00\./);
   assert.equal(dailyEnergyRows(summary, 'house', {...state, demo: true})[0].predicted, '—');
   assert.equal(dailyEnergyRows(summary, 'house', {...state, now:'2026-10-25T23:00Z'})[0].predicted, '—');
   assert.equal(dailyEnergyRows(summary, 'house', {...state, now:'2026-10-25T23:00Z'})[0].actual, '—');
@@ -1989,6 +2029,47 @@ test('An unprofiled running dishwasher shows household accounting instead of a s
   assert.match(warning.textContent, /Start now and record/);
 });
 
+test('Synthetic Bosch status shows the local finish clock and preserves the native history action', () => {
+  const elements = new Map(), zone = 'Europe/Brussels', raw = '2026-12-27T10:56:16+00:00';
+  const root = {querySelector(key) {
+    if (!elements.has(key)) elements.set(key, {...root, closest: () => ({})});
+    return elements.get(key);
+  }, querySelectorAll: () => []};
+  const finish = {state:raw, entity_id:'sensor.synthetic_finish'};
+  const readings = {operation:{state:'run'},progress:{state:'2',unit:'%'}, meter:{power_w:57}, finish};
+  const bosch = {enabled:true,at:raw,readings,fields:{extra_dry:{},half_load:{},vario_speed:{}}};
+  const page = Object.assign(Object.create(ApplianceProfilesPage.prototype), {root,library:{timezone:zone,bosch}});
+  const status = root.querySelector('[data-bosch-status]');
+  for (const native of [true,false]) {
+    page.interaction = {native};
+    page.renderBosch();
+    const visible = status.innerHTML.replace(/<span class="history-label">[^<]*<\/span>/g, '').replace(/<[^>]*>/g, '');
+    assert.equal(visible, 'Run · 57 W · 2% · 11:56');
+    assert.equal(status.innerHTML.includes('data-ha-entities="sensor.synthetic_finish"'), native);
+    assert.equal(status.title, 'Read 27/12/2026 11:56:16');
+    assert.equal(finish.state, raw);
+  }
+  finish.state = 'unknown';
+  page.renderBosch();
+  assert.match(status.innerHTML.replace(/<[^>]*>/g,''), / · Unavailable$/);
+  const deadline = Object.assign(Object.create(ApplianceDeadline.prototype), {root,zone});
+  deadline.setValue(raw);
+  assert.equal(root.querySelector('[data-finish-summary]').textContent,'27/12/2026 11:56');
+  assert.equal(deadline.value, raw);
+  assert.equal(page.managedTime('2026-12-27T11:00:45Z',raw),'12:00');
+  assert.equal(page.managedTime('2026-12-27T23:01Z',raw),'28/12/2026 00:01');
+});
+
+test('Synthetic appliance setup displays a sensor timestamp without changing its entity ID', async () => {
+  const list = {}, page = Object.assign(Object.create(ApplianceProfilesPage.prototype), {
+    signal:{}, timezone:'Europe/Brussels', root:{querySelector:selector => list[selector] ??= {}},
+    api:async () => ({entities:[{entity_id:'sensor.synthetic_finish',name:'Finish',state:'2026-12-27T23:14:30Z'}]})
+  });
+  await page.command({dataset:{profileCommand:'entities'}});
+  assert.equal(list['#profile-ha-entities'].innerHTML,
+    '<option value="sensor.synthetic_finish">Finish · 28/12/2026 00:14</option>');
+});
+
 test('Bosch refresh retains an explicit choice, adopts device changes and never sends commands', () => {
   const elements = new Map();
   const root = {querySelector(selector) {
@@ -2056,7 +2137,7 @@ test('unapplied program choice survives recreation only for the same mapped appl
 });
 
 
-import {rollingDates,tomorrowFinish} from '../src/energymanager/assets/appliance-deadline.js';
+import {ApplianceDeadline,rollingDates,tomorrowFinish} from '../src/energymanager/assets/appliance-deadline.js';
 test('appliance deadline presets use the next local calendar date across DST and show eight rolling dates',()=>{
   for(const now of ['2026-10-24T23:30:00Z','2026-03-28T23:30:00Z']){
     const dates=rollingDates(now,'Europe/Brussels');assert.equal(dates.length,8);
@@ -2297,7 +2378,7 @@ test('shared progress details distinguish repeated daily titles and expose only 
   assert.equal((native.match(/data-shared-progress=/g)||[]).length,1);
   assert.match(native,/Upcoming goals \(2\)/);assert.match(native,/data-goal-id="daily-1"/);
   assert.match(native,/data-goal-id="daily-2" data-goal-revision="2"/);
-  assert.match(native,/09\/11\/2026 \d\d:00:00/);
+  assert.match(native,/09\/11\/2026 \d\d:00<\/time>/);
   assert.match(native,/2026-11-09T06:00Z/);assert.match(native,/2026-11-10T06:00Z/);
   assert.match(native,/data-ha-entities="sensor.actual"/);assert.match(native,/&lt;SYNTHETIC unavailable&gt;/);
   assert.doesNotMatch(native,/Awaiting measured reconnection/);
@@ -2776,10 +2857,7 @@ test('match details distinguish legacy, retry, expiry and optional Places result
   assert.match(legacy, /The cause wasn’t recorded/);
   assert.match(legacy, /Last attempt unknown/);
   assert.match(legacy, /No new trip estimate/);
-  const retry = new Intl.DateTimeFormat(undefined, {
-    dateStyle: 'medium', timeStyle: 'short', timeZone: 'Europe/Brussels'
-  }).format(new Date(match.retry_at));
-  assert.ok(legacy.includes('Next retry ' + retry));
+  assert.ok(legacy.includes('Next retry 17/12/2026 14:05.'));
   assert.doesNotMatch(page.matchDetails({...match, expired: true}, true), /Next retry/);
   const warning = page.matchDetails({
     projected_legs: ['outbound', 'return'], last_attempt: '2026-12-17T13:00:00Z',

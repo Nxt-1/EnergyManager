@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.10
+
+[Synthetic frontend checks](../tools/frontend.test.mjs) cover the Bosch finish clock and native history, midnight and year boundaries, calendar dates, daylight saving changes and exact original evidence. Local browser fixtures exercise both dashboards with US English and Belgian Dutch settings. See `runs/ui-overhaul/release-6.2.10`.
+
 ## 6.2.9
 
 [HA](../tests/test_ha_subscription.py)

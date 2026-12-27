@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 27 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.8** - [b42ddcd](https://github.com/Nxt-1/EnergyManager/commit/b42ddcd35b55d5b6e9c2f20982c73d9e38b3488c) | [All six jobs passed on retry, including publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52021792573/job/161039596651). |
-| Last independently verified image | **6.2.8** - b42ddcd | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:4659d8bfdcba99451a388aaa8e0eba57a52b780489db470e608584742c7265a4`. |
+| Last confirmed publication | **6.2.9** - [5888071](https://github.com/Nxt-1/EnergyManager/commit/5888071ac65bcbf78b2be8214fdb326ab0df4971) | [CI and publication passed](https://github.com/Nxt-1/EnergyManager/actions/runs/52084686634). |
+| Last independently verified image | **6.2.9** - 5888071 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:5d2d608ff595c26624a5794199d70979b23b4fc2183190be254cd39e746841c2`. |
 | Last operator-reported installation | **6.2.3** | Operator and diagnostics confirmed on 26 December. |
 
 ## Active implementations
 
-**[Master enable](specifications/LIVE_CONTROL.md#hardware-authority) and [HA errors](specifications/INPUTS.md) - 6.2.9.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`, isolated `codex/ha-readiness-errors-629` from b42ddcd. User authorised G and H directly to main after the 6.2.8 retry passed. Remove master inventory discovery and report safe service and subscription errors. Verify offline, then check CI, publication and image.
+**[Local dates and times](specifications/FRONTEND.md#display-and-source-attribution) · 6.2.10.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns both dashboards on `codex/ui-date-time` from 5888071. User authorised direct release on main. Keep stored instants and exports intact. Verify offline, then confirm CI, publication and the registry image. See `checkpoints/ui-overhaul.md`.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
 
@@ -27,8 +27,6 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 **Washer forecast and appliance uncertainty** (local `01a29a18-924f-7f73-8de5-2a6469d16d86`, combined architecture and implementation by user request). Isolated `codex/washer-reserve` from `b1afc043`. 6.1.18 adds [passive wash forecasts](specifications/APPLIANCES.md#washer-demand-and-reserve) and generic capacity headroom. Recalculation timing and dishwasher control are unchanged. Direct main release after [solver review](VERIFICATION.md#washer-forecast-and-quarter-reserve). Track CI, publication and image verification separately. See `checkpoints/washer-reserve.md`.
 
 **[ESS recovery](specifications/ESS.md#reserve-recovery-and-refill) · 6.1.16.** Local chat `01a29cd0-daba-7782-85cf-9638112e0ba8` owns the 2 pp default on `codex/ess-recovery-default` in `runs/ess-default-6116/integration`. Published. Independent verification of GHCR version and linux/amd64 provenance remains with the release owner. See `checkpoints/ess-recovery-hysteresis.md`. No installation.
-
-**[Overview and EV](specifications/FRONTEND.md#overview-and-ev) · 6.1.6.** UI overhaul (`01a27fa3-a5d0-77e0-a9be-5cef69788c78`) owns the authorized release from `codex/ui-overview`. Verify the GHCR version and linux/amd64 provenance against the published commit, then update `checkpoints/ui-overhaul.md` and close this entry. No installation authority.
 
 ## Active architecture and research
 

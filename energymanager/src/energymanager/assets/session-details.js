@@ -1,3 +1,4 @@
+import {localClock, localRange, localStamp} from './date-time.js';
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
 }[character]));
@@ -84,9 +85,8 @@ export function plannedPowerProfileMarkup(state, task, options = {}) {
   const x = at => left + (at - start) / (end - start) * (right - left);
   const y = value => bottom - (value - low) / (high - low) * (bottom - top);
   const zone = state.policy?.timezone || 'Europe/Brussels';
-  const clock = (at, precise = false) => new Date(at).toLocaleTimeString('en-GB', {timeZone: zone,
-    hour: '2-digit', minute: '2-digit', ...(precise ? {second: '2-digit'} : {})});
-  const date = at => new Date(at).toLocaleDateString('en-GB', {timeZone: zone, day: '2-digit', month: 'short'});
+  const clock = (at, precise = false) => localClock(at, zone, precise);
+  const date = at => localStamp(at, zone).slice(0, 10);
   const number = value => value === null ? 'Unknown' : `${Math.round(value)} W`;
   const paths = series.map(item => {
     let path = '', previous = null;
@@ -110,13 +110,13 @@ export function plannedPowerProfileMarkup(state, task, options = {}) {
   const note = options.note || (task.resource === 'ev' ? 'AC charging input; energy above is delivered to the battery.' : 'AC power is positive for charging and negative for supply. Direct DC charging is separate.');
   return `<section class="task-power-profile"><h3>${escape(title)} · W</h3>
     <svg viewBox="0 0 800 240" role="img" aria-label="${escape(title)} in watts, with step changes and pauses">
-    <title>${escape(title)} · ${escape(date(start))} ${escape(clock(start))} — ${escape(date(end))} ${escape(clock(end))}</title>
+    <title>${escape(title)} · ${escape(localRange(start, end, zone))}</title>
     <path d="M${left},${top}V${bottom}H${right} M${left},${y(0)}H${right}" class="task-power-axis"/>
     ${levels}${ticks}${paths}</svg>
     <div class="legend">${series.map(item => `<span style="--series:${item.color}">${escape(item.label)}</span>`).join('')}</div>
     <p class="muted">${escape(note)}</p><details><summary>Power levels</summary><div class="task-power-levels"><table>
     <thead><tr><th>From</th><th>Until</th>${series.map(item => `<th>${escape(item.label)}</th>`).join('')}</tr></thead>
-    <tbody>${rows.map(row => `<tr><td>${escape(date(row.start))} ${escape(clock(row.start, true))}</td><td>${escape(date(row.end))} ${escape(clock(row.end, true))}</td>${series.map(item => `<td>${number(row[item.key])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details></section>`;
+    <tbody>${rows.map(row => `<tr><td>${escape(localStamp(row.start, zone, true))}</td><td>${escape(localStamp(row.end, zone, true))}</td>${series.map(item => `<td>${number(row[item.key])}</td>`).join('')}</tr>`).join('')}</tbody></table></div></details></section>`;
 }
 
 export function goalPowerProfileMarkup(state, goal) {

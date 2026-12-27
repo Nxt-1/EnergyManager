@@ -1,4 +1,4 @@
-import {localStamp} from './date-time.js';
+import {localClock, localDateTime, localRange, localStamp, localText} from './date-time.js';
 import {MarketPage} from './market.js';
 import {DiagnosticsPage, decisionActions, diagnosticsAttention} from './diagnostics.js';
 import {ApplianceProfilesPage} from './appliance-profiles.js';
@@ -15,6 +15,7 @@ import {
   connectionIcon,
   evFaultText,
   evIncidentTime,
+  incidentPreview,
   notificationStatus,
   journeyEnergyKwh
 } from './display.js';
@@ -79,15 +80,7 @@ export async function mountApplication(root, options = {}) {
     Number(value).toFixed(places) : '—';
   const money = value => `€ ${num(value)}`;
   const notificationText = value => value === 'delivered' ? 'sent to Home Assistant' : value;
-  const time = (value, date = true) => new Date(value).toLocaleString('en-GB', {
-    timeZone: state?.policy.timezone || 'Europe/Brussels',
-    ...(date ? {
-      day: '2-digit',
-      month: 'short'
-    } : {}),
-    hour: '2-digit',
-    minute: '2-digit'
-  });
+  const time = value => localStamp(value, state.policy.timezone);
   async function api(path, method = 'GET', body) {
     try {
       if (options.api) return await options.api(path, method, body);
@@ -110,7 +103,9 @@ export async function mountApplication(root, options = {}) {
       }
       return result;
     } catch (error) {
-      throw requestError(error, path, method);
+      const failure = requestError(error, path, method);
+      failure.message = localText(failure.message, state?.policy.timezone);
+      throw failure;
     } finally {
       if (method !== 'GET') statePoller.invalidate();
     }
@@ -151,10 +146,7 @@ export async function mountApplication(root, options = {}) {
     entities: options.native ? options.entities : null
   });
   dateTimePicker.bind($('goal-form').elements.deadline, 'Deadline', true);
-  const graphCursor = new GraphCursor(root, at => new Date(at).toLocaleString('en-GB', {
-    timeZone: state.policy.timezone, day: '2-digit', month: 'short',
-    hour: '2-digit', minute: '2-digit', second: '2-digit'
-  }), colors, lifecycle.signal, {
+  const graphCursor = new GraphCursor(root, at => localStamp(at, state.policy.timezone, true), colors, lifecycle.signal, {
     enabled: () => page === 'overview',
     changed: (nextRange, finished) => {
       preset = null;
@@ -290,11 +282,13 @@ export async function mountApplication(root, options = {}) {
       svg +=
         `<line class="grid" x1="${left}" x2="${width-right}" y1="${pos}" y2="${pos}"/><text class="axis" x="${tickX}" y="${pos+4}" text-anchor="end">${num(value, 0)}</text>`;
     }
-    const timeTicks = width < 550 ? 2 : 4;
+    const showDate = end - start >= 24 * 3600000;
+    // Full dates need room on both sides of each interior tick.
+    const timeTicks = showDate ? (width < 490 ? 1 : width < 820 ? 2 : 4) : (width < 550 ? 2 : 4);
     for (let tick = 0; tick <= timeTicks; tick++) {
       const at = start + (end - start) * tick / timeTicks;
       svg +=
-        `<text class="axis" x="${x(at)}" y="${height-8}" text-anchor="${tick===0?'start':tick===timeTicks?'end':'middle'}">${esc(time(at, end - start >= 24 * 3600000))}</text>`;
+        `<text class="axis" x="${x(at)}" y="${height-8}" text-anchor="${tick===0?'start':tick===timeTicks?'end':'middle'}">${esc(showDate ? time(at) : localClock(at, state.policy.timezone))}</text>`;
     }
     for (const s of series)
       for (const kind of ['planned', 'observed']) {
@@ -360,7 +354,7 @@ export async function mountApplication(root, options = {}) {
   }
 
   $('copy-connection-error').onclick = async () => {
-    const text = [$('connection-error-message').textContent, connectionError?.details].filter(Boolean).join('\n');
+    const text = [$('connection-error-message').textContent, localText(connectionError?.details, state?.policy.timezone, true)].filter(Boolean).join('\n');
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard requires a secure connection');
       await navigator.clipboard.writeText(text);
@@ -381,7 +375,7 @@ export async function mountApplication(root, options = {}) {
     graphCursor.update(graphModels);
     $('graph-history-status').hidden = !graphHistory.error;
     $('graph-history-status').textContent = graphHistory.error ? 'Couldn’t load older readings' : '';
-    $('graph-history-status').title = graphHistory.error || '';
+    $('graph-history-status').title = localText(graphHistory.error, state.policy.timezone);
   }
 
   function renderTimeRange(loadHistory = true) {
@@ -391,7 +385,7 @@ export async function mountApplication(root, options = {}) {
     for (const id of ['now', 'day', 'week']) $(id).setAttribute('aria-pressed', String(preset === id));
     $('back').setAttribute('aria-label', `Previous ${spanLabel}`);
     $('forward').setAttribute('aria-label', `Next ${spanLabel}`);
-    $('period').textContent = `${time(start)} — ${time(end)}`;
+    $('period').textContent = localRange(start, end, state.policy.timezone);
     $('period').title = plan ? `${plan.summary.intervals} intervals · ${num(plan.seconds,1)} s calculation` : '';
     if (loadHistory) graphHistory.load(start, end, Date.parse(state.now), `${state.demo}/${state.policy.timezone}`);
     renderCharts();
@@ -420,7 +414,7 @@ export async function mountApplication(root, options = {}) {
     const hardware = state.hardware_control;
     $('hardware-toggle').checked = hardwareChanging ? hardwareIntent : !!hardware?.requested;
     $('hardware-toggle').disabled = hardwareChanging || (!hardware?.requested && !hardware?.can_enable);
-    const reason = hardwareError || hardware?.reason;
+    const reason = localText(hardwareError || hardware?.reason, state.policy.timezone);
     $('hardware-status').textContent = hardwareChanging ? 'Applying…' : reason ||
       (hardware?.requested && !hardware.enabled ? 'Hardware control requested, waiting for activation.' : '');
     $('hardware-toggle').title = $('hardware-status').textContent || (hardware?.enabled ? 'On' : 'Off');
@@ -435,19 +429,14 @@ export async function mountApplication(root, options = {}) {
     $('approval-card').hidden = !displayIssues.length && !error;
     const goalTitle = id => state.goals.find(g => g.id === id)?.title ||
       state.accepted?.goals.find(g => g.id === id)?.title || 'EV goal';
-    const choiceText = issue => {
-      let text = issue.text;
-      for (const at of [issue.expiry, issue.option?.deadline]) {
-        if (at) text = text.replaceAll(at, localStamp(at, state.policy.timezone));
-      }
-      return text;
-    };
+    const choiceText = issue => localText(issue.text, state.policy.timezone)
+      .replace(/(\d\d\/\d\d\/\d{4} \d\d:\d\d):00\b/g, '$1');
     const expandedProgress = new Set([...$('approvals').querySelectorAll('[data-progress-warning][open]')].map(item => item.dataset.progressWarning));
-    const message = error ? `<p class="error">${esc(userMessage(state.error))}</p>` : '';
+    const message = error ? `<p class="error">${esc(localText(userMessage(state.error), state.policy.timezone))}</p>` : '';
     $('approvals').innerHTML = message + displayIssues.map(i => ['collective','conflict'].includes(i.kind) ?
       `<section class="issue"><strong>${esc(i.title)}</strong><p>${esc(choiceText(i))}</p>${decisionActions(i, esc)}</section>` : i.kind === 'ev_progress' ?
       progressWarningMarkup(i, state, options) :
-      `<section class="issue"><strong>${esc(i.title||goalTitle(i.goal_id))}</strong><p>${esc(powerText(i.text))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Waiting for updated EV SoC':num(i.shortfall_kwh)+' kWh short'}${i.state && i.state !== 'reconciliation_required' ? ' · ' + esc(i.state.replaceAll('_', ' ')) : ''}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
+      `<section class="issue"><strong>${esc(i.title||goalTitle(i.goal_id))}</strong><p>${esc(powerText(localText(i.text, state.policy.timezone)))}</p><p>${i.kind==='ess_peak'?'Specific forecast peak':i.shortfall_kwh===null?'Waiting for updated EV SoC':num(i.shortfall_kwh)+' kWh short'}${i.state && i.state !== 'reconciliation_required' ? ' · ' + esc(i.state.replaceAll('_', ' ')) : ''}</p>${i.notification ? `<p>${esc(notificationStatus(i.notification))}</p>` : ''}${i.proposed_peak_kw && i.state === 'pending'?`<p>Requested ceiling ${watts(i.proposed_peak_kw)} W</p><button data-approve="${esc(i.goal_id)}">Approve</button> <button data-reject="${esc(i.goal_id)}">Reject</button>`:''}</section>`
     ).join('');
     for (const item of $('approvals').querySelectorAll('[data-progress-warning]')) item.open = expandedProgress.has(item.dataset.progressWarning);
   }
@@ -455,7 +444,7 @@ export async function mountApplication(root, options = {}) {
   function renderChargerStatus() {
     const chargerMessage = evHeaderMessage(state);
     $('charger-status').hidden = !chargerMessage || Boolean(evFaultText(state.ev_incident, state.policy.timezone));
-    $('charger-status').title = chargerMessage ? `EV · ${userMessage(chargerMessage)}` : '';
+    $('charger-status').title = chargerMessage ? `EV · ${localText(userMessage(chargerMessage), state.policy.timezone)}` : '';
     $('charger-status').querySelector('span').textContent = $('charger-status').title;
   }
 
@@ -472,6 +461,7 @@ export async function mountApplication(root, options = {}) {
     $('app-version').textContent = ` ${state.version}`;
     if (!options.native) document.title = `EnergyManager · ${state.version}`;
     $('dashboard').hidden = ['settings', 'ev', 'profiles', 'market', 'diagnostics'].includes(page);
+    marketPage.zone = state.policy.timezone;
     marketPage.setVisible(page === 'market');
     $('diagnostics-panel').hidden = page !== 'diagnostics';
     const attention = diagnosticsAttention(state);
@@ -481,6 +471,7 @@ export async function mountApplication(root, options = {}) {
     if (page === 'diagnostics') renderAttention();
     $('profiles-panel').hidden = page !== 'profiles';
     profilesPage.timezone = state.policy.timezone;
+    settingsPage.zone = state.policy.timezone;
     profilesPage.setVisible(page === 'profiles');
     $('ev-panel').hidden = page !== 'ev';
     $('settings-panel').hidden = page !== 'settings';
@@ -572,9 +563,10 @@ export async function mountApplication(root, options = {}) {
           ess_charge:'ess_kw',ess_discharge:'ess_kw',house:'house',ev:'ev_kw'}[row.name];
         const coverage = row.partial ? ' Partial recorded coverage.' : '';
         const recorded = row.recordedAt ? ` Recorded through ${evIncidentTime(row.recordedAt, state.policy.timezone)}.` : '';
-        return `<span class="energy-row" title="${esc(row.label)}: recorded today ⇢ fixed day-end estimate. ${esc(row.capture + ' ' + row.source + '. ' + row.error)}${recorded}${coverage}" aria-label="${esc(row.label)}: ${row.actual} kWh recorded, ${row.predicted} kWh fixed day-end estimate${row.partial ? ', partial coverage' : ''}"><span class="energy-symbol" aria-hidden="true">${row.symbol}</span>${measured(row.actual, source, row.label)}<span class="prediction-arrow" aria-hidden="true">⇢</span><span data-history-unavailable title="Forecast; not a measured HA entity">${row.predicted}</span><span class="energy-unit">kWh${row.partial ? ' ◐' : ''}</span></span>`;
+        return `<span class="energy-row" title="${esc(row.label)}: recorded today ⇢ fixed day-end estimate. ${esc(row.capture + ' ' + row.source + '. ' + localText(row.error, state.policy.timezone, true))}${recorded}${coverage}" aria-label="${esc(row.label)}: ${row.actual} kWh recorded, ${row.predicted} kWh fixed day-end estimate${row.partial ? ', partial coverage' : ''}"><span class="energy-symbol" aria-hidden="true">${row.symbol}</span>${measured(row.actual, source, row.label)}<span class="prediction-arrow" aria-hidden="true">⇢</span><span data-history-unavailable title="Forecast; not a measured HA entity">${row.predicted}</span><span class="energy-unit">kWh${row.partial ? ' ◐' : ''}</span></span>`;
       }).join('');
-      const content = `<span class="live-label muted">${name}${key === 'ev' ? measured(connectionIcon(connected), 'connected', 'EV connection') : ''}</span><strong style="color:${colors[key]}">${measured(unit==='W'?watts(value):num(value,0), ({ess:'ess_soc',ev:'ev_soc'}[key] || key), name)} <small style="display:inline;font-size:13px">${unit}</small></strong>${compact ? `<small class="live-components">${compact}</small>` : ''}<div class="daily-energy">${rows}</div>${issues.length ? `<span class="input-warning" title="${esc(issues.map(powerText).join('; '))}" aria-label="${esc(issues.map(powerText).join('; '))}">⚠</span>` : ''}${unit==='%' && value !== null ?`<div class="meter"><i style="width:${Math.max(0,Math.min(100,value))}%;background:${colors[key]}"></i></div>`:''}`;
+      const warning = issues.map(issue => localText(userMessage(issue), state.policy.timezone)).join('; ');
+      const content = `<span class="live-label muted">${name}${key === 'ev' ? measured(connectionIcon(connected), 'connected', 'EV connection') : ''}</span><strong style="color:${colors[key]}">${measured(unit==='W'?watts(value):num(value,0), ({ess:'ess_soc',ev:'ev_soc'}[key] || key), name)} <small style="display:inline;font-size:13px">${unit}</small></strong>${compact ? `<small class="live-components">${compact}</small>` : ''}<div class="daily-energy">${rows}</div>${issues.length ? `<span class="input-warning" title="${esc(warning)}" aria-label="${esc(warning)}">⚠</span>` : ''}${unit==='%' && value !== null ?`<div class="meter"><i style="width:${Math.max(0,Math.min(100,value))}%;background:${colors[key]}"></i></div>`:''}`;
       const historyAction = options.native && !state.demo && sourceIds(key).length ? 'role="group"' : 'title="HA source history unavailable"';
       if (key !== 'grid') return `<article class="live-item" data-live="${key}" ${historyAction}>${content}</article>`;
       const peak = monthlyPeakWatts(state), peakText = peak === null ? '—' : String(Math.round(peak));
@@ -642,20 +634,20 @@ export async function mountApplication(root, options = {}) {
 
   async function showFaultHistory() {
     const incidents = await api('ev-incidents');
-    detail('EV fault history', incidents.map(item => `<p><button data-incident="${esc(item.id)}">${evIncidentTime(item.detected_at,state.policy.timezone)} · ${esc(item.status.replaceAll('_', ' '))}</button> ${esc(item.reason)}</p>`).join('') || '<p>No recorded EV incidents.</p>');
+    detail('EV fault history', incidents.map(item => `<p><button data-incident="${esc(item.id)}">${evIncidentTime(item.detected_at,state.policy.timezone)} · ${esc(item.status.replaceAll('_', ' '))}</button> ${esc(localText(item.reason, state.policy.timezone, true))}</p>`).join('') || '<p>No recorded EV incidents.</p>');
   }
 
   async function showIncident(id) {
     incidentReport = await api(`ev-incidents/${encodeURIComponent(id)}`);
     const item = incidentReport.incident;
-    detail('EV delivery incident', `<p>Detected ${evIncidentTime(item.detected_at,state.policy.timezone)} · Began ${evIncidentTime(item.started_at,state.policy.timezone)}</p><p>${esc(item.status)} · ${esc(item.reason)}</p><p>Phone alert: ${esc(notificationText(item.notification))}</p><p>${esc(incidentReport.note)}</p><button data-download-incident="true">Download full incident JSON</button><p>${incidentReport.events.length} recorded events${incidentReport.truncated ? ' (report limit reached)' : ''}; preview shows the latest 100.</p><pre class="incident-trace">${esc(JSON.stringify(incidentReport.events.slice(-100),null,2))}</pre>`);
+    detail('EV delivery incident', `<p>Detected ${evIncidentTime(item.detected_at,state.policy.timezone)} · Began ${evIncidentTime(item.started_at,state.policy.timezone)}</p><p>${esc(item.status)} · ${esc(localText(item.reason, state.policy.timezone, true))}</p><p>Phone alert: ${esc(notificationText(item.notification))}</p><p>${esc(localText(incidentReport.note, state.policy.timezone, true))}</p><button data-download-incident="true">Download full incident JSON</button><p>${incidentReport.events.length} recorded events${incidentReport.truncated ? ' (report limit reached)' : ''}; preview shows the latest 100.</p><pre class="incident-trace">${esc(incidentPreview(incidentReport.events, state.policy.timezone))}</pre>`);
   }
 
   function showSessionDetail(id, source = state) {
     const session = visibleSessions(source.accepted).find(session => session.id === id);
     if (!session) return;
     detail(session.title,
-      `<p>${time(session.start)} – ${time(session.end)}</p><p>${num(session.energy_kwh)} kWh to battery</p>
+      `<p>${localRange(session.start, session.end, state.policy.timezone)}</p><p>${num(session.energy_kwh)} kWh to battery</p>
       ${sessionContributionMarkup(session, time)}${plannedPowerProfileMarkup(source, session)}`);
   }
   function applyLiveState() {
@@ -694,8 +686,7 @@ export async function mountApplication(root, options = {}) {
   }
 
   async function refreshEnergy() {
-    const energyDate = new Intl.DateTimeFormat('en-CA', {timeZone: state.policy.timezone,
-      year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date(state.now));
+    const energyDate = localDateTime(state.now, state.policy.timezone).slice(0, 10);
     const key = `${state.demo}/${state.policy.timezone}/${energyDate}`;
     if (page !== 'overview' ||
         (energy.key === key && Date.now() - energy.requested <= 30000)) return;

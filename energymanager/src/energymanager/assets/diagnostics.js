@@ -1,7 +1,7 @@
 import {previousPlanStatus} from './planning-activity.js';
 import {historyReading} from './ha-history.js';
 import {publication} from './market.js';
-import {dayFirst, localDateTime, localInstant, localStamp, parseDayFirst, validLocal} from './date-time.js';
+import {dayFirst, localDateTime, localInstant, localRange, localStamp, localText, parseDayFirst, validLocal} from './date-time.js';
 import {notificationStatus, userMessage} from './display.js';
 
 const duration = seconds => Number.isFinite(seconds) ? ` · ${seconds.toFixed(1)} s` : '';
@@ -113,9 +113,7 @@ function elapsed(microseconds) {
 
 export function periodLabel({start, end}, zone) {
   const seconds = [start, end].some(at => micros(at) % 60000000);
-  const from = localStamp(start, zone, seconds), to = localStamp(end, zone, seconds);
-  const until = from.slice(0, 10) === to.slice(0, 10) ? to.slice(11) : to;
-  return `${from} – ${until} · ${elapsed(micros(end) - micros(start))}`;
+  return `${localRange(start, end, zone, seconds)} · ${elapsed(micros(end) - micros(start))}`;
 }
 
 const meterLabels = {
@@ -135,13 +133,13 @@ export function collectionSummary(market, now, zone) {
   const gaps = market.history_price?.coverage?.missing;
   const partial = current.filter(row => row.state === 'partial').length;
   return [current.length + ' of 4 Elia feeds current' + (partial ? ' · ' + partial + ' partial' : ''),
-    latest ? 'Updated ' + localStamp(latest, zone) : 'Awaiting update',
+    latest ? 'Updated ' + localStamp(latest, zone, true) : 'Awaiting update',
     publication(state, now, row?.missing),
     gaps == null ? 'History unavailable' : gaps + ' historical price gap' + (gaps === 1 ? '' : 's')];
 }
 
 export function marketSummary(market, zone) {
-  const stamp = at => at ? localStamp(at, zone) : 'pending';
+  const stamp = at => at ? localStamp(at, zone, true) : 'pending';
   const lines = [];
   if (market.archive_bytes) lines.push('Market archive ' + fileSize(market.archive_bytes));
   const names = {price: 'Prices', tomorrow: 'Tomorrow’s prices', load: 'Demand', solar: 'Solar', wind: 'Wind'};
@@ -154,10 +152,11 @@ export function marketSummary(market, zone) {
       if (row.day) lines.push('Delivery day ' + dayFirst(row.day));
       if (row.failed_day) lines.push('Failed delivery day ' + dayFirst(row.failed_day));
       lines.push('Last attempt ' + stamp(row.attempt) + ' · Last success ' + stamp(row.last_success));
-      if (row.error) lines.push(row.error + ' · Retry ' + stamp(row.retry_at));
+      if (row.error) lines.push(localText(row.error, zone, true) + ' · Retry ' + stamp(row.retry_at));
       const span = row.coverage;
       if (span) {
-        lines.push(stamp(span.earliest) + ' – ' + stamp(span.latest));
+        lines.push(span.earliest && span.latest ? localRange(span.earliest, span.latest, zone) :
+          stamp(span.earliest) + ' – ' + stamp(span.latest));
         lines.push(span.checked + ' of ' + span.days + ' days checked · ' + span.missing + ' missing intervals');
         if (row.deferred_days) lines.push(row.deferred_days + ' days awaiting retry');
       } else if (row.missing && row.state !== 'awaiting publication') {
@@ -172,9 +171,9 @@ export function marketSummary(market, zone) {
 function historySummary(coverage, zone) {
   const total = group => Object.values(group).reduce((sum, row) => sum + row.stored, 0).toLocaleString();
   const {first, last, database_bytes, event_kinds, decision_dispositions, capture} = coverage;
-  const period = first ? `${localStamp(first, zone)} – ${localStamp(last, zone)}` : 'No dated history';
+  const period = first ? localRange(first, last, zone) : 'No dated history';
   return [period, total(event_kinds) + ' events', total(decision_dispositions) + ' decisions',
-    fileSize(database_bytes) + ' source', 'Captured ' + localStamp(capture.backup_completed_at, zone)].join(' · ');
+    fileSize(database_bytes) + ' source', 'Captured ' + localStamp(capture.backup_completed_at, zone, true)].join(' · ');
 }
 
 export function consumptionSummary(data) {
@@ -374,11 +373,11 @@ export class DiagnosticsPage {
     else this.$('schedule').removeAttribute('href');
     this.$('failure').hidden = !issue;
     if (issue) {
-      this.$('failed-at').textContent = localStamp(issue.last_at || issue.first_at, this.zone) + ' · Update failed';
-      const cause = userMessage(issue.reason, 'Check the calculation details.');
-      const retry = incident?.reason === issue.reason ? incident.text : '';
+      this.$('failed-at').textContent = localStamp(issue.last_at || issue.first_at, this.zone, true) + ' · Update failed';
+      const cause = localText(userMessage(issue.reason, 'Check the calculation details.'), this.zone, true);
+      const retry = incident?.reason === issue.reason ? localText(incident.text, this.zone) : '';
       this.$('reason').textContent = [cause, retry, previousPlanStatus(state)].filter(Boolean).join(' · ') +
-        (incident?.first_at && incident.first_at !== issue.last_at ? ' · Since ' + localStamp(incident.first_at, this.zone) : '') +
+        (incident?.first_at && incident.first_at !== issue.last_at ? ' · Since ' + localStamp(incident.first_at, this.zone, true) : '') +
         (incident?.notification ? ' · ' + notificationStatus(incident.notification) : '');
       this.$('attempt').hidden = !issue.decision_id;
       if (issue.decision_id) this.$('attempt').href = this.decisionUrl(issue.decision_id);
@@ -422,16 +421,16 @@ export class DiagnosticsPage {
         source.textContent = entity;
         row.firstChild.append(source);
         if (recorded_at) {
-          row.lastChild.textContent = 'Saved ' + localStamp(recorded_at, this.zone);
+          row.lastChild.textContent = 'Saved ' + localStamp(recorded_at, this.zone, true);
           const reported = document.createElement('small');
-          reported.textContent = reading.reported_at ? 'Reported ' + localStamp(reading.reported_at, this.zone) :
+          reported.textContent = reading.reported_at ? 'Reported ' + localStamp(reading.reported_at, this.zone, true) :
             'No source timestamp';
           row.lastChild.append(reported);
         }
         if (reading?.error) {
           const error = document.createElement('small');
           error.className = 'error';
-          error.textContent = reading.error;
+          error.textContent = localText(reading.error, this.zone, true);
           row.append(error);
         }
         target.append(row);
@@ -490,11 +489,12 @@ export class DiagnosticsPage {
         item.innerHTML = `<button class="calculation-summary"><strong></strong><small></small><span></span></button>
           <a class="decision-file" download>JSON</a>`;
         const label = item.querySelector('strong'), link = item.querySelector('a');
-        const stamp = localStamp(row.at, this.zone);
+        const stamp = localStamp(row.at, this.zone, true);
         label.textContent = calculationLabel(row, this.currentId);
         this.labels.set(label, row);
         item.querySelector('small').textContent = stamp + duration(row.seconds);
-        item.querySelector('span').textContent = userMessage(row.reason || row.status, 'See the calculation report.');
+        const reason = localText(userMessage(row.reason || row.status, 'See the calculation report.'), this.zone, true);
+        item.querySelector('span').textContent = reason;
         link.href = this.decisionUrl(row.id);
         link.setAttribute('aria-label', `Download ${row.disposition} JSON, ${stamp}`);
         const summary = item.querySelector('button');
@@ -503,7 +503,7 @@ export class DiagnosticsPage {
           this.$('record').hidden = false;
           this.$('outcome').textContent = calculationLabel(row, this.currentId);
           this.labels.set(this.$('outcome'), row);
-          this.$('result').textContent = userMessage(row.reason || row.status, 'See the calculation report.');
+          this.$('result').textContent = reason;
           this.$('recorded').textContent = 'Recorded ' + stamp + duration(row.seconds);
           this.$('identity').textContent = 'Record ID · ' + row.id;
           this.$('archive').href = link.href;
@@ -534,7 +534,7 @@ export class DiagnosticsPage {
       this.dates = dates;
       this.$('all').disabled = !dates.first;
       this.$('inventory').textContent = dates.first
-        ? 'Available history ' + localStamp(dates.first, this.zone) + ' → ' + localStamp(dates.last, this.zone)
+        ? 'Available history ' + localRange(dates.first, dates.last, this.zone)
         : 'No dated history is available.';
       if (dates.first && this.canInitialize()) {
         this.setRange();
@@ -653,7 +653,7 @@ export class DiagnosticsPage {
     this.link(field('coverage'), job, 'coverage');
     field('delete').onclick = () => this.perform(() => this.api(`diagnostics/${job.id}/delete`, 'POST', {}));
     field('warnings').textContent = earlier ? '' : coverageWarnings(job.coverage, dataset);
-    field('expiry').textContent = 'Expires ' + localStamp(job.expires_at, this.zone, false);
+    field('expiry').textContent = 'Expires ' + localStamp(job.expires_at, this.zone);
     section.hidden = false;
   }
 

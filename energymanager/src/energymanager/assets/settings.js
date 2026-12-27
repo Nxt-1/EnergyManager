@@ -8,7 +8,8 @@ const element = (tag, className, text) => {
 };
 
 class EntityPicker extends HTMLElement {
-  configure(field, value, entities) {
+  configure(field, value, entities, zone) {
+    this.zone = zone;
     this.field = field;
     this.entities = entities;
     this.selected = value?.id || value || '';
@@ -75,7 +76,7 @@ class EntityPicker extends HTMLElement {
     this.input.value = match ? match.name : this.selected;
     this.clearButton.hidden = !this.selected;
     this.summary.textContent = match ?
-      `${match.entity_id}${match.state ? ' · ' + entityState(match) : ''}` :
+      `${match.entity_id}${match.state ? ' · ' + entityState(match, this.zone) : ''}` :
       this.selected;
 
   }
@@ -99,7 +100,7 @@ class EntityPicker extends HTMLElement {
       row.setAttribute('role', 'option');
       row.setAttribute('aria-selected', 'false');
       row.append(element('strong', '', entity.name),
-        element('small', '', `${entity.entity_id}${entity.state ? ' · ' + entityState(entity) : ''}`));
+        element('small', '', `${entity.entity_id}${entity.state ? ' · ' + entityState(entity, this.zone) : ''}`));
       this.list.append(row);
     }
     if (!matches.length) this.list.append(element('div', 'entity-empty',
@@ -269,7 +270,8 @@ export class SettingsPage {
       const value = this.document.values[field.path];
       if (['entity', 'notification'].includes(field.kind)) {
         control = document.createElement('em-entity-picker');
-        control.configure(field, value, field.kind === 'notification' ? this.notificationTargets : this.entities);
+        control.configure(field, value, field.kind === 'notification' ? this.notificationTargets : this.entities,
+          this.zone || this.document.values['policy.timezone']);
       } else if (field.kind === 'phases') {
         control = element('select');
         for (const [val, text] of [['1', 'Single phase'], ['3', 'Three phase'], ['1,3', 'Single and three phase']]) {
@@ -282,7 +284,11 @@ export class SettingsPage {
         control = element('input');
         control.type = field.kind === 'secret' ? 'password' : field.kind === 'boolean' ? 'checkbox' :
           ['number', 'integer'].includes(field.kind) ? 'number' :
-            ['url', 'optional_url'].includes(field.kind) ? 'url' : field.kind === 'time' ? 'time' : 'text';
+            ['url', 'optional_url'].includes(field.kind) ? 'url' : 'text';
+        if (field.kind === 'time') {
+          control.placeholder = 'HH:mm';
+          control.pattern = '(?:[01][0-9]|2[0-3]):[0-5][0-9]';
+        }
         if (field.kind === 'boolean') control.checked = value === true;
         else control.value = ['number', 'integer'].includes(field.kind) ? displaySetting(field, value) : value ?? '';
         if (['number', 'integer'].includes(field.kind)) {
@@ -373,7 +379,8 @@ export class SettingsPage {
           message = 'Incompatible unit';
       } else if (field.required && control.value.trim() === '') message = 'Required';
       else if (control.validity && !control.validity.valid) {
-        if (control.validity.rangeUnderflow) message = `Enter at least ${control.min}.`;
+        if (field.kind === 'time') message = 'Enter a 24-hour time, such as 07:30.';
+        else if (control.validity.rangeUnderflow) message = `Enter at least ${control.min}.`;
         else if (control.validity.rangeOverflow) message = `Enter at most ${control.max}.`;
         else if (control.validity.stepMismatch && field.kind === 'integer') message = 'Enter a whole number.';
         else message = control.validationMessage || 'Check this value.';
@@ -398,6 +405,11 @@ export class SettingsPage {
       const control = this.controls.get(field.path);
       control.closest('.setting-field').querySelector('.field-error').textContent = '';
       (control.input || control).removeAttribute('aria-invalid');
+      if (field.kind === 'time' && !control.validity.valid) {
+        this.validateFields();
+        control.focus();
+        return;
+      }
       if (field.kind === 'boolean') values[field.path] = control.checked;
       else if (field.kind === 'notification') values[field.path] = control.value;
       else if (field.kind === 'phases') values[field.path] = control.value.split(',').filter(Boolean).map(Number);

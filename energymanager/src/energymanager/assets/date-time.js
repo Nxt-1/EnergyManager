@@ -1,4 +1,5 @@
 const formatter = new Map();
+const unknownTime = 'Unknown time';
 
 export function localDateTime(instant, zone) {
   if (!formatter.has(zone)) formatter.set(zone, new Intl.DateTimeFormat('en-CA', {
@@ -19,10 +20,55 @@ export function parseDayFirst(value) {
   return match ? `${match[3]}-${match[2]}-${match[1]}T${match[4]}:${match[5]}` : '';
 }
 
-export function localStamp(instant, zone, seconds = true) {
-  if (!instant || !Number.isFinite(Date.parse(instant))) return 'Unknown time';
-  const stamp = dayFirst(localDateTime(instant, zone));
-  return seconds ? stamp + ':' + String(new Date(instant).getUTCSeconds()).padStart(2, '0') : stamp;
+// UI dates are always installation-local. Keep the original instant for edits and exports.
+export function localStamp(instant, zone, seconds = false) {
+  const date = new Date(instant);
+  if (instant == null || !Number.isFinite(date.getTime())) return unknownTime;
+  const stamp = dayFirst(localDateTime(date, zone));
+  return seconds ? stamp + ':' + String(date.getUTCSeconds()).padStart(2, '0') : stamp;
+}
+
+export function localClock(instant, zone, seconds = false) {
+  const stamp = localStamp(instant, zone, seconds);
+  return stamp === unknownTime ? stamp : stamp.slice(11);
+}
+
+function omitSameDate(stamp, reference) {
+  return stamp !== unknownTime && stamp.slice(0, 10) === reference.slice(0, 10) ? stamp.slice(11) : stamp;
+}
+
+export function contextualTime(instant, zone, reference, seconds = false) {
+  return omitSameDate(localStamp(instant, zone, seconds), localStamp(reference, zone));
+}
+
+export function localRange(start, end, zone, seconds = false) {
+  const duration = Math.abs(new Date(end) - new Date(start));
+  const precise = seconds || (duration > 0 && duration < 60000);
+  const from = localStamp(start, zone, precise);
+  return from + ' – ' + omitSameDate(localStamp(end, zone, precise), from);
+}
+
+// A sensor can supply a clock reading, a calendar date, or an instant with an offset.
+// A wall time without an offset already refers to the installation's calendar.
+export function readingTime(value, zone, clockOnly = false) {
+  const text = String(value ?? '').trim().replace(/^(\d{4}-\d\d-\d\d) /, '$1T');
+  if (/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?$/.test(text)) return text.slice(0, 5);
+  if (validLocal(text + 'T00:00')) return clockOnly ? null : dayFirst(text);
+  if (!validLocal(text.slice(0, 16))) return null;
+  if (text.length === 16 || /^:[0-5]\d(?:\.\d+)?$/.test(text.slice(16)))
+    return clockOnly ? text.slice(11, 16) : dayFirst(text.slice(0, 16));
+  if (!/(Z|[+-]\d\d:?\d\d)$/.test(text) || !Number.isFinite(Date.parse(text))) return null;
+  return clockOnly ? localClock(text, zone) : localStamp(text, zone);
+}
+
+// Only use this on displayed messages and evidence, never on a saved document.
+export function localText(value, zone, seconds = false) {
+  const timestamp = /\b\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?)?\b/g;
+  return String(value ?? '').replace(timestamp, match => {
+    const local = match.replace(' ', 'T');
+    if (/(?:Z|[+-]\d\d:?\d\d)$/.test(local)) return localStamp(local, zone, seconds);
+    return dayFirst(local.slice(0, seconds ? 19 : 16));
+  });
 }
 
 export function validLocal(value) {

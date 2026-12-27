@@ -1,3 +1,4 @@
+import {localRange} from './date-time.js';
 import {currentPowerPlan} from './session-details.js';
 import {observedPoints} from './graph-history.js';
 
@@ -158,16 +159,10 @@ export function essSegments(state, history, start, end) {
   return segments;
 }
 
-function localClock(zone, seconds = true) {
-  return new Intl.DateTimeFormat('en-GB', {timeZone: zone, day: '2-digit', month: 'short',
-    hour: '2-digit', minute: '2-digit', second: seconds ? '2-digit' : undefined});
-}
-
 export function essLane(segments, zone, time) {
-  const clock = localClock(zone);
   const start = segments[0].start, duration = segments.at(-1).end - start;
   const buttons = segments.map(({key, start: from, end}, index) => {
-    const description = `${labels[key]} · ${clock.format(from)} – ${clock.format(end)}`;
+    const description = `${labels[key]} · ${localRange(from, end, zone)}`;
     const left = (from - start) / duration * 100, width = (end - from) / duration * 100;
     return `<button class="ess-block ess-${key}" data-ess="${index}" style="left:${left}%;width:${width}%"
       aria-label="${description}" title="${description}"></button>`;
@@ -199,8 +194,7 @@ function strategyList(items) {
 
 export function essDetail(state, archive, segment) {
   const {key, source, start, end, evidence, keys, rows} = segment;
-  const clock = localClock(state.policy.timezone, Boolean(start % 60000 || end % 60000));
-  const when = `${clock.format(start)} – ${clock.format(end)}`;
+  const when = localRange(start, end, state.policy.timezone);
   const planned = source === 'plan';
   const prefix = planned ? 'Planned · ' : source === 'history' ? 'History · ' : '';
   let body = `<p class="ess-period muted">${prefix}${when}</p>`;

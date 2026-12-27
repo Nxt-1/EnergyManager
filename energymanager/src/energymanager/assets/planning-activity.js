@@ -1,3 +1,4 @@
+import {contextualTime, localText} from './date-time.js';
 import {userMessage} from './display.js';
 
 const activeStates = new Set(['requested', 'restarting', 'calculating', 'checking']);
@@ -30,10 +31,7 @@ export function planningActivityModel(activity = {}, state = {}) {
   const busy = activeStates.has(activity.state);
   const elapsed = Math.max(0, Math.floor(Number(activity.elapsed_seconds) || 0));
   const timer = `${Math.floor(elapsed / 60)}:${String(elapsed % 60).padStart(2, '0')}`;
-  const accepted = plan && state.plan_accepted_at ? new Date(state.plan_accepted_at).toLocaleString('en-GB', {
-    timeZone: state.policy.timezone, day: '2-digit', month: 'short',
-    hour: '2-digit', minute: '2-digit', second: '2-digit'
-  }) : '';
+  const accepted = plan && state.plan_accepted_at ? contextualTime(state.plan_accepted_at, state.policy.timezone, state.now) : '';
   const previous = accepted ? `Previous plan accepted at ${accepted}` : '';
   const saved = state.planning_failure;
   const reason = saved?.reason || state.issues?.find(item => item.kind === 'planning')?.reason;
@@ -137,7 +135,7 @@ export class PlanningActivity {
     this.icon.setAttribute('aria-label', label);
     this.label.textContent = label;
     this.elapsed.textContent = this.requesting || this.error ? '' : model.elapsed || '';
-    this.detail.textContent = this.error || model.detail || '';
+    this.detail.textContent = localText(this.error || model.detail, this.state?.policy?.timezone);
     this.button.disabled = this.requesting;
     this.button.setAttribute('aria-busy', String(busy));
     this.button.setAttribute('aria-label', busy ? 'Restart calculation' : 'Recalculate');

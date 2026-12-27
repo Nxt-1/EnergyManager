@@ -1,8 +1,8 @@
 # Date and time presentation retrofit
 
 Status: Accepted
-Deferred implementation under [ARCH-031](../BACKLOG.md#arch-031--date-and-time-retrofit).
+[ARCH-031](../BACKLOG.md#arch-031--date-and-time-retrofit) remains deferred for notifications and human-readable reports.
 
-Use DD/MM/YYYY with four-digit year and 24-hour time across both dashboards, inputs, charts, dialogs, history, notifications and human-readable reports. Browser locale must not switch to US date order or AM/PM. Display in installation local time and label timezone/offset only where relevant to the decision, including DST ambiguity. Preserve unambiguous interchange metadata and machine timestamps. Share formatting and input behavior rather than add per-screen alternatives.
+Both dashboards implement the [shared local date and time rules](../specifications/FRONTEND.md#display-and-source-attribution), including inputs, charts, dialogs and history. Apply the same DD/MM/YYYY and 24-hour clock convention to the remaining human-facing text. Preserve unambiguous interchange metadata and machine timestamps.
 
-Check representative US and European browser locales, date round-trips and both DST ambiguity and nonexistent local times. Current UI behavior is tracked in [Frontend](../specifications/FRONTEND.md#display-and-source-attribution).
+Check representative US and European browser locales, date round-trips and both DST ambiguity and nonexistent local times.

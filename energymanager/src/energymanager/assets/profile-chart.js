@@ -1,3 +1,4 @@
+import {localStamp} from './date-time.js';
 import {GraphCursor, plotInsets} from './graph-cursor.js';
 
 const geometry = {width:800, height:250, ...plotInsets};
@@ -124,9 +125,7 @@ export class ProfileChart {
     }, {signal:localSignal});
     this.cursor = new GraphCursor(root, at => {
       const elapsed = (at-this.origin)/1000;
-      const timestamp = recording.started_at ? new Date(at).toLocaleString('en-GB', {
-        timeZone:recording.timezone || 'Europe/Brussels',day:'2-digit',month:'short',
-        hour:'2-digit',minute:'2-digit',second:'2-digit'}) : 'Average profile';
+      const timestamp = recording.started_at ? localStamp(at, recording.timezone || 'Europe/Brussels', true) : 'Average profile';
       return timestamp + ' · ' + elapsed.toFixed(1) + ' s';
     }, {power:'#007ac2'},localSignal,{
       enabled:() => true,

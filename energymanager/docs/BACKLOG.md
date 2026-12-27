@@ -104,7 +104,7 @@ Specify scope, categories and presentation. Keep measured, planned and model-der
 
 ### ARCH-031 — Date and time retrofit
 
-[Diagnostics](specifications/FRONTEND.md#display-and-source-attribution) implements the convention. The remaining [date/time proposal](proposals/DATE-TIME.md) is deferred.
+Both [dashboards](specifications/FRONTEND.md#display-and-source-attribution) use local dates and times. The remaining [date/time work](proposals/DATE-TIME.md) for notifications and human-readable reports is deferred.
 
 ### ARCH-032 — Diagnostics page
 

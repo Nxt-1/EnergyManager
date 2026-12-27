@@ -1,3 +1,3 @@
 """EnergyManager V6 joint planning and independent control application."""
 
-__version__ = "6.2.9"
+__version__ = "6.2.10"

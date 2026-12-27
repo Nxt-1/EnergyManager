@@ -1,5 +1,5 @@
-import {localStamp} from './date-time.js';
-import {connectionIcon, evFaultText, evIncidentTime, userMessage, watts} from './display.js';
+import {contextualTime, localStamp, localText} from './date-time.js';
+import {connectionIcon, evFaultText, userMessage, watts} from './display.js';
 import {historyReading} from './ha-history.js';
 
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char => ({
@@ -10,13 +10,13 @@ export function progressWarningMarkup(issue, state, {native = false} = {}) {
   const affected = issue.affected_goals || [];
   const paused = issue.paused && state.control_enabled && state.ev_control?.requested !== false &&
     state.observation?.connected && evMeasuredPower(state) === 0;
-  const stamp = value => localStamp(value, state.policy?.timezone || 'UTC');
+  const stamp = (value, seconds = false) => localStamp(value, state.policy?.timezone || 'UTC', seconds);
   return `<section class="issue" data-shared-progress="${esc(issue.id)}"><strong>${paused ? 'EV charging paused' : esc(issue.title)}</strong>
     <p>${paused ? esc(issue.title) + '. ' : ''}${esc(issue.action)}</p><details data-progress-warning="${esc(issue.id)}"><summary>Upcoming goals (${affected.length})</summary>
     <ul>${affected.map(goal => `<li data-goal-id="${esc(goal.id)}" data-goal-revision="${esc(goal.revision)}"><strong>${esc(goal.title)}</strong> · <time datetime="${esc(goal.deadline)}">${esc(stamp(goal.deadline))}</time></li>`).join('')}</ul>
-    <p>${esc(issue.text)}</p>${issue.entity_id ? `<p>Source: ${historyReading(esc(issue.entity_id), [issue.entity_id], {native,demo:state.demo,label:'EV progress source'})}</p>` : ''}
-    ${['post_trip','vehicle_baseline'].includes(issue.cause) ? `<p>Last EV SoC reading · ${issue.vehicle_observed_at ? esc(stamp(issue.vehicle_observed_at)) : 'Time unknown'}</p>` : ''}
-    ${issue.source_issue ? `<p class="subtle">${esc(userMessage(issue.source_issue))}</p>` : ''}</details></section>`;
+    <p>${esc(localText(issue.text, state.policy?.timezone))}</p>${issue.entity_id ? `<p>Source: ${historyReading(esc(issue.entity_id), [issue.entity_id], {native,demo:state.demo,label:'EV progress source'})}</p>` : ''}
+    ${['post_trip','vehicle_baseline'].includes(issue.cause) ? `<p>Last EV SoC reading · ${issue.vehicle_observed_at ? esc(stamp(issue.vehicle_observed_at, true)) : 'Time unknown'}</p>` : ''}
+    ${issue.source_issue ? `<p class="subtle">${esc(localText(userMessage(issue.source_issue), state.policy?.timezone))}</p>` : ''}</details></section>`;
 }
 const numeric = value => value !== null && value !== undefined && value !== '' &&
   Number.isFinite(Number(value)) ? Number(value) : null;
@@ -74,7 +74,7 @@ export function evDiagnosisMarkup(state, model = evStatusModel(state), control =
     `<span role="timer">${esc(control.timerLabel)}${control.seconds ? ` · ${control.seconds}s` : ''}</span>` : '';
   return `<section class="ev-diagnosis" aria-label="EV diagnosis"${control?.expired ? ' data-expired' : ''}>
     <strong>${esc(title)}</strong>
-    ${[...notes].filter(Boolean).map(note => `<p>${esc(userMessage(note))}</p>`).join('')}
+    ${[...notes].filter(Boolean).map(note => `<p>${esc(localText(userMessage(note), state.policy?.timezone))}</p>`).join('')}
     ${timer}
   </section>`;
 }
@@ -230,7 +230,7 @@ export function evHeaderMessage(state) {
 export function evStatusMarkup(state, interaction = {}) {
   const model = evStatusModel(state);
   const number = value => value === null ? '—' : String(Math.round(value * 10) / 10);
-  const time = value => value ? evIncidentTime(value, state.policy?.timezone || 'UTC') : '—';
+  const time = value => value ? contextualTime(value, state.policy?.timezone || 'UTC', state.now, true) : '—';
   const historyValue = (key, content, label, identity = key) => {
     const entity = !model.demo && interaction.entities?.[key];
     if (entity) return `<button type="button" class="entity-reading" data-entity-key="${esc(key)}" data-ev-history="${esc(identity)}" title="Open ${esc(entity)} in Home Assistant" aria-label="${esc(label)}: open Home Assistant entity history">${content}</button>`;
@@ -263,13 +263,13 @@ export function evStatusMarkup(state, interaction = {}) {
     <div><dt>Last EV SoC reading</dt><dd>${esc(time(progress?.vehicle_observed_at))}</dd></div>
     <div><dt>Counter read</dt><dd>${esc(time(progress?.counter_at))}</dd></div>
     <div><dt>Energy added so far</dt><dd>${Number.isFinite(progress?.credited_kwh) ? Number(progress.credited_kwh).toFixed(3) : '—'} kWh</dd></div>
-    <div><dt>Quality</dt><dd>${esc(userMessage(progress?.counter_issue, '') || (!progress?.usable || Date.parse(state.now) > Date.parse(progress.valid_until) ? 'Progress unavailable · EV paused' : progress?.uncertain ? 'Some readings are missing or out of sync.' : progress?.source || 'Unavailable'))}</dd></div>
+    <div><dt>Quality</dt><dd>${esc(localText(userMessage(progress?.counter_issue, ''), state.policy?.timezone) || (!progress?.usable || Date.parse(state.now) > Date.parse(progress.valid_until) ? 'Progress unavailable · EV paused' : progress?.uncertain ? 'Some readings are missing or out of sync.' : progress?.source || 'Unavailable'))}</dd></div>
     </dl></details></div>`;
   const diagnostics = model.diagnostics.map(field => {
     const raw = field.key === 'connected' ? null : model.states[field.key];
     const text = field.text === 'Unverified' && raw !== null && raw !== undefined ?
       `Unverified · ${raw}` : field.key === 'charge_allowed' && raw ? `${field.text} (${raw})` : field.text;
-    return `<div data-ev-field="${field.key}" class="ev-reading-${field.tone}"><dt>${field.key === 'connected' ? connectionIcon(model.connected) : '<i aria-hidden="true"></i>'}${field.label}</dt><dd>${historyValue(field.key, esc(text), field.label)}</dd></div>`;
+    return `<div data-ev-field="${field.key}" class="ev-reading-${field.tone}"><dt>${field.key === 'connected' ? connectionIcon(model.connected) : '<i aria-hidden="true"></i>'}${field.label}</dt><dd>${historyValue(field.key, esc(localText(text, state.policy?.timezone)), field.label)}</dd></div>`;
   }).join('');
   return `<div class="ev-status-heading"><div><h2>EV &amp; charger</h2><button class="diagnostic-nav" data-fault-history="true">EV fault history</button></div><div class="ev-header-controls"><label class="ev-header-control"><span>EV hardware control</span><input type="checkbox" role="switch" aria-label="EV hardware control" data-ev-control-toggle ${state.ev_control?.requested !== false ? 'checked' : ''} ${state.demo || !state.ev_control || interaction?.evControlBusy ? 'disabled' : ''}></label><span data-ev-control-message role="status">${esc(interaction?.evControlError || state.ev_control?.reason || '')}</span></div></div>
     <div class="ev-status-body ev-tone-${model.tone}">

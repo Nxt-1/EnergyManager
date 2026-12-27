@@ -1,3 +1,9 @@
+## 6.2.10 - Local dates and times across the dashboard
+
+- The dishwasher shows its expected finish as a local clock time, such as 11:56.
+- Both dashboards use 24-hour time and day-first dates. Time ranges show the date once when both ends fall on the same day. Individual readings and fault records retain seconds.
+- Saved schedules and diagnostic downloads keep their original timestamps. No settings changes are required.
+
 ## 6.2.9 - Enable hardware control without scanning Home Assistant
 
 - Master control can start or resume without waiting for the full Home Assistant inventory. A missing Ford sensor while the EV is hands-off no longer prevents battery control. Settings validation and live device protections still apply.

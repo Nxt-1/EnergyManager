@@ -1,5 +1,5 @@
 import {
-  localDateTime
+  dayFirst, localDateTime, localRange, localStamp, validLocal
 } from './date-time.js';
 
 import {userMessage} from './display.js';
@@ -196,7 +196,7 @@ export class TripCalendarPage {
       <label>Distance (km, optional override)<input name="manual_km" type="number" min="0.001" step="any"><button type="button" data-calculated>Use calculated distance</button></label>
       <p class="wide subtle" data-route-detail></p>
       ${['start','end'].map(key=>`<label data-time="${key}">${key === 'start' ? 'Departure' : 'Arrival'}<input name="${key}" required></label>`).join('')}
-      <fieldset class="wide" data-repeat><legend>Repeat</legend><label><select name="repeat"><option value="no">Once</option><option value="yes">Every N weeks</option></select></label><div data-rule><label>Weeks<input name="weeks" type="number" value="1" min="1" max="52"></label><div class="trip-weekdays">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((day,index)=>`<label><input type="checkbox" name="day${index}">${day}</label>`).join('')}</div><label>End date (optional)<input name="until" type="date"></label></div></fieldset>
+      <fieldset class="wide" data-repeat><legend>Repeat</legend><label><select name="repeat"><option value="no">Once</option><option value="yes">Every N weeks</option></select></label><div data-rule><label>Weeks<input name="weeks" type="number" value="1" min="1" max="52"></label><div class="trip-weekdays">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((day,index)=>`<label><input type="checkbox" name="day${index}">${day}</label>`).join('')}</div><label>End date (optional)<input name="until"></label></div></fieldset>
       <label class="wide" data-scope>Apply to<select name="scope"><option value="occurrence">This drive</option><option value="following">This and following drives</option></select></label>
       </div><p class="trip-feedback" data-form-error role="alert"></p><div class="trip-actions"><button type="submit" class="primary">Save drive</button><button type="button" data-cancel>Cancel</button><button type="button" data-delete>Delete</button><button type="button" data-reverse>Add reverse drive</button></div><div data-reverse-options hidden><label>Position<select name="reverse_position"><option value="after">Immediately after</option><option value="before">Immediately before</option></select></label><label><input type="checkbox" name="reverse_recurring">Create independent reverse series</label><button type="button" data-confirm-reverse>Create reverse</button></div></form></dialog>
       <dialog data-connection><form><h2>Google Calendar connection</h2><p>Create a dedicated EV trips calendar in Google, then select it here. Local trips remain available while disconnected.</p><div class="trip-fields">
@@ -206,6 +206,7 @@ export class TripCalendarPage {
     this.form = this.editor.querySelector('form');
     this.picker.bind(this.form.elements.start, 'Departure', true);
     this.picker.bind(this.form.elements.end, 'Arrival', true);
+    this.picker.bind(this.form.elements.until, 'End date', false, {dateOnly: true});
     this.connection = this.root.querySelector('[data-connection]');
     this.connectionForm = this.connection.querySelector('form');
     this.form.addEventListener('change', () => this.toggle());
@@ -407,6 +408,7 @@ export class TripCalendarPage {
         if (this.disposed) return;
         this.calendar = new window.FullCalendar.Calendar(this.root.querySelector('[data-calendar]'), {
           initialDate: state.now,
+          locale: 'en-gb',
           timeZone: state.policy.timezone,
           initialView: matchMedia('(max-width:650px)').matches ? 'timeGridDay' : 'timeGridWeek',
           headerToolbar: {
@@ -459,7 +461,7 @@ export class TripCalendarPage {
             el.dataset.calendarEvent = event.id;
             const item = this.events.get(event.id);
             const labels = item?.issues.map(issue => issue.label + '. ' + issue.detail) || [];
-            const name = [event.title, this.eventTime(item?.start), this.eventTime(item?.end), ...labels]
+            const name = [event.title, this.eventRange(item), ...labels]
               .filter(Boolean).join(', ');
             el.setAttribute('aria-label', name);
             el.title = name;
@@ -650,12 +652,14 @@ export class TripCalendarPage {
 
   eventTime(value) {
     if (typeof value !== 'string') return '';
-    const instant = new Date(value);
-    if (!Number.isFinite(instant.getTime())) return '';
-    if (value.length === 10) return value;
-    return new Intl.DateTimeFormat(undefined, {
-      dateStyle: 'medium', timeStyle: 'short', timeZone: this.state.policy.timezone
-    }).format(instant);
+    if (validLocal(value + 'T00:00')) return dayFirst(value);
+    return Number.isFinite(Date.parse(value)) ? localStamp(value, this.state.policy.timezone) : '';
+  }
+
+  eventRange(item) {
+    const {start, end} = item || {};
+    if (start?.length > 10 && end?.length > 10) return localRange(start, end, this.state.policy.timezone);
+    return [this.eventTime(start), this.eventTime(end)].filter(Boolean).join(' – ');
   }
 
   showEvent(id, origin) {
@@ -733,7 +737,7 @@ export class TripCalendarPage {
     }
     detail.hidden = !current;
     detail.innerHTML = current ? `<h4 tabindex="-1">${esc(current.title)}</h4>
-      <p>${esc([this.eventTime(current.start), this.eventTime(current.end)].filter(Boolean).join(' – '))}</p>
+      <p>${esc(this.eventRange(current))}</p>
       ${current.match?.event.location ? '<p>' + esc(current.match.event.location) + '</p>' : ''}
       ${current.issues.map(issue =>
         `<p><strong class="trip-problem-${issue.kind}">${esc(issue.label)}</strong> · ${esc(issue.detail)}
@@ -808,13 +812,11 @@ export class TripCalendarPage {
     for (const key of ['start', 'end']) {
       this.picker.setValue(this.form.elements[key], drive?.[key] || (key === 'start' ? begin : finish));
     }
-    if (drive?.series) {
-      const rule = this.info.series[drive.series]?.rule;
-      if (rule) {
-        this.form.elements.weeks.value = rule.weeks;
-        this.form.elements.until.value = rule.until || '';
-        rule.weekdays.forEach(day => this.form.elements['day' + day].checked = true);
-      }
+    const rule = drive?.series && this.info.series[drive.series]?.rule;
+    this.picker.setValue(this.form.elements.until, rule?.until);
+    if (rule) {
+      this.form.elements.weeks.value = rule.weeks;
+      rule.weekdays.forEach(day => this.form.elements['day' + day].checked = true);
     }
     this.root.querySelector('[data-title]').textContent = drive ? 'Edit drive' : 'New drive';
     this.form.querySelector('[data-scope]').hidden = !drive?.series;

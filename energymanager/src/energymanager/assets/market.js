@@ -1,10 +1,10 @@
-import {dayFirst, localDateTime, localStamp} from './date-time.js';
+import {contextualTime, dayFirst, localClock, localStamp} from './date-time.js';
 
 const zone = 'Europe/Brussels';
 const hour = 3600000;
 const modeKey = 'energymanager.market.mode.v1';
-const clock = time => localDateTime(time, zone).slice(11);
-const stamp = slot => slot ? `${clock(slot.start)} – ${clock(slot.end)}` : 'No price';
+const clock = time => localClock(time, zone);
+const stamp = slot => slot ? `${clock(slot.start)} – ${contextualTime(slot.end, zone, slot.start)}` : 'No price';
 const price = value => Number.isFinite(value) ? value.toFixed(2) : '—';
 const dayOffset = (day, offset) => new Date(Date.parse(day) + offset * 24 * hour).toISOString().slice(0, 10);
 const variable = {gsc: 'Green certificates (GSC)', wkk: 'Cogeneration (WKK)', excise: 'Excise',
@@ -106,7 +106,7 @@ function drawChart(svg, slots, now, best, current, boundary) {
     if (time.endsWith(':00') && Number(time.slice(0, 2)) % (width < 560 ? 12 : 6) === 0)
       chart += text(x(s.start), bottom + 21, time, s.start === start ? 'start' : 'middle');
   }
-  chart += text(right, bottom + 21, '24:00', 'end') +
+  chart += text(right, bottom + 21, '00:00', 'end') +
     line(x(boundary), top, x(boundary), bottom, 'var(--muted)', '4 4');
   if (best) {
     const a = x(best.start), b = x(best.end);
@@ -354,7 +354,7 @@ export class MarketPage {
     const detail = !get('detail').hidden;
     get('main').hidden = detail || !data.enabled;
     get('settings').hidden = !detail && data.enabled;
-    get('saved').textContent = data.tariff.saved_at ? 'Custom values saved ' + localStamp(data.tariff.saved_at, zone) :
+    get('saved').textContent = data.tariff.saved_at ? 'Custom values saved ' + localStamp(data.tariff.saved_at, this.zone || zone) :
       'Using the original preset';
     if (!data.enabled) return;
     this.now = Date.parse(data.now);

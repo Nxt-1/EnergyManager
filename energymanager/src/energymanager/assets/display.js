@@ -1,3 +1,5 @@
+import {contextualTime, localDateTime, localStamp, localText, readingTime} from './date-time.js';
+
 // Conversion belongs at the UI boundary. API/configuration values retain their units.
 export function watts(kilowatts) {
   return kilowatts === null || kilowatts === undefined || !Number.isFinite(Number(kilowatts)) ?
@@ -49,13 +51,12 @@ export function userMessage(value, fallback = 'Something went wrong. Check Diagn
 
 export function dailyEnergyRows(summary, key, state) {
   const {now, policy: {timezone}} = state;
-  const date = new Intl.DateTimeFormat('en-CA', {timeZone: timezone,
-    year: 'numeric', month: '2-digit', day: '2-digit'}).format(new Date(now));
+  const date = localDateTime(now, timezone).slice(0, 10);
   const current = summary?.date === date && summary.timezone === timezone && !!summary.demo === !!state.demo;
   const estimate = state.daily_estimate;
   const baseline = estimate?.date === date && estimate.timezone === timezone && !!estimate.demo === !!state.demo ? estimate : null;
   const prediction = baseline?.kwh;
-  const capture = baseline ? `${baseline.kind === 'midnight' ? 'Fixed midnight estimate' : 'First available estimate'}; captured ${evIncidentTime(baseline.captured_at, timezone)}.${baseline.partial ? ' Based on partial recorded coverage.' : ''}` : 'Daily estimate not yet available.';
+  const capture = baseline ? `${baseline.kind === 'midnight' ? 'Fixed midnight estimate' : 'First available estimate'}; captured ${contextualTime(baseline.captured_at, timezone, now)}.${baseline.partial ? ' Based on partial recorded coverage.' : ''}` : 'Daily estimate not yet available.';
   const definitions = {
     grid: [['→', 'import', 'Grid import'], ['←', 'export', 'Grid export']],
     solar: [['∿', 'solar_ac', 'AC solar'], ['⎓', 'solar_dc', 'DC solar']],
@@ -80,8 +81,14 @@ export function connectionIcon(connected) {
 }
 
 export function evIncidentTime(value, timezone) {
-  return new Date(value).toLocaleString('en-GB', {timeZone: timezone,
-    day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  return localStamp(value, timezone, true);
+}
+
+export function incidentPreview(events, zone) {
+  return JSON.stringify(events.slice(-100), (key, value) => {
+    if (['timezone', 'time_zone', 'utc_offset'].includes(key)) return undefined;
+    return typeof value === 'string' ? localText(value, zone, true) : value;
+  }, 2);
 }
 
 export function notificationStatus(value) {
@@ -95,13 +102,14 @@ export function evFaultText(incident, timezone) {
   if (!incident || ['recovered', 'acknowledged'].includes(incident.status)) return '';
   const at = evIncidentTime(incident.detected_at, timezone);
   const status = 'EV charging stopped · check the charger';
-  return `${status} · ${at} · ${userMessage(incident.reason, 'Check the charger.')}`;
+  return `${status} · ${at} · ${localText(userMessage(incident.reason, 'Check the charger.'), timezone, true)}`;
 }
 
-export function entityState(entity) {
+export function entityState(entity, zone) {
   if (entity.unit === 'kW' && entity.state !== '' && Number.isFinite(Number(entity.state)))
     return `${watts(entity.state)} W`;
-  return `${entity.state || ''}${entity.unit ? ' ' + entity.unit : ''}`;
+  const value = readingTime(entity.state, zone) ?? entity.state ?? '';
+  return `${value}${entity.unit ? ' ' + entity.unit : ''}`;
 }
 
 export function settingScale(field) {

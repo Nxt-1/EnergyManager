@@ -1,5 +1,5 @@
 import {
-  localDateTime,
+  contextualTime, dayFirst, localClock, localDateTime, localStamp,
   localInstants
 } from './date-time.js';
 import {journeyEnergyKwh, userMessage} from './display.js';
@@ -243,16 +243,11 @@ export class EVSchedulePage {
     this.state = state;
     const schedule = evSchedule(state);
     const zone = state.policy.timezone;
-    const clock = instant => new Date(instant).toLocaleTimeString('en-GB', {
-      timeZone: zone, hour: '2-digit', minute: '2-digit'
-    });
+    const clock = instant => localClock(instant, zone);
     const dateLabel = date => new Date(date + 'T12:00:00Z').toLocaleDateString('en-GB', {
-      timeZone: 'UTC',
-      weekday: 'short',
-      day: 'numeric',
-      month: 'short'
-    });
-    const stamp = instant => `${dateLabel(localDateTime(instant, zone).slice(0, 10))}, ${clock(instant)}`;
+      weekday: 'short', timeZone: 'UTC'
+    }) + ' ' + dayFirst(date);
+    const stamp = instant => localStamp(instant, zone);
     const target = goal => goal.kind === 'trip' ?
       Math.min(100, (goal.distance_km + state.policy.arrival_reserve_km) *
         state.policy.consumption_kwh_per_100km / state.capabilities.ev_capacity_kwh) : goal.target_soc_percent;
@@ -308,7 +303,7 @@ export class EVSchedulePage {
         <div class="ev-day-tracks"><div class="ev-hours">${ticks}</div>${lane(['away'], 'Away')}${lane(['charge'], 'Charge')}${lane(['trip', 'manual', 'daily'], 'Targets')}${now}</div></section>`;
     }).join('');
     const agenda = selectedEvents.map(event => `<section class="ev-agenda-item ev-${event.type}">
-      <small>${event.start < selectedDay.start ? 'Continues · ' : ''}${clock(event.left)}${event.end > event.start ? ` — ${event.end >= selectedDay.end ? '24:00' : clock(event.right)}` : ''}${event.end > selectedDay.end ? ' · continues' : ''}</small>
+      <small>${event.start < selectedDay.start ? 'Continues · ' : ''}${clock(event.left)}${event.end > event.start ? ` — ${contextualTime(event.right, zone, event.left)}` : ''}${event.end > selectedDay.end ? ' · continues' : ''}</small>
       <button class="ev-agenda-title" ${action(event)}>${esc(event.title)}</button><p>${esc(description(event))}</p>
       ${event.goal && ['trip', 'manual', 'daily'].includes(event.type) ? `<p>${event.goal.planned_kwh === undefined || event.goal.planned_kwh === null ? '' : `${number(event.goal.planned_kwh / state.capabilities.ev_capacity_kwh * 100)}% planned at deadline · `}${event.type === 'trip' ? `${number(event.goal.distance_km)} km total · ${number(journeyEnergyKwh(event.goal, state.policy))} kWh driving · ${state.policy.arrival_reserve_km} km arrival reserve` : 'No journey or battery withdrawal assumed'}</p>${event.goal.external_charging_required ? '<p class="error">Charging away must be arranged. Return SoC is unknown.</p>' : ''}${event.type === 'daily' ? '<button data-ev-settings="true">Daily readiness settings</button>' : ''}` : ''}${editActions(event)}
     </section>`).join('');

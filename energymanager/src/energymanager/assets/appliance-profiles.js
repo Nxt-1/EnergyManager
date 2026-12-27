@@ -1,3 +1,4 @@
+import {contextualTime, localStamp, localText, readingTime} from './date-time.js';
 import {userMessage} from './display.js';
 import {historyReading} from './ha-history.js';
 import {ProfileChart} from './profile-chart.js';
@@ -133,7 +134,7 @@ export class ApplianceProfilesPage {
 
   message(text, error = false) {
     const element = this.root.querySelector('[data-profile-message]');
-    if (element) { element.textContent = text; element.className = error ? 'error' : 'muted'; }
+    if (element) { element.textContent = localText(text, this.zone); element.className = error ? 'error' : 'muted'; }
   }
 
   async refresh() {
@@ -148,7 +149,7 @@ export class ApplianceProfilesPage {
       // Include request latency: a delayed response cannot renew old readiness.
       this.libraryObservedAt = requestedAt;
       this.recorderStatusUnavailable = false;
-      if (this.profileRefreshError && this.root.querySelector('[data-profile-message]')?.textContent === this.profileRefreshError) this.message('');
+      if (this.profileRefreshError && this.root.querySelector('[data-profile-message]')?.textContent === localText(this.profileRefreshError, this.zone)) this.message('');
       this.profileRefreshError = null;
       if (!this.mounted) { this.mount(); this.mounted = true; }
       this.renderManualPrograms();
@@ -279,6 +280,10 @@ export class ApplianceProfilesPage {
     }
   }
 
+  get zone() {
+    return this.library?.timezone || this.timezone || 'Europe/Brussels';
+  }
+
   renderBosch() {
     const bosch = this.library.bosch, readings = bosch.readings;
     this.deadlinePicker?.setContext(this.library.now,this.library.timezone);
@@ -287,16 +292,17 @@ export class ApplianceProfilesPage {
     const history = (key, content, label) => historyReading(escapeHTML(content), [readings[key]?.entity_id],
       {native: this.interaction?.native, demo: this.library.mode === 'demo', label});
     const power = readings.meter?.power_w === undefined ? '— W' : decimal(readings.meter.power_w,0) + ' W';
-    const text = `${history('operation',programLabel(reading('operation')),'Operation')} · ${history('meter',power,'Appliance power')} · ${history('progress',reading('progress')+(readings.progress?.unit || ''),'Progress')} · ${history('finish',reading('finish'),'Finish')}`;
+    const finish = readingTime(reading('finish'), this.zone, true) || 'Unavailable';
+    const text = `${history('operation',programLabel(reading('operation')),'Operation')} · ${history('meter',power,'Appliance power')} · ${history('progress',reading('progress')+(readings.progress?.unit || ''),'Progress')} · ${history('finish',finish,'Expected finish')}`;
     this.root.querySelector('[data-bosch-details]').innerHTML = [
       ['door','Door'],['remote_control','Remote control'],['remote_start','Remote start'],
       ['selected_program','Selected'],['active_program','Active']].map(([key,label])=>
         `${label}: ${history(key,reading(key),label)}`).join(' · ');
     state.innerHTML = bosch.enabled ? text : 'Map Bosch feedback and the dedicated power sensor.';
-    state.title = bosch.at ? `Read ${new Date(bosch.at).toLocaleString('en-GB',{timeZone:this.timezone || 'Europe/Brussels'})}` : '';
-    if (bosch.capture_error) state.innerHTML += ' · '+escapeHTML(bosch.capture_error);
+    state.title = bosch.at ? `Read ${localStamp(bosch.at, this.zone, true)}` : '';
+    if (bosch.capture_error) state.innerHTML += ' · '+escapeHTML(localText(bosch.capture_error, this.zone));
     const feedback = this.root.querySelector('[data-bosch-command]');
-    feedback.textContent = [bosch.control_error,bosch.command?.message].filter(Boolean).map(value => userMessage(value)).join(' · ');
+    feedback.textContent = [bosch.control_error,bosch.command?.message].filter(Boolean).map(value => localText(userMessage(value), this.zone)).join(' · ');
     const select = this.root.querySelector('[data-bosch-program]');
     const options = readings.selected_program?.options || [];
     const actual = reading(reading('operation') === 'run' ? 'active_program' : 'selected_program');
@@ -369,16 +375,18 @@ export class ApplianceProfilesPage {
     const warning=this.root.querySelector('[data-managed-warning]');
     warning.textContent=managed.unprofiled_running
       ? 'Dishwasher power is included in household use because no usable power profile remains.'
-      : (!known?'No usable profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+(managed.error || '');
+      : (!known?'No usable profile. Use Start now and record. ': '')+(this.readyPreview?.warning ? `${this.readyPreview.warning} Earliest expected finish: ${this.managedTime(this.readyPreview.earliest_finish)}. `:'')+localText(managed.error, this.zone);
     const panel=this.root.querySelector('[data-managed-state]');
     const markup=run?`<p><strong>${escapeHTML(programLabel(run.phase))}</strong> · ${escapeHTML(programLabel(run.program))} · latest finish ${this.managedTime(run.deadline)}</p>
-      <p>${run.planned_start?'Planned start: '+this.managedTime(run.planned_start):''}${run.estimated_finish?' · estimated finish: '+this.managedTime(run.estimated_finish):''}</p>
-      ${run.blocked?`<p class="notice">${escapeHTML(userMessage(run.blocked))}</p>`:''}
+      <p>${run.planned_start?'Planned start: '+this.managedTime(run.planned_start):''}${run.estimated_finish?' · estimated finish: '+this.managedTime(run.estimated_finish, run.planned_start):''}</p>
+      ${run.blocked?`<p class="notice">${escapeHTML(localText(userMessage(run.blocked), this.zone))}</p>`:''}
       `:'';
     if(this.managedMarkup!==markup){panel.innerHTML=markup;this.managedMarkup=markup;}
   }
 
-  managedTime(value){return value?escapeHTML(new Date(value).toLocaleString('en-GB',{timeZone:this.library.timezone || this.timezone || 'Europe/Brussels'})):'—';}
+  managedTime(value, reference) {
+    return value ? contextualTime(value, this.zone, reference) : '—';
+  }
 
   renderRecorderStatus() {
     if (!this.library) return;
@@ -454,7 +462,7 @@ export class ApplianceProfilesPage {
             const confidence=recording.detection?.confidence;
             const status=recording.source==='bosch' && recording.interrupted ? 'Incomplete' :
               recording.status==='armed'?(recording.idle_seen?'Armed · waiting for start':'Armed · waiting for idle'):recording.status;
-            const date=new Date(recording.armed_at).toLocaleString('en-GB',{timeZone:this.timezone || 'Europe/Brussels'});
+            const date = localStamp(recording.armed_at, this.zone);
             return `<section class="profile-recording" data-recording="${identity}"><div class="profile-recording-row">
               <button type="button" class="profile-recording-open" data-profile-command="review" data-id="${identity}" aria-expanded="${expanded}">${expanded?'▾':'▸'} ${escapeHTML(date)}</button>
               <span class="profile-recording-stats">${recording.summary?`${decimal(recording.summary.duration_seconds/60,1)} min · ${decimal(recording.summary.energy_kwh,3)} kWh`:`${recording.sample_count} samples`}</span>
@@ -601,7 +609,7 @@ export class ApplianceProfilesPage {
     if (command === 'entities') {
       const result = await this.api('settings/entities');
       if (this.signal.aborted) return;
-      this.root.querySelector('#profile-ha-entities').innerHTML = result.entities.map(entity=>`<option value="${escapeHTML(entity.entity_id)}">${escapeHTML(entity.name)} · ${escapeHTML(entity.state)}</option>`).join('');
+      this.root.querySelector('#profile-ha-entities').innerHTML = result.entities.map(entity=>`<option value="${escapeHTML(entity.entity_id)}">${escapeHTML(entity.name)} · ${escapeHTML(readingTime(entity.state, this.zone) ?? entity.state)}</option>`).join('');
       this.root.querySelector('#profile-power-entities').innerHTML = result.entities.filter(entity => entity.entity_id.startsWith('sensor.') && ['W', 'kW'].includes(entity.unit))
         .map(entity => `<option value="${escapeHTML(entity.entity_id)}">${escapeHTML(entity.name)} · ${escapeHTML(entity.state)} ${escapeHTML(entity.unit)}</option>`).join('');
       this.message('Power sensors loaded. Select a power sensor for each machine.');
@@ -674,7 +682,7 @@ export class ApplianceProfilesPage {
   mountChart(recording, selection, editable) {
     this.chart?.close();
     this.chart = new ProfileChart(this.root.querySelector('[data-profile-graph]'),
-      {...recording,timezone:this.timezone},selection,editable,this.signal,(next,finished) => {
+      {...recording,timezone:this.zone},selection,editable,this.signal,(next,finished) => {
         const form = this.root.querySelector('form[data-profile-trim]');
         if (!form) return;
         form.elements.reviewed.checked = false;

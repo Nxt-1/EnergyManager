@@ -1,4 +1,4 @@
-import {localDateTime,localInstant} from './date-time.js';
+import {dayFirst,localDateTime,localInstant,localStamp} from './date-time.js';
 
 export function rollingDates(now,zone) {
   const first = localDateTime(now,zone).slice(0,10);
@@ -40,7 +40,7 @@ export class ApplianceDeadline {
   setContext(now,zone){this.now=Date.parse(now);this.zone=zone;}
   setValue(value,notify=false){
     this.value=value;
-    this.root.querySelector('[data-finish-summary]').textContent=value?new Date(value).toLocaleString('en-GB',{timeZone:this.zone}):'Choose latest finish';
+    this.root.querySelector('[data-finish-summary]').textContent=value?localStamp(value,this.zone):'Choose latest finish';
     for(const button of this.root.querySelectorAll('[data-finish]'))button.setAttribute('aria-pressed',String(value===tomorrowFinish(this.now,this.zone,Number(button.dataset.finish))));
     if(notify)this.changed(value);
   }
@@ -52,7 +52,7 @@ export class ApplianceDeadline {
     panel.innerHTML=`<div class="appliance-picker-head"><strong>Latest finish</strong><button type="button" data-close-finish aria-label="Close latest finish picker">×</button></div>
       <div class="appliance-picker-body"><div class="appliance-date-tiles">${rollingDates(this.now,this.zone).map(date=>{
         const day=new Date(date+'T12:00:00Z');
-        return `<button type="button" data-finish-date="${date}"><span>${day.toLocaleDateString('en-GB',{weekday:'short',timeZone:'UTC'})}</span><strong>${day.getUTCDate()}</strong><span>${day.toLocaleDateString('en-GB',{month:'short',timeZone:'UTC'})}</span></button>`;
+        return `<button type="button" data-finish-date="${date}" aria-label="${dayFirst(date)}"><span>${day.toLocaleDateString('en-GB',{weekday:'short',timeZone:'UTC'})}</span><strong>${day.getUTCDate()}</strong><span>${day.toLocaleDateString('en-GB',{month:'short',timeZone:'UTC'})}</span></button>`;
       }).join('')}</div><div class="appliance-time-wheels">${[['hour',24],['minute',60]].map(([part,count])=>`<div><span>${part==='hour'?'Hour':'Minute'}</span><div class="appliance-time-wheel" data-wheel="${part}">${Array.from({length:count},(_,index)=>{
         const value=String(index).padStart(2,'0');return `<label><input type="radio" name="appliance-${part}" data-time-part="${part}" value="${value}" ${this[part]===value?'checked':''}><span>${value}</span></label>`;
       }).join('')}</div></div>`).join('')}</div></div><div data-finish-validation></div><button type="button" data-apply-finish>Use latest finish</button>`;
