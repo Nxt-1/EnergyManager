@@ -174,6 +174,11 @@ backend. The latter simulates HA built-ins/Supervisor and is not live HA validat
 A preview may seed display-only scenarios after normal integration acceptance; such
 scenarios are not new solver proofs or hardware results.
 
+For the [master switch](specifications/LIVE_CONTROL.md#hardware-authority), both
+offline scenarios distinguish ordinary commands still in flight from the final
+EV stop and ESS clear. Check exactly one of each at the fake HA endpoints.
+The two devices can respond in either order.
+
 ```powershell
 & $py tools/offline_e2e.py --serve --feedback-fixture
 # Separate terminal, with the same environment:

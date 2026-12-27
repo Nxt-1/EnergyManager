@@ -8,6 +8,7 @@ import json
 import socket
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+from operator import itemgetter
 from pathlib import Path
 from time import monotonic
 from unittest.mock import patch
@@ -45,6 +46,47 @@ class VerificationResolver(AbstractResolver):
 
     async def close(self) -> None:
         pass
+
+
+async def verify_hardware_switch(application, client, calls, values) -> None:
+    assert not calls  # Startup and planning do not enable hardware.
+    headers = {"X-EnergyManager": "1"}
+    first_setting = asyncio.Event()
+    active, shutdown = [], []
+    send = application.ha.service
+
+    async def observe_dispatch(domain, service, data):
+        # A normal write can still be in flight when the off request reaches the app.
+        # Classify it before the first await and let the real adapter contact fake HA.
+        group = active if application.actuator.enabled else shutdown
+        group.append({"domain": domain, "service": service, **data})
+        await send(domain, service, data)
+        if data.get("entity_id") == "number.ess_setpoint":
+            first_setting.set()
+
+    initial_setpoint_w = values["ess_setpoint"][0]
+    with patch.object(application.ha, "service", observe_dispatch):
+        response = await client.post("/api/control", json={"enabled": True}, headers=headers)
+        assert response.status == 200, await response.text()
+        await asyncio.wait_for(first_setting.wait(), timeout=5)
+        assert application.actuator.enabled
+        ess_calls = [call for call in calls if call.get("entity_id") == "number.ess_setpoint"]
+        assert ess_calls and ess_calls[0]["value"] != initial_setpoint_w
+        assert values["ess_setpoint"] == (ess_calls[-1]["value"], "W")
+
+        response = await client.post("/api/control", json={"enabled": False}, headers=headers)
+        assert response.status == 200, await response.text()
+        assert not application.actuator.enabled
+
+    # Stable sorting preserves each device's order without imposing one across devices.
+    by_entity = itemgetter("entity_id")
+    assert sorted(shutdown, key=by_entity) == [
+        {"domain": "number", "service": "set_value", "entity_id": "number.ess_setpoint", "value": 0},
+        {"domain": "select", "service": "select_option", "entity_id": "select.force", "option": "1"},
+    ], shutdown
+    assert sorted(calls, key=by_entity) == sorted(active + shutdown, key=by_entity), (calls, active, shutdown)
+    assert "force" not in application.actuator.goe_control.pending
+    assert application.ev_faults.current is None
 
 
 async def run(*, serve: bool = False, preview_fault: str | None = None,
@@ -455,26 +497,9 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                 assert vehicle["configured"] and vehicle["state"] == "IN_PROGRESS"
                 assert vehicle["vehicle_observed_at"] is None and vehicle["attributes"]["chargingStatus"] == "IN_PROGRESS"
                 assert datetime.fromisoformat(vehicle["reported_at"]) == issued - timedelta(hours=3)
-                assert not calls  # Startup and planning do not enable hardware.
                 baseline_control_max = max(application.response_seconds, default=0)
                 baseline_ticks = len(application.response_seconds)
-                headers = {"X-EnergyManager": "1"}
-                response = await client.post("/api/control", json={"enabled": True}, headers=headers)
-                assert response.status == 200, await response.text()
-                await asyncio.sleep(0.05)
-                assert application.actuator.enabled
-                ess_calls = [call for call in calls if call.get("entity_id") == "number.ess_setpoint"]
-                assert ess_calls and ess_calls[0]["value"] != initial_setpoint_w
-                assert values["ess_setpoint"] == (ess_calls[-1]["value"], "W")
-                before_disable = len(calls)
-                response = await client.post("/api/control", json={"enabled": False}, headers=headers)
-                assert response.status == 200
-                assert not application.actuator.enabled
-                assert calls[-2]["entity_id"] == "select.force" and calls[-2]["option"] == "1"
-                assert calls[-1]["entity_id"] == "number.ess_setpoint" and calls[-1]["value"] == 0
-                assert len(calls) == before_disable + 2
-                assert "force" not in application.actuator.goe_control.pending
-                assert application.ev_faults.current is None
+                await verify_hardware_switch(application, client, calls, values)
                 # Observe a completed tick after switching; zero samples must not imply zero latency.
                 async with asyncio.timeout(10):
                     while len(application.response_seconds) == baseline_ticks:
@@ -559,7 +584,7 @@ async def run(*, serve: bool = False, preview_fault: str | None = None,
                         "the initial state has three-hour-old HA metadata; current push deltas drive updates",
                         "go-e numeric states, advancing seconds heartbeat and current/force/phase readbacks on fake HA",
                         "configured optional vehicle status and bounded attributes from fake HA; vehicle measurement age remains unknown",
-                        "hardware-off stop confirmed by new device and zero-power observations before injecting preview faults",
+                        "one final EV stop and ESS clear delivered independently to fake HA",
                         "spawned real full-horizon HiGHS plan",
                     "genuine mapped fake go-e total-energy progress remains usable; EV goals are not bypassed as unknown",
                         "manual replan cancels and reaps real HiGHS; only the latest replacement is adopted",
