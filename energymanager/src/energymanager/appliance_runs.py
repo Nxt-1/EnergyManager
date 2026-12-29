@@ -20,6 +20,11 @@ class ApplianceRuns:
         self.app = app
         self.key = "appliance_run_"+("demo" if app.demo else "configured")
         self.saved: dict[str,Any] = app.store.get(self.key,{"revision":1,"run":None,"idle":None})
+        run = self.run
+        if run and run["phase"] == "queued" and (profile := run.get("profile")):
+            # Reuse normal profile refresh for old curves the planner cannot put on its clock.
+            if any(timedelta(seconds=p["seconds"]).total_seconds() != p["seconds"] for p in profile["points"]):
+                profile.pop("selection_signature", None)
         self.reconciled = False
         self.last_eligibility: tuple[Any,...] | None = None
         self.last_notice: datetime | None = None
@@ -336,19 +341,27 @@ class ApplianceRuns:
         if (not plan or plan["id"] != run.get("plan_id") or self.app.revision not in (plan["revision"], getattr(self.app, "grant_revision", None))
                 or not plan.get("admission",{}).get("passed")):
             return
+
+        def fresh(at: datetime) -> bool:
+            observation = self.app.observation
+            policy = self.app.policy
+            return (observation.quality == "measured"
+                    and 0 <= (at - observation.at).total_seconds() <= policy.measurement_max_age_seconds
+                    and (at - instant(plan["forecast_at"])).total_seconds() <= policy.forecast_max_age_seconds)
+
         now = self.app.now()
-        if not self.app.start_permitted(run,now):
-            return
-        observation = self.app.observation
-        if (observation.quality != "measured" or not 0 <= (now-observation.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
-                or (now-instant(plan["forecast_at"])).total_seconds()>self.app.policy.forecast_max_age_seconds):
+        if not fresh(now):
             run["blocked"] = "Waiting for updated readings and forecast"
             return
-        if now < instant(run["planned_start"]):
+        planned = instant(run["planned_start"])
+        if now < planned:
             return
-        if (now-instant(run["planned_start"])).total_seconds()>15:
+        latest = planned + timedelta(seconds=15)
+        if now > latest:
             run.update(planned_start=None,estimated_finish=None,plan_id=None)
             self.app.request_plan("dishwasher_start_reconcile")
+            return
+        if not self.app.start_permitted(run, now):
             return
         self.native_delay()
         bosch = self.app.appliance_profiles.bosch
@@ -356,10 +369,14 @@ class ApplianceRuns:
         previous_command = bosch.last_command
         run.update(phase="starting",command_at=now.isoformat())
         self.persist()  # An ambiguous write is never automatically repeated, including after restart.
+
+        def authorized() -> bool:
+            at = self.app.now()
+            return (self.run is run and run["phase"] == "starting" and self.app.revision == generation
+                    and self.app.accepted is plan and at <= latest and fresh(at) and self.app.start_permitted(run, at))
+
         try:
-            await self.app.appliance_profiles.bosch.command({"command":"start","program":run["program"]},
-                authorize=lambda: self.run is run and run["phase"]=="starting" and self.app.revision == generation
-                and self.app.accepted is plan and self.app.start_permitted(run, self.app.now()))
+            await bosch.command({"command":"start","program":run["program"]}, authorize=authorized)
         except ValueError as exc:
             if bosch.last_command is previous_command:
                 run.update(phase="queued",command_at=None,planned_start=None,estimated_finish=None,plan_id=None,blocked=str(exc))

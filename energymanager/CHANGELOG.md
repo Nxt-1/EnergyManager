@@ -1,3 +1,8 @@
+## 6.2.24 - Check dishwasher starts and preserve recorded timing
+
+- Before starting a scheduled dishwasher cycle, EnergyManager checks the remaining quarter-hour allowance, connection limit and finish deadline again. This also applies when the car is idle.
+- Appliance recordings with fractional timestamps now keep their timing to the microsecond. The planner can use these profiles without you having to record the cycle again.
+
 ## 6.2.23 - Plan battery use after a refill
 
 - When the battery starts just below its automatic minimum, EnergyManager can now plan to use energy stored later in the day. For example, a battery starting at 19% with a 20% minimum can supply an evening appliance after solar charging. The plan keeps 20% in reserve. The recovery threshold and live peak protection stay the same.

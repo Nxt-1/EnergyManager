@@ -20,7 +20,7 @@ from . import washer
 from .washer_forecast import WasherRun, load_profile
 from .v6.request import quarter
 from .domain import instant, encode
-from .appliance_average import average_recordings
+from .appliance_average import US_PER_SECOND, average_recordings, microseconds
 from .appliance_migration import consolidate_captures
 from .bosch import BoschDishwasher, FIELDS
 from .store import StorageUnavailable
@@ -205,7 +205,7 @@ class ApplianceProfiles:
         if points is None:
             points = self.detail(row["id"])["points"]
         if sample:
-            seconds = sample[0] - instant(row["started_at"]).timestamp()
+            seconds = (microseconds(sample[0]) - microseconds(instant(row["started_at"]).timestamp())) / US_PER_SECOND
             points.append({"seconds": seconds, "power_w": sample[1], "error": sample[2]})
         delay = self._washer_delay(self._rows("status='saved'"), row["entity_id"])
         evidence = washer.detect(points, state, row.get("background_w", 0), delay, MAX_GAP_SECONDS)
@@ -582,7 +582,7 @@ class ApplianceProfiles:
                 self._save(recording, sample=sample)
                 return  # Bosch completion is feedback-driven, including quiet drying phases.
             if recording.get("source") == "washer":
-                elapsed = at.timestamp() - instant(recording["started_at"]).timestamp()
+                elapsed = (at - instant(recording["started_at"])).total_seconds()
                 state = recording.setdefault("washer_state", {})
                 if washer.observe(state, elapsed, power_w, recording["background_w"]):
                     self._complete_washer(recording, sample)
@@ -629,8 +629,9 @@ class ApplianceProfiles:
         recording = self.get(identity)
         identity = recording["id"]
         samples = self.store.recording_samples(identity)
-        origin = instant(recording["started_at"]).timestamp() if recording["started_at"] else 0
-        points = [{"seconds": at - origin, "power_w": power, "error": error} for at, power, error in samples]
+        origin = microseconds(instant(recording["started_at"]).timestamp()) if recording["started_at"] else 0
+        points = [{"seconds": (microseconds(at) - origin) / US_PER_SECOND, "power_w": power, "error": error}
+                  for at, power, error in samples]
         return {**recording, "points": points}
 
     def preview(self, identity: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -642,28 +643,31 @@ class ApplianceProfiles:
         start = number(body.get("start_seconds", 0), "Trim start seconds", 0, maximum)
         suggested_end = recording.get("suggested_end_seconds")
         end = number(body.get("end_seconds", suggested_end if suggested_end is not None else maximum), "Trim end seconds", 0, maximum)
-        if end <= start:
-            raise ValueError("Trim end must be after trim start")
         return self._summary(points, start, end)
 
     @staticmethod
     def _summary(points: list[dict[str, Any]], start: float, end: float) -> dict[str, Any]:
-        energy_ws, covered = 0.0, 0.0
+        first, last = microseconds(start), microseconds(end)
+        if last <= first:
+            raise ValueError("Trim end must be after trim start")
+        energy, covered = 0.0, 0
         peak: float | None = None
         for left, right in zip(points, points[1:]):
-            seconds = min(end, right["seconds"]) - max(start, left["seconds"])
-            if seconds <= 0:
+            left_us, right_us = microseconds(left["seconds"]), microseconds(right["seconds"])
+            overlap = min(last, right_us) - max(first, left_us)
+            if overlap <= 0:
                 continue
             if (left["power_w"] is not None and right["power_w"] is not None
-                    and right["seconds"] - left["seconds"] <= MAX_GAP_SECONDS):
-                energy_ws += seconds * left["power_w"]
-                covered += seconds
+                    and right_us - left_us <= MAX_GAP_SECONDS * US_PER_SECOND):
+                energy += overlap * left["power_w"]
+                covered += overlap
                 peak = max(peak or 0, left["power_w"])
-        duration = end - start
-        complete = abs(covered - duration) < 0.001
-        return {"start_seconds": start, "end_seconds": end, "duration_seconds": duration,
-                "covered_seconds": covered, "complete": complete, "energy_kwh": energy_ws / 3600000,
-                "average_w": energy_ws / covered if covered else None,
+        duration = last - first
+        complete = abs(covered - duration) < 1_000
+        return {"start_seconds": first / US_PER_SECOND, "end_seconds": last / US_PER_SECOND,
+                "duration_seconds": duration / US_PER_SECOND, "covered_seconds": covered / US_PER_SECOND,
+                "complete": complete, "energy_kwh": energy / (3_600_000 * US_PER_SECOND),
+                "average_w": energy / covered if covered else None,
                 "peak_w": peak}
 
     def _review_summary(self, recording: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:

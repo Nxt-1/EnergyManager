@@ -334,6 +334,38 @@ async def test_trimmed_cycles_are_aligned_to_each_selected_start_without_stretch
                                   {"seconds": 5.5, "power_w": 0}]
 
 
+@pytest.mark.parametrize("trim_us", [0, 123456])
+async def test_fractional_recording_survives_review_average_and_planning(profiles, trim_us):
+    from test_v6_replay import inputs
+    from energymanager.v6.request import Appliance, Request
+
+    identity = arm(profiles)
+    ingest(profiles, identity, 0, 0)
+    for offset, watts in [(0, 250), (5_000_001, 1700), (5_000_002, 900), (10_123_457, 0)]:
+        profiles.ingest(identity, AT + timedelta(microseconds=5_123_456 + offset), watts, None)
+    profiles.finish(identity)
+    trim = {"start_seconds": trim_us / 1_000_000, "end_seconds": 10.123457} if trim_us else {}
+    profiles.accept(identity, {"reviewed": True, "revision": profiles.settings["revision"], **trim})
+    average = await profiles.profile_detail("dishwasher", "eco")
+    points = tuple((p["seconds"], p["power_w"]) for p in average["points"])
+    duration = (10_123_457 - trim_us) / 1_000_000
+    args = inputs(AT)
+    job = Appliance("eco", AT, AT + timedelta(seconds=duration), average["summary"]["mean_duration_seconds"],
+                    points, 0.)
+    request = Request.capture(**dict(args, appliances=(job,)))
+    assert request.appliances[0].starts(AT, request.end, AT, ()) == (AT,)
+    assert points == ((0, 250), ((5_000_001 - trim_us) / 1_000_000, 1700),
+                      ((5_000_002 - trim_us) / 1_000_000, 900), (duration, 0))
+    expected = ((5_000_001 - trim_us) * 250 + 1700 + 5_123_455 * 900) / 3_600_000_000_000
+    for summary in (profiles.get(identity)["summary"], average["summary"]):
+        assert summary["duration_seconds"] == duration
+        assert summary["energy_kwh"] == pytest.approx(expected, abs=1e-15)
+    with pytest.raises(ValueError, match="executable clock"):
+        Appliance("bad", AT, job.deadline, duration, ((0., 250.), (5.0000001, 900.), (duration, 0.)), 0.).starts(
+            AT, request.end, AT, ()
+        )
+
+
 async def test_average_membership_is_explicit_deduplicated_durable_and_reversible(profiles):
     first = short_saved_cycle(profiles, 1000, 5)
     second = short_saved_cycle(profiles, 2000, 10)

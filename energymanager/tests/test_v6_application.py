@@ -516,22 +516,60 @@ async def test_05_17_18_concurrent_application(app):
     assert admit(s, plan, other, t, checked=True)[1]
 
 
+@pytest.mark.parametrize("with_grant", [False, True])
+def test_scheduled_start_checks_live_capacity_and_deadline_without_ev_load(app, with_grant):
+    q = app.now().replace(minute=0, second=0, microsecond=0)
+    at = q + timedelta(minutes=14)
+    end = q + timedelta(minutes=15)
+    task = dict(id="run", revision=1, planned_start=at, accounting_end=end, deadline=end,
+                mean_duration_seconds=60, idle_w=0.,
+                points=[dict(seconds=0, power_w=2000.), dict(seconds=60, power_w=0.)])
+    run = dict(task, phase="queued")
+    app.appliance_runs.saved["run"] = run
+    grant = dict(revision=app.revision, members=["appliance/run"], expiry=end, caps=[(q, .75)])
+    app.accepted = dict(
+        revision=app.revision, activation=dict(request_id="prior"), appliance=task,
+        intervals=[dict(start=at, end=end, dishwasher_kw=2., withdrawal_kwh=0.),
+                   dict(start=end, end=end + timedelta(minutes=15), dishwasher_kw=0., withdrawal_kwh=0.)],
+        flows=dict(import_kw=[2., 0.]), goals=[], grants=[grant] if with_grant else [],
+    )
+    app.ess_valid = app.conditional_valid = True
+    cap = .75 if with_grant else .625
+    app.observation = replace(app.observation, at=at, ev_power_kw=0., monthly_peak_kw=2.5,
+                              quarter_import_kwh=cap - .005)
+    assert app.applicable_grants(at) == app.accepted["grants"]
+    assert not app.start_permitted(run, at)  # 5 Wh left, 33 Wh needed.
+    app.observation = replace(app.observation, quarter_import_kwh=cap - .075)
+    assert app.start_permitted(run, at)
+    assert not app.start_permitted(dict(run, revision=2), at)
+    assert not app.start_permitted(run, at + timedelta(seconds=5))
+    task["asap"] = True
+    assert app.start_permitted(run, at + timedelta(seconds=5))
+    app.accepted["flows"]["import_kw"][0] = app.controller.c.grid_connection_kw + .01
+    app.observation = replace(app.observation, quarter_import_kwh=0.)
+    assert not app.start_permitted(run, at)
+
+
 def test_16_18_mixed_early_completion_removes_shared_permission(app):
-    t = app.now()
+    t = app.now().replace(minute=0, second=0, microsecond=0)
     expiry = t + timedelta(minutes=5)
     app.ev_valid = app.ess_valid = app.conditional_valid = True
     app.observation = replace(
-        app.observation, ev_kwh=30.0, connected=True, ev_state_known=True, ev_progress=None
+        app.observation, at=t, ev_kwh=30.0, connected=True, ev_state_known=True, ev_progress=None,
+        monthly_peak_kw=2.5, quarter_import_kwh=0., ev_power_kw=0.
     )
-    app.appliance_runs.saved["run"] = dict(id="run", revision=1, phase="queued")
+    app.appliance_runs.saved["run"] = dict(id="run", revision=1, phase="queued", planned_start=t)
+    end = t + timedelta(minutes=15)
     app.accepted = dict(
         format=6,
         revision=app.revision,
         activation=dict(request_id="prior"),
         goals=[dict(target_kwh=33.0, deadline=expiry)],
-        intervals=[dict(withdrawal_kwh=0)],
-        grants=[dict(revision=app.revision, members=["ev", "appliance/run"], expiry=expiry)],
-        appliance=dict(id="run", revision=1),
+        intervals=[dict(start=t, end=expiry, withdrawal_kwh=0), dict(start=expiry, end=end, withdrawal_kwh=0)],
+        flows=dict(import_kw=[9., 0.]),
+        grants=[dict(revision=app.revision, members=["ev", "appliance/run"], expiry=expiry, caps=[(t, 1.)])],
+        appliance=dict(id="run", revision=1, planned_start=t, accounting_end=expiry,
+                       deadline=expiry, mean_duration_seconds=300),
     )
     run = app.appliance_runs.run
     assert app.start_permitted(run, t)

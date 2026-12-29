@@ -84,6 +84,8 @@ The washer has no knowledge of the loads that may use the released capacity.
 
 ## Recording review and averaging
 
+Calculate sample and trim differences in integer microseconds. Publish seconds. Rebuild queued curves with submicrosecond edges on restart.
+
 Store raw samples, selected trim bounds, notes, quality, source/identity and contribution membership. Support one expanded graph/editor, linked graph handles and numeric start/end, cursor, zoom and pan. Include a manual dishwasher cycle after review. For automatic inclusion see [washer recording](#automatic-washer-recording) and [Bosch feedback and capture](#bosch-feedback-and-capture). Re-trim updates the same capture and keeps its inclusion state. Removing average membership retains raw evidence. Confirmed recording deletion removes that capture, samples, membership and aliases transactionally. Preserve manual drafts, revision conflicts and current state on failure.
 
 Average included contributors equally in real elapsed time. Preserve the full unwarped power curve and energy, including the tail to the longest contributor. Use the mean measured duration for estimated finish/deadline, with no added margin. A short cycle contributes nothing outside its measured duration. Do not stretch heating peaks or truncate the longer tail. Report contributors, duration, energy and available interval coverage. A selection signature includes IDs, saved trims/statistics and save times. Changed selection can cause a queued run to replan. Neither already accepted evidence nor the frozen curve of a running appliance changes.
@@ -113,6 +115,8 @@ Freeze the start choices independently of LP subdivisions. For queued work inclu
 Use the profile mean finish for the deadline and fit the entire recorded tail inside the horizon. Keep confirmed ASAP at the first eligible start. For a running cycle with a usable profile keep its actual start and remaining curve. Align the [physical audit](OPTIMIZATION_MODEL.md#continuous-balances-and-discrete-controls) with every resulting profile change. These opportunities leave the following live start guards intact.
 
 ## Guarded Bosch execution
+
+Before saving intent and after reading Bosch, recheck freshness, placement, connection and every affected quarter using measured import, outstanding EV load and valid grants, even with the EV idle. Allow up to 15 seconds of delay subject to the deadline or confirmed ASAP.
 
 An unconfirmed start that reaches attention, an ambiguous service failure or a confirmed interruption of a managed cycle triggers [independent household planning](PLANNING.md#appliance-fault-isolation). Retain the request for inspection. A later matching Finished report can close a previously observed cycle left in attention. A missing status alone creates no interruption fault.
 

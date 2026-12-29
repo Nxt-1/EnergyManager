@@ -107,6 +107,70 @@ async def test_scheduled_start_is_one_attempt_and_restart_waits_for_feedback(man
     assert restored.run["phase"]=="finished"
 
 
+async def test_restart_rebuilds_queued_curve_with_an_unrepresentable_edge(managed):
+    app = managed.app
+    await ready(managed)
+    run = managed.run
+    revision = run["revision"]
+    # A cached pre-fix curve can still have a floating-point timestamp difference.
+    run["profile"]["points"].insert(1, dict(seconds=5.000000953674316, power_w=200))
+    managed.persist()
+
+    app.appliance_runs = restored = ApplianceRuns(app)
+    await app.appliance_profiles.bosch.poll()
+    assert restored.run["revision"] == revision + 1
+    assert restored.run["profile"] == await restored.profile(ECO)
+    assert restored.run["phase"] == "queued" and not app.ha.calls
+
+
+@pytest.mark.parametrize("change", ["none", "at_limit", "spent", "stale", "late"])
+async def test_scheduled_start_rechecks_after_bosch_read(managed, change):
+    from energymanager.control import FastControl
+    from energymanager.service import Application
+
+    app = managed.app
+    at = app.now()
+    await ready(managed)
+    plan = accept(managed)
+    end = AT + timedelta(minutes=15)
+    plan["appliance"]["accounting_end"] = (at + timedelta(seconds=25)).isoformat()
+    plan.update(activation=dict(request_id="synthetic"), grants=[],
+                intervals=[dict(start=at, end=end, dishwasher_kw=.1)], flows=dict(import_kw=[.1]))
+    app.controller = FastControl(tiny().capabilities, app.policy)
+    app.actuator = app.live_ha = None
+    app.ess_valid = True
+    app.conditional_valid = False
+    app.pending_decision = {}
+    app.observation_times = lambda: (AT - timedelta(seconds=1), at)
+    app.applicable_grants = Application.applicable_grants.__get__(app)
+    app.start_permitted = Application.start_permitted.__get__(app)
+    app.observation = replace(app.observation, quarter_import_kwh=.01)
+    assert not app.start_permitted(managed.run, at)  # Positive total from the previous quarter.
+    app.observation = replace(app.observation, quarter_import_kwh=0.)
+    assert app.start_permitted(managed.run, at)
+    app.observation_times = lambda: (at, at)
+
+    def during_read():
+        if change == "spent":
+            app.observation = replace(app.observation, quarter_import_kwh=.625)
+        if change == "stale":
+            app.observation = replace(app.observation, at=at - timedelta(seconds=30))
+            app.now = lambda: at + timedelta(seconds=1)
+        if change == "at_limit":
+            app.now = lambda: at + timedelta(seconds=15)
+        if change == "late":
+            app.now = lambda: at + timedelta(seconds=16)
+
+    app.ha.on_read = during_read
+    await managed.execute()
+    if change in ("none", "at_limit"):
+        assert len(app.ha.calls) == 1 and managed.run["phase"] == "starting"
+    else:
+        assert not app.ha.calls and managed.run["phase"] == "queued"
+        assert managed.run["planned_start"] is None
+        assert "dishwasher_start_guard_changed" in app.requests
+
+
 @pytest.mark.parametrize("churn",[False,True])
 async def test_default_v6_bosch_start_reaches_the_fake_home_connect_service(managed,churn):
     manager = managed

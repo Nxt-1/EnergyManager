@@ -1909,6 +1909,11 @@ class Application:
         plan=self.accepted or {}
         if not plan.get("activation") or not self.ess_valid:
             return False
+        task = plan.get("appliance") or {}
+        if (not task.get("accounting_end") or not task.get("planned_start") or not run.get("planned_start")
+                or (run.get("id"), run.get("revision")) != (task.get("id"), task.get("revision"))
+                or instant(run["planned_start"]) != instant(task["planned_start"])):
+            return False
         if self.pending_decision.get("conflict"):
             if not self.current_choices(at) or not self.control_permissions(at)[1]:
                 return False
@@ -1922,23 +1927,17 @@ class Application:
             if pending.get("force") or state["force"] == 2:
                 amps = max(state["current_a"] or 0, state["issued_current_a"] or 0)
                 outstanding = max(outstanding, amps * state["phase"] * self.controller.c.voltage / 1000)
-        if not plan.get("grants") and not outstanding:
-            return True
-        grants = self.applicable_grants(at)
-        task = plan.get("appliance") or {}
-        if (run.get("id"), run.get("revision")) != (task.get("id"), task.get("revision")):
+        ha = self.live_ha
+        if ha and not ha.subscription.ready:
             return False
-        if not outstanding and len(grants) == len(plan.get("grants", ())):
-            return True
-        # A noninterruptible start must still fit after losing part of the envelope.
+        # A steady zero is usable across quarters. A positive total needs its actual meter time.
         observation = self.observation
-        samples = self.observation_times()
+        samples = self.observation_times() if observation.quarter_import_kwh else None
         if samples:
             observation = replace(observation, at=min(samples[0], observation.at))
-        ha = self.live_ha
-        return bool(task.get("accounting_end") and task.get("planned_start")
-                    and start_fits(plan, grants, at, observation, self.policy, self.controller.c.grid_connection_kw,
-                                   outstanding_ev_kw=outstanding, next_prefix_kwh=ha.next_quarter_import(at) if ha else 0.))
+        return start_fits(plan, self.applicable_grants(at), at, observation, self.policy,
+                          self.controller.c.grid_connection_kw, outstanding_ev_kw=outstanding,
+                          next_prefix_kwh=ha.next_quarter_import(at) if ha else 0.)
 
     def decision_scope(self, observed: Observation | None = None) -> str:
         o = observed or self.observation

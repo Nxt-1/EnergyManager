@@ -22,6 +22,9 @@ def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
     start = instant(task["planned_start"])
     if at < start:
         return False
+    if (task.get("deadline") and not task.get("asap")
+            and at + timedelta(seconds=task["mean_duration_seconds"]) > instant(task["deadline"])):
+        return False
     tail = instant(task["accounting_end"]) + (at - start)
     # A late send can move demand across source, grant or quarter edges.
     # Do not credit any hoped-for savings from the displaced earlier load.
@@ -30,8 +33,9 @@ def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
         if not task.get("points") or not task.get("deadline"):
             return False
         curve = CycleCurve(task["points"])
-        if not task.get("asap") and at + timedelta(seconds=task["mean_duration_seconds"]) > instant(task["deadline"]):
-            return False
+    # Follow the shifted profile once, even when the plan has thousands of short intervals.
+    edges = (at + timedelta(seconds=t) for t in curve.times) if curve else iter(())
+    edge = next(edges, None)
     zone = ZoneInfo(policy.timezone)
     q = at.replace(minute=at.minute // 15 * 15, second=0, microsecond=0)
     first = q
@@ -64,8 +68,10 @@ def start_fits(plan: dict[str, Any], grants: list[dict[str, Any]], at: datetime,
                                        for opening, value in g["caps"] if instant(opening) == q])
             extra = 0.
             if curve is not None:
-                until = min([until] + [edge for seconds in curve.times
-                                       if cursor < (edge := at + timedelta(seconds=seconds)) < until])
+                while edge is not None and edge <= cursor:
+                    edge = next(edges, None)
+                if edge is not None:
+                    until = min(until, edge)
                 extra = max(0., curve.mean_kw(at, cursor, until, task["idle_w"]) - row[0]["dishwasher_kw"])
             if cursor < response and outstanding_ev_kw > row[2]:
                 until = min(until, response)

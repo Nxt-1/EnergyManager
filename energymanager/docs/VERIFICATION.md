@@ -2,6 +2,12 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.24
+
+The [scheduled start tests](../tests/test_v6_application.py) leave 5 Wh for a 33 Wh load with the EV idle, both with and without a peak grant. They check a valid start, a missed deadline, explicit ASAP and the connection limit. The [fake Bosch tests](../tests/test_appliance_runs.py) change import, input freshness and elapsed time during the final read. They also restart a queued request with an old fractional curve.
+
+The [recording tests](../tests/test_appliance_profiles.py) save and average a cycle with changes at 5.000001 and 5.000002 seconds, with and without a 0.123456 second trim. They check both edges, integrated energy and planner acceptance. The planner still rejects a submicrosecond edge.
+
 ## 6.2.23
 
 The [reserve tests](../tests/test_v6_service.py) start a 10 kWh battery at 19% with a 20% automatic minimum and recovery inactive. At the test prices, no solar or insufficient surplus leaves it idle. A 1.7 kW surplus for 15 minutes stores 0.39525 kWh after losses. The planner uses 0.29525 kWh and keeps 2 kWh. With slower charging, an early high price cannot justify discharge below reserve. After two hours of sun the plan can serve a 3.1 kW household and appliance load on a 2.4 kW connection without a new peak grant. These fixtures use [independent replay](../src/energymanager/v6/replay.py).
