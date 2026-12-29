@@ -27,7 +27,7 @@ from . import __version__
 from .dashboard import dashboard_manifest
 from .graph_history import graph_history
 from .ev_faults import incident_report
-from .google_calendar import CalendarError
+from .google_calendar import CalendarError, SupersededCalendarRequest
 from .diagnostics import Diagnostics
 from .market_view import market_view, meter_evidence, save_tariff
 from .store import StorageUnavailable
@@ -173,9 +173,8 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         # These two exact endpoints are the only proxy-exposed exceptions. OAuth
         # validates one-time state; push validates its channel/resource/token tuple.
         if request.path == "/api/ev/calendar/push" and request.method == "POST":
-            sync = application.trips.sync
             try:
-                accepted = sync is not None and sync.webhook(dict(request.headers))
+                accepted = application.trips.webhook(dict(request.headers))
             except Exception as exc:
                 # Handler exceptions may contain provider data or request credentials.
                 logger.error("Calendar push failed (%s)", type(exc).__name__)
@@ -201,6 +200,12 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             return await handler(request)
         except (ValueError, TypeError, KeyError, StopIteration) as exc:
             return web.json_response({"error": str(exc)}, status=400)
+        except SupersededCalendarRequest:
+            return web.json_response({"error": "The selected calendar changed. Reopen it before editing."}, status=409)
+        except (aiohttp.ClientError, TimeoutError):
+            if not request.path.startswith(("/api/ev/calendar", "/api/ev/drives")):
+                raise
+            return web.json_response({"error": "Google Calendar is unavailable. Check changes before retrying."}, status=503)
         except (CalendarError, HAServiceError, StorageUnavailable) as exc:
             return web.json_response({"error": str(exc)}, status=503)
 
@@ -308,55 +313,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         owner = application.trips
         if request.method == "GET":
             start, end = instant(request.query["start"]), instant(request.query["end"])
-            owner.expand(start, end)
-            owner.wake.set()
-            context: list[dict[str, Any]] = []
-            sync = owner.sync
-            if sync and sync.state["connected"]:
-                generation = sync.generation
-                selected = owner.data["selected"]
-                referee_selected = owner.data.get("referee_selected", [])
-                labels = owner.data.get("calendar_labels", {})
-                bound = owner.trips.state["binding"]
-                relevant = {bound, *selected, *referee_selected} - {None}
-
-                def current_context() -> bool:
-                    return sync.current(generation) and owner.data["selected"] == selected
-
-                if not relevant <= labels.keys():
-                    try:
-                        calendars = await sync.client.calendars()
-                        if current_context() and owner.data.get("referee_selected", []) == referee_selected:
-                            owner.data["calendar_labels"] = {
-                                item["id"]: (item.get("summaryOverride") or "").strip() or item.get("summary")
-                                for item in calendars if item["id"] in relevant
-                            }
-                            owner.save()
-                    except (CalendarError, aiohttp.ClientError, TimeoutError):
-                        pass  # The calendar IDs still identify each display preference.
-                try:
-                    for calendar in selected:
-                        if calendar == owner.trips.state["binding"]:
-                            continue
-                        events = await sync.client.window(calendar, start.isoformat(), end.isoformat())
-                        if not current_context():
-                            context.clear()
-                            break
-                        context.extend({"id": calendar + ":" + item["id"], "calendar_id": calendar,
-                                        "title": item.get("summary", "Appointment"),
-                                        "start": item["start"].get("dateTime", item["start"].get("date")),
-                                        "end": item["end"].get("dateTime", item["end"].get("date")), "editable": False}
-                                       for item in events if item.get("status") != "cancelled")
-                    if current_context():
-                        owner.data["context"] = {"start": start.isoformat(), "end": end.isoformat(), "events": context}
-                        owner.save()
-                except (CalendarError, aiohttp.ClientError, TimeoutError):
-                    context.clear()
-                    if current_context():
-                        sync.status = "unavailable"
-                        cached = owner.data.get("context", {})
-                        context = cached.get("events", []) if isinstance(cached, dict) else []
-            return web.json_response({**owner.status(), "context": context}, headers={"Cache-Control": "no-store"})
+            return web.json_response(await owner.view(start, end), headers={"Cache-Control": "no-store"})
         data = await request.json()
         if not isinstance(data,dict):
             raise ValueError("Use a JSON object for calendar actions")
@@ -371,15 +328,18 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 raise ValueError("Calendar service is starting")
             return web.json_response({"url": owner.oauth.begin()})
         elif action == "calendars":
-            if not owner.sync:
+            if not owner.oauth:
                 raise ValueError("Calendar service is starting")
-            calendars = await owner.sync.client.calendars()
+            calendars = await owner.client.calendars()
             fields = ("id", "summary", "summaryOverride", "accessRole")
             return web.json_response({"calendars": [{key: item.get(key) for key in fields} for item in calendars]})
         elif action == "connect":
-            if not owner.sync:
+            if not owner.oauth:
                 raise ValueError("Calendar service is starting")
-            calendars = await owner.sync.client.calendars()
+            generation = owner.generation
+            calendars = await owner.client.calendars()
+            if generation != owner.generation:
+                raise SupersededCalendarRequest
             if not any(item["id"] == data["calendar"] and item["accessRole"] in ("owner", "writer") for item in calendars):
                 raise ValueError("Select a writable dedicated EV calendar")
             selected = data.get("selected", owner.data["selected"])
@@ -395,30 +355,23 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
                 for key in referee
             ):
                 raise ValueError("Choose referee calendars with access to event details, excluding the dedicated EV calendar")
-            calendar_data = {
-                **owner.data, "selected": selected, "referee_selected": sorted(set(referee)), "enabled": True,
-                "calendar_labels": {
-                    item["id"]: (item.get("summaryOverride") or "").strip() or item.get("summary")
-                    for item in calendars if item["id"] in {data["calendar"], *selected, *referee}
-                },
+            labels = {
+                item["id"]: (item.get("summaryOverride") or "").strip() or item.get("summary") or item["id"]
+                for item in calendars if item["id"] in {data["calendar"], *selected, *referee}
             }
-            if data["calendar"] != owner.trips.state["binding"] or selected != owner.data["selected"]:
-                calendar_data["context"] = []
-            owner.sync.connect(data["calendar"], application.now(), calendar_data=calendar_data)
-            owner.data = calendar_data
-            owner.referee_selection_changed()
+            await owner.connect(data["calendar"], selected, referee, labels)
         elif action == "disconnect":
-            if owner.sync:
-                owner.sync.disconnect()
-                owner.referee_selection_changed()
+            owner.disconnect()
         elif action == "sync":
             owner.force_routes = True
             owner.referee_selection_changed()
         elif action == "match":
-            owner.match_action(data["id"], data["operation"])
+            if data.get("calendar") != owner.calendar:
+                raise SupersededCalendarRequest
+            await owner.match_action(data["id"], data["operation"])
         elif action == "dismiss":
-            owner.trips.state["notices"][data["key"]]["dismissed"] = True
-            owner.trips.save()
+            owner.data["notices"][data["key"]]["dismissed"] = True
+            owner.save()
         else:
             raise ValueError("Unknown trip calendar action")
         return web.json_response(owner.status())
@@ -429,14 +382,11 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         if not isinstance(data,dict):
             raise ValueError("Use a JSON object for a drive")
         owner = application.trips
-        if request.method == "DELETE":
-            owner.delete(identity or "", data.get("scope", "occurrence"))
-            return web.json_response({"deleted": True})
-        if request.path.endswith("/reverse"):
-            result = owner.reverse(identity or "", bool(data.get("before")), bool(data.get("recurring")))
-        else:
-            result = owner.upsert(data, identity)
-        return web.json_response(result, status=201)
+        if data.get("calendar") != owner.calendar:
+            raise SupersededCalendarRequest
+        action = "delete" if request.method == "DELETE" else "reverse" if request.path.endswith("/reverse") else "save"
+        result = await owner.edit(action, data, identity or None)
+        return web.json_response(result, status=200 if action == "delete" else 201)
 
     async def places(request: web.Request) -> web.Response:
         data = await request.json()
@@ -552,16 +502,10 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
         data = await request.json()
         if not isinstance(data, dict):
             raise ValueError("Use a JSON object for a SoC goal")
-        if data.get("kind", "manual") != "manual" or any(
-            goal.id == data.get("id") and goal.kind == "trip" for goal in application.goals
-        ):
-            raise ValueError("Use the Drive editor for trips")
         return web.json_response(json_data(application.upsert_goal(data)), status=201)
 
     async def delete(request: web.Request) -> web.Response:
         identity = request.match_info["id"]
-        if any(goal.id == identity and goal.kind == "trip" for goal in application.goals):
-            raise ValueError("Use the Drive editor for trips")
         application.delete_goal(identity)
         return web.json_response({"deleted": True})
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from hashlib import sha256
 from typing import Any
 
 from .domain import instant
@@ -98,8 +99,11 @@ def google_event(drive: dict[str, Any], description: str = "") -> dict[str, Any]
         "em_trip": identity,
         "em_mode": drive["mode"],
         "em_timing": drive["timing"],
-        "em_revision": str(drive["revision"]),
+        "em_revision": str(drive.get("edit_revision", 1)),
     }
+    for field in ("origin_city", "destination_city", "source"):
+        if drive.get(field):
+            properties["em_" + field] = drive[field][:250]
     if drive.get("manual_km") is not None:
         properties["em_km"] = str(drive["manual_km"])
     description = "".join(
@@ -167,3 +171,45 @@ def drive_from_google(event: dict[str, Any], previous: dict[str, Any] | None = N
     if previous and previous.get("destination") != data["destination"]:
         data["destination_city"] = ""
     return validate_drive(data)
+
+
+def drive_id(calendar: str, event_id: str) -> str:
+    # Each Google instance has its own ID, even when it inherits the series' private fields.
+    if len(event_id) == 34 and event_id.startswith("em") and all(c in "0123456789abcdef" for c in event_id[2:]):
+        return event_id[2:]
+    return sha256(f"{calendar}:{event_id}".encode()).hexdigest()[:32]
+
+
+def read_drive(calendar: str, event: dict[str, Any], previous: dict[str, Any] | None = None) -> dict[str, Any]:
+    properties = event.get("extendedProperties", {}).get("private", {})
+    revision = event["etag"]
+    if not isinstance(revision, str) or not revision:
+        raise ValueError("Missing calendar revision")
+    if previous and previous["revision"] == revision:
+        return previous
+    edit = properties.get("em_revision")
+    drive = drive_from_google(event, previous if previous and previous.get("edit_revision") == edit else None)
+    drive.update(id=drive_id(calendar, event["id"]), event_id=event["id"], revision=revision)
+    if edit:
+        drive["edit_revision"] = edit
+    if series := event.get("recurringEventId"):
+        drive.update(series=series, original_start=instant(event["originalStartTime"]["dateTime"]).isoformat())
+    for field in ("origin_city", "destination_city", "source"):
+        value = properties.get("em_" + field)
+        if isinstance(value, str) and value:
+            drive[field] = value
+    if previous:
+        for field in ("origin", "destination"):
+            if previous.get(field) != drive.get(field):
+                drive.pop(field + "_city", None)
+    return drive
+
+
+def event_update(drive: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+    """Preserve unrelated notes and private fields. Clear removed EM fields on PATCH."""
+    body = google_event(drive, current.get("description", ""))
+    body["id"] = current["id"]
+    private = body["extendedProperties"]["private"]
+    for key, value in current.get("extendedProperties", {}).get("private", {}).items():
+        private.setdefault(key, None if key.startswith("em_") else value)
+    return body

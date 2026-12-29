@@ -1,4 +1,4 @@
-"""Public receiver and local editing boundaries against disposable fake endpoints."""
+"""Public receiver and Google editing boundaries against disposable fake endpoints."""
 
 from datetime import UTC, datetime, timedelta
 
@@ -23,7 +23,7 @@ async def test_context_never_becomes_ev_requirement_and_public_push_requires_tok
         async with TestClient(TestServer(create_web(app))) as client:
             owner = app.trips
             owner.oauth.data["webhook_uri"] = "https://synthetic.invalid/push"
-            owner.sync.client = GoogleCalendarClient(
+            owner.client = GoogleCalendarClient(
                 owner.session, "synthetic", str(provider.make_url("/calendar/v3"))
             )
             headers = {"X-EnergyManager": "1"}
@@ -60,8 +60,8 @@ async def test_context_never_becomes_ev_requirement_and_public_push_requires_tok
             assert not [goal for goal in app.goals if goal.kind == "trip"]
             response = await client.post("/api/ev/calendar/push")
             assert response.status == 403
-            await owner.sync.renew_channel("https://synthetic.invalid/push", app.now())
-            channel = owner.sync.state["channel"]
+            await owner.renew_channel("https://synthetic.invalid/push", app.now())
+            channel = owner.data["channel"]
             response = await client.post(
                 "/api/ev/calendar/push",
                 headers={
@@ -79,3 +79,9 @@ async def test_context_never_becomes_ev_requirement_and_public_push_requires_tok
             assert response.status == 403
             response = await client.post("/api/ev/drives",headers=headers,json=[])
             assert response.status == 400
+            credentials = {"X-Goog-Channel-Id": channel["id"], "X-Goog-Resource-Id": channel["resourceId"],
+                           "X-Goog-Channel-Token": channel["token"]}
+            wrong = {**credentials, "X-Goog-Channel-Token": "unknown"}
+            assert (await client.post("/api/ev/calendar/push", headers=wrong)).status == 403
+            assert (await client.post("/api/ev/calendar", headers=headers, json={"action": "disconnect"})).status == 200
+            assert (await client.post("/api/ev/calendar/push", headers=credentials)).status == 403

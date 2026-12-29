@@ -1,5 +1,6 @@
 """Synthetic drives/routes only; no installation data or provider requests."""
 
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
@@ -16,7 +17,9 @@ from energymanager.trip_places import TripPlaces
 from energymanager.routing import RouteLeg, RoutingUnavailable
 from energymanager.service import Application
 from pg_fixture import open_store
-from energymanager.trip_recurrence import google_rule, occurrences, parse_google_rule
+from energymanager.trip_recurrence import google_rule, parse_google_rule
+from energymanager.google_calendar import GoogleCalendarClient
+from tools.trip_calendar_preview import SyntheticProviders
 
 
 class SyntheticHome:
@@ -38,24 +41,36 @@ class SyntheticRoutes:
         return RouteLeg(40, self.duration)
 
 
+@asynccontextmanager
+async def connected_calendar(app, provider=None):
+    provider = provider or SyntheticProviders()
+    async with TestServer(provider.app()) as endpoint, aiohttp.ClientSession() as session:
+        owner = app.trips
+        owner.client = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3")))
+        await owner.connect("synthetic-ev", [], [], {})
+        yield provider
+
+
 @pytest.fixture
-def app(tmp_path):
+async def app(tmp_path):
     store = open_store(tmp_path / "synthetic")
     application = Application(store)
     application.now = lambda: datetime(2026, 11, 12, 9, tzinfo=UTC)
     application.ha = SyntheticHome()
     application.trips.router = SyntheticRoutes()
     application.goals = ()
-    yield application
-    store.close()
+    try:
+        async with connected_calendar(application):
+            yield application
+    finally:
+        store.close()
 
 
 def test_connected_projection_persists_only_new_return_timestamp(app, monkeypatch):
     from energymanager.trip_calendar import TripCalendar
 
     old = (app.now() - timedelta(hours=2)).isoformat()
-    app.trips.data.update(enabled=True, returned_through=old)
-    app.trips.save()
+    app.store.put("trip_returned_through", old)
     app.trips = TripCalendar(app)
     assert app.trips.returned_through == old
     writes = []
@@ -90,16 +105,17 @@ def drive(**changes):
 @pytest.mark.asyncio
 async def test_last_good_manual_distance_warning_and_use_calculated(app):
     owner = app.trips
-    first = owner.upsert(drive(manual_km=77))
+    first = await owner.edit("save", drive(manual_km=77))
     await owner.refresh_routes()
     assert app.goals[0].distance_km == 77
     last_good = app.goals[0]
     assert owner.data["resolved"][first["id"]]["warning"]
-    notices = len(owner.trips.state["notices"])
+    notices = len(owner.data["notices"])
     await owner.refresh_routes()
-    assert len(owner.trips.state["notices"]) == notices
+    assert len(owner.data["notices"]) == notices
     app.trips.router.fail = True
-    edited = owner.upsert(
+    edited = await owner.edit(
+        "save",
         {**first, "destination": "Broken address", "revision": first["revision"]}, first["id"]
     )
     await owner.refresh_routes()
@@ -107,7 +123,7 @@ async def test_last_good_manual_distance_warning_and_use_calculated(app):
     assert owner.data["resolved"][first["id"]]["error"]
     assert app.goals[0] == last_good
     app.trips.router.fail = False
-    owner.upsert({**edited, "manual_km": None}, first["id"])
+    await owner.edit("save", {**edited, "manual_km": None}, first["id"])
     await owner.refresh_routes()
     assert app.goals[0].distance_km == 40
 
@@ -115,24 +131,23 @@ async def test_last_good_manual_distance_warning_and_use_calculated(app):
 @pytest.mark.asyncio
 async def test_warning_strict_threshold_and_distance_only_has_no_route(app):
     app.trips.router.duration = 2400
-    first = app.trips.upsert(drive())
+    first = await app.trips.edit("save", drive())
     await app.trips.refresh_routes()
     assert not app.trips.data["resolved"][first["id"]]["warning"]  # Exactly ten minutes.
     app.trips.router.duration = 2401
-    app.trips.upsert(first, first["id"])
+    await app.trips.edit("save", first, first["id"])
     await app.trips.refresh_routes()
     assert app.trips.data["resolved"][first["id"]]["warning"]
     calls = len(app.trips.router.calls)
-    item = app.trips.upsert(drive(mode="distance_only", origin=None, destination=None, manual_km=30))
+    item = await app.trips.edit("save", drive(mode="distance_only", origin=None, destination=None, manual_km=30))
     await app.trips.refresh_routes()
     assert len(app.trips.router.calls) == calls
     assert app.trips.data["resolved"][item["id"]]["duration_seconds"] is None
 
 
 @pytest.mark.asyncio
-async def test_referee_changes_deletions_disappearance_and_legacy_replacement(app):
+async def test_referee_changes_deletions_and_disappearance_preserve_manual_goals(app):
     owner = app.trips
-    owner.enable()
     event = {
         "key": "synthetic-match",
         "start": "2026-11-15T12:00:00+00:00",
@@ -141,48 +156,42 @@ async def test_referee_changes_deletions_disappearance_and_legacy_replacement(ap
     }
     owner.sources("referee", [event], True)
     match = next(iter(owner.data["matches"].values()))
-    legacy = Goal(
-        "calendar-" + match["id"],
-        "Old referee",
-        datetime(2026, 11, 15, 12, tzinfo=UTC),
-        kind="trip",
-        distance_km=80,
-    )
     manual = Goal("unrelated-manual", "Keep me", datetime(2026, 11, 16, tzinfo=UTC))
-    app.goals = (legacy, manual)
+    app.goals = (manual,)
     app.trips.router.fail = True
     await owner.refresh_routes()
-    assert legacy in app.goals
+    assert app.goals == (manual,)
     app.trips.router.fail = False
     owner.force_routes = True
     await owner.refresh_routes()
     assert len([g for g in app.goals if g.kind == "trip"]) == 2
-    assert manual in app.goals and legacy not in app.goals
-    outward = owner.trips.state["trips"][owner.leg_id(match["id"], "out")]
-    back = owner.trips.state["trips"][owner.leg_id(match["id"], "back")]
+    assert manual in app.goals
+    outward = owner.drives[owner.leg_id(match["id"], "out")]
+    back = owner.drives[owner.leg_id(match["id"], "back")]
     assert outward["start"] == "2026-11-15T09:59:00+00:00"
     assert back["start"] == "2026-11-15T14:30:00+00:00"
-    owner.delete(outward["id"])
+    await owner.edit("delete", outward, outward["id"])
     await owner.refresh_routes()
-    assert owner.trips.state["trips"][outward["id"]]["deleted"]
+    assert outward["id"] not in owner.drives
     owner.sources("referee", [{**event, "location": "Other stadium"}], True)
     await owner.refresh_routes()
-    assert not owner.trips.state["trips"][outward["id"]]["deleted"]
-    assert any(n["kind"] == "match_changed" for n in owner.trips.state["notices"].values())
+    assert owner.drives[owner.leg_id(match["id"], "out")]["destination"] == "Other stadium"
+    assert any(n["kind"] == "match_changed" for n in owner.data["notices"].values())
     owner.sources("referee", [], False)
     assert not match["missing"]
     owner.sources("referee", [], True)
     current = owner.data["matches"][match["id"]]
     assert current["missing"] and len([g for g in app.goals if g.kind == "trip"]) == 2
-    owner.match_action(match["id"], "remove")
+    await owner.match_action(match["id"], "remove")
     assert not [g for g in app.goals if g.kind == "trip"]
 
 
 @pytest.mark.asyncio
 async def test_away_continuity_and_actual_home_return_survives_disconnect(app):
     owner = app.trips
-    first = owner.upsert(drive(destination="Away A"))
-    second = owner.upsert(
+    first = await owner.edit("save", drive(destination="Away A"))
+    second = await owner.edit(
+        "save",
         drive(
             origin="Away A",
             destination="Away B",
@@ -192,7 +201,8 @@ async def test_away_continuity_and_actual_home_return_survives_disconnect(app):
     )
     await owner.refresh_routes()
     assert all(g.return_at is None for g in app.goals)
-    third = owner.upsert(
+    third = await owner.edit(
+        "save",
         drive(
             origin="Away B",
             destination="Home",
@@ -216,7 +226,6 @@ async def test_away_continuity_and_actual_home_return_survives_disconnect(app):
 
 @pytest.mark.asyncio
 async def test_distant_match_routes_once_without_traffic(app):
-    app.trips.enable()
     app.trips.sources(
         "referee",
         [
@@ -236,23 +245,7 @@ async def test_distant_match_routes_once_without_traffic(app):
     assert len(app.trips.router.calls) == calls
 
 
-def test_recurrence_split_and_independent_reverse(app):
-    owner = app.trips
-    master = owner.upsert(drive(rule={"weeks": 1, "weekdays": [6], "until": None}))
-    children = [t for t in owner.trips.state["trips"].values() if t.get("series") == master["id"]]
-    assert children
-    first = children[0]
-    reverse = owner.reverse(first["id"], False, True)
-    assert reverse["id"] != master["id"]
-    assert reverse["template"]["origin"] == first["destination"]
-    owner.upsert(
-        {**first, "rule": master["rule"], "scope": "following", "destination": "New destination"}, first["id"]
-    )
-    assert owner.data["series"][master["id"]]["cutoff"] == first["occurrence"]
-    assert reverse["id"] in owner.data["series"]
-
-
-def test_wall_recurrence_dst_and_google_rule_roundtrip():
+def test_google_rule_roundtrip():
     master = {
         "id": "a" * 32,
         "start": "2026-10-18T07:00:00+00:00",
@@ -261,8 +254,6 @@ def test_wall_recurrence_dst_and_google_rule_roundtrip():
         "rule": {"weeks": 1, "weekdays": [6], "until": None},
         "template": {},
     }
-    items = occurrences(master, datetime(2026, 10, 18, tzinfo=UTC), datetime(2026, 11, 2, tzinfo=UTC))
-    assert [item["start"][11:16] for item in items] == ["07:00", "08:00", "08:00"]
     assert parse_google_rule(google_rule(master), "Europe/Brussels") == master["rule"]
     assert parse_google_rule(["RRULE:FREQ=WEEKLY;WKST=SU"], "Europe/Brussels", master["start"])[
         "weekdays"
@@ -273,7 +264,8 @@ def test_wall_recurrence_dst_and_google_rule_roundtrip():
 async def test_arrive_by_near_now_and_source_snapshots_do_not_self_wake(app):
     owner = app.trips
     owner.router.duration = 300
-    item = owner.upsert(
+    item = await owner.edit(
+        "save",
         drive(timing="arrive", start="2026-11-12T08:30:00+00:00", end="2026-11-12T09:30:00+00:00")
     )
     await owner.refresh_routes()
@@ -287,12 +279,12 @@ async def test_arrive_by_near_now_and_source_snapshots_do_not_self_wake(app):
 
 @pytest.mark.asyncio
 async def test_same_endpoint_manual_distance_and_snapshot_withdrawals_count_once(app):
-    app.trips.upsert(drive(origin="Home", destination="Home", manual_km=77))
+    await app.trips.edit("save", drive(origin="Home", destination="Home", manual_km=77))
     await app.trips.refresh_routes()
     snapshot = app.build_snapshot()
     assert sum(interval.withdrawal_kwh for interval in snapshot.intervals) == pytest.approx(77 * 0.18)
     with pytest.raises(ValueError, match="Enter departure and return times"):
-        app.trips.upsert(drive(origin="Home", destination="Home", manual_km=77, timing="depart"))
+        await app.trips.edit("save", drive(origin="Home", destination="Home", manual_km=77, timing="depart"))
 
 
 KICKOFF = datetime(2026, 11, 15, 12, tzinfo=UTC)
@@ -327,7 +319,6 @@ async def test_live_home_coordinates_avoid_http_for_both_referee_drives(app):
         stream.update(stream.epoch, {"a": {"zone.home": {
             "s": "0", "a": {"latitude": 50.5, "longitude": 3.5}}}}, app.now())
         stream.ready = True
-        owner.enable()
         owner.sources("referee", [fixture()], True)
         await owner.refresh_routes()
         assert len(reads) == 1
@@ -357,7 +348,6 @@ async def test_invalid_live_home_coordinates_never_reach_the_router(app):
 
 async def test_independent_match_diagnostics_and_fixed_backoff(app, caplog):
     owner = app.trips
-    owner.enable()
     owner.sources("referee", [fixture(), fixture("two", "Other"), fixture("three", "")], True)
 
     async def leg(origin, destination, *args, **kwargs):
@@ -373,12 +363,12 @@ async def test_independent_match_diagnostics_and_fixed_backoff(app, caplog):
     assert first["failure"] == dict(leg="outbound", stage="routes", code="access_denied", http_status=403)
     assert second["failure"] == dict(leg="return", stage="routes", code="quota", http_status=429)
     assert third["failure"]["code"] == "destination" and third["failure"]["stage"] == "venue"
-    assert not app.goals and not owner.trips.pending()
+    assert not app.goals and not owner.drives
     for match in (first, second, third):
         assert match.pop("event")["title"]
         assert not match["projected_legs"] and match["last_attempt"] == app.now().isoformat()
         assert match["retry_at"] == (app.now() + timedelta(minutes=5)).isoformat()
-        evidence = str(match) + caplog.text + str(owner.trips.state["notices"])
+        evidence = str(match) + caplog.text + str(owner.data["notices"])
         assert all(secret not in evidence for secret in ("SECRET", "PRIVATE-STREET", "synthetic.invalid"))
 
     now = app.now()
@@ -389,7 +379,7 @@ async def test_independent_match_diagnostics_and_fixed_backoff(app, caplog):
         now = datetime.fromisoformat(owner.status()["matches"][0]["retry_at"])
         await owner.refresh_routes()
         assert owner.status()["matches"][0]["retry_at"] == (now + timedelta(minutes=minutes)).isoformat()
-    owner.match_action(first["id"], "regenerate")
+    await owner.match_action(first["id"], "regenerate")
     assert owner.status()["matches"][0]["queued"]
     owner.router = SyntheticRoutes()
     await owner.refresh_routes()
@@ -433,7 +423,7 @@ async def test_coordinates_key_timing_and_legacy_match(app):
     assert "failure" not in legacy and "last_attempt" not in legacy
     home = app.ha
     app.ha = None
-    owner.match_action(match["id"], "regenerate")
+    await owner.match_action(match["id"], "regenerate")
     await owner.refresh_routes()
     assert owner.status()["matches"][0]["failure"]["stage"] == "home"
 
@@ -467,7 +457,7 @@ async def test_coordinates_key_timing_and_legacy_match(app):
     await owner.refresh_routes()
     failure = owner.status()["matches"][0]["failure"]
     assert failure["stage"] == "timing" and failure["code"] == "past_departure"
-    assert not owner.trips.pending()
+    assert not owner.drives
 
 
 @pytest.mark.parametrize("status,expected", [
@@ -476,7 +466,6 @@ async def test_coordinates_key_timing_and_legacy_match(app):
 ])
 async def test_optional_places_and_atomic_return_failure(app, status, expected, caplog):
     owner = app.trips
-    owner.enable()
     owner.sources("referee", [fixture()], True)
     calls = []
     fail_return = True
@@ -501,8 +490,8 @@ async def test_optional_places_and_atomic_return_failure(app, status, expected, 
         owner.places = lambda: TripPlaces(session, "SECRET", str(endpoint.make_url("/")).rstrip("/"))
         await owner.refresh_routes()
         match, = owner.status()["matches"]
-        assert match["failure"]["leg"] == "return" and not owner.trips.pending() and not app.goals
-        assert not owner.data["resolved"] and not owner.trips.state["trips"]
+        assert match["failure"]["leg"] == "return" and not owner.drives and not app.goals
+        assert not owner.data["resolved"]
         fail_return = False
         calls.clear()
         owner.force_routes = True
@@ -513,12 +502,10 @@ async def test_optional_places_and_atomic_return_failure(app, status, expected, 
         assert match["place_warning"] == dict(
             leg="outbound", stage="places", code=expected, http_status=status if status != 200 else None
         )
-        assert "SECRET" not in str(match) + str(owner.trips.state["notices"]) + caplog.text
-        assert len(app.goals) == len(owner.trips.pending()) == 2
-        assert any(t["title"] == "Drive to PRIVATE-STREET" for t in owner.trips.pending())
-        for trip in owner.trips.pending():
-            owner.trips.acknowledge(trip["id"], trip["revision"])
-        before = deepcopy((owner.trips.state, owner.data["resolved"], app.goals))
+        assert "SECRET" not in str(match) + str(owner.data["notices"]) + caplog.text
+        assert len(app.goals) == len(owner.drives.values()) == 2
+        assert any(t["title"] == "Drive to PRIVATE-STREET" for t in owner.drives.values())
+        before = deepcopy((owner.drives, owner.data["resolved"], app.goals))
         fail_return = True
         owner.sources("referee", [fixture(location="New venue")], True)
         owner.force_routes = True
@@ -526,17 +513,16 @@ async def test_optional_places_and_atomic_return_failure(app, status, expected, 
         match, = owner.status()["matches"]
         assert match["failure"]["leg"] == "return" and "place_warning" not in match
         assert match["projected_legs"] == ["outbound", "return"]
-        assert before == (owner.trips.state, owner.data["resolved"], app.goals)
-        assert not owner.trips.pending()
+        assert before == (owner.drives, owner.data["resolved"], app.goals)
         fail_return = False
-        owner.match_action(match["id"], "regenerate")
+        await owner.match_action(match["id"], "regenerate")
         await owner.refresh_routes()
         assert owner.status()["matches"][0]["place_warning"]["code"] == expected
         recovered = True
         owner.force_routes = True
         await owner.refresh_routes()
         assert "place_warning" not in owner.status()["matches"][0]
-        assert any(t["title"] == "Drive to City" for t in owner.trips.pending())
+        assert any(t["title"] == "Drive to City" for t in owner.drives.values())
 
 
 @pytest.mark.parametrize("seconds", [0, 1])
@@ -548,12 +534,12 @@ async def test_expiry_rejects_regeneration_and_clears_queued_work(app, seconds):
     match, = owner.status()["matches"]
     cutoff = KICKOFF + timedelta(hours=3)
     app.now = lambda: cutoff - timedelta(microseconds=1)
-    owner.match_action(match["id"], "regenerate")
+    await owner.match_action(match["id"], "regenerate")
     assert owner.status()["matches"][0]["queued"]
     app.now = lambda: cutoff + timedelta(seconds=seconds)
     await owner.refresh_routes()
     with pytest.raises(ValueError, match="three hours"):
-        owner.match_action(match["id"], "regenerate")
+        await owner.match_action(match["id"], "regenerate")
     stored = app.store.get("trip_calendar_v1", {})["matches"][match["id"]]
     assert not stored["regenerate"] and "retry_at" not in stored and stored["failure"] == match["failure"]
     assert owner.status()["matches"][0]["expired"] and len(owner.router.calls) == 1
@@ -584,6 +570,6 @@ async def test_stale_match_attempt_is_discarded(app, change, fails):
     await owner.refresh_routes()
     match, = owner.status()["matches"]
     assert not {"error", "failure", "retry_at"}.intersection(match)
-    assert not owner.trips.pending() and not owner.data["resolved"]
+    assert not owner.drives and not owner.data["resolved"]
     if change == "expired":
         assert match["expired"] and not match["queued"] and not match["regenerate"]

@@ -653,12 +653,13 @@ and webhook token headers. Saving settings or passing fake-provider tests does n
 real account, billing, certificate, proxy or webhook reachability. See the
 [calendar integration prerequisites](specifications/EV.md#trip-calendar-and-synchronization).
 
-For an authorized referee cutover, open **Load calendars** and mark **Referee calendar**
-on the subscribed source calendars. **Show appointments** controls visibility independently.
-Keep the existing writable calendar selected, then use **Sync**. Check matched drives
-and any pending disappearance confirmations on the EV page. The Settings editor accepts
-the former subscription configuration and removes it when saving, with the old file
-retained in the normal configuration backup.
+For authorized setup, open **Load calendars** and choose a dedicated writable EV
+calendar. Mark each referee source with **Referee calendar**. **Include appointments**
+controls visibility independently. Use **Sync** to verify the selected calendar and
+check **Issues** for incomplete drives or missing matches. Switching calendars
+copies nothing. Disconnecting removes calendar requirements immediately. Check
+Google before repeating an unconfirmed edit. For an incomplete pair, use
+**Regenerate drives** to check existing events and complete it.
 
 
 ## Documentation validation

@@ -189,5 +189,6 @@ def record_delivery(app: Application, key: str, body: dict[str, Any], phone: boo
         fault.current["notification"] = "delivered" if phone else "phone not configured"
         fault.save()
     elif scope == "drive":
-        app.trips.trips.state["notices"][identity]["delivered"] = True
-        app.trips.trips.save()
+        if notice := app.trips.data["notices"].get(identity):
+            notice["delivered"] = True
+            app.trips.save()

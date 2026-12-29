@@ -1,22 +1,20 @@
-"""Google source reconciliation and cutover against local synthetic data."""
+"""Google source reconciliation and paired writes against local synthetic data."""
 
 import asyncio
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
-from hashlib import sha256
+from datetime import UTC, datetime
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
-from energymanager.domain import Goal, instant
+from energymanager.domain import instant
 from energymanager.google_calendar import GoogleCalendarClient
 from energymanager.service import Application
 from pg_fixture import open_store
-from energymanager.trip_sync import TripSync
 from energymanager.web import create_web
-from test_trip_calendar import SyntheticRoutes
+from test_trip_calendar import SyntheticRoutes, connected_calendar
 from tools.trip_calendar_preview import SyntheticProviders
 
 
@@ -62,19 +60,20 @@ class RefereeProvider(SyntheticProviders):
             return web.json_response({"items": items})
         if self.failure == calendar:
             if "pageToken" in request.query:
-                return web.json_response({"items": []})  # A partial response omits the final sync token.
+                return web.Response(status=503)  # Only the first page succeeded.
             return web.json_response({"items": [], "nextPageToken": "synthetic-more"})
         if self.failure == "delay":
             self.arrived.set()
             await self.release.wait()
         if self.failure == "outage":
             return web.Response(status=503)
-        return web.json_response({"items": self.sources[calendar], "nextSyncToken": "synthetic-source"})
+        return web.json_response({"items": self.sources[calendar]})
 
 
 def application(store):
     app = Application(store)
     app.now = lambda: NOW
+    app.goals = ()
     router = SyntheticRoutes()
     app.trips.leg = lambda origin, destination, at, traffic: router.leg(origin, destination, at, traffic_aware=traffic)
     app.request_plan = lambda *a, **k: {"requested": False}
@@ -87,15 +86,12 @@ async def wait_for(predicate):
             await asyncio.sleep(.01)
 
 
-def sync_client(owner, session, endpoint):
-    return TripSync(owner.trips, GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3"))))
-
-
 class ReminderProvider(RefereeProvider):
     def __init__(self):
         super().__init__()
         self.writes = []
         self.interrupt = None
+        self.fail_leg = "out"
 
     async def calendar(self, request):
         if request.method not in ("POST", "PATCH"):
@@ -103,7 +99,8 @@ class ReminderProvider(RefereeProvider):
         assert request.match_info["calendar"] in ("synthetic-ev", "replacement-ev")
         body = await request.json()
         self.writes.append((request.method, body))
-        interrupt = self.interrupt if "reminders" in body else None
+        leg = "back" if body.get("location") == "Home" else "out"
+        interrupt = self.interrupt if leg == self.fail_leg else None
         if interrupt:
             self.interrupt = None
             if interrupt == "before":
@@ -112,91 +109,106 @@ class ReminderProvider(RefereeProvider):
         return web.Response(status=503) if interrupt else result
 
 
-@pytest.mark.parametrize("interrupt", [None, "before", "after"])
-async def test_outbound_popup_survives_delayed_export_and_respects_google_edits(tmp_path, interrupt):
-    fake = ReminderProvider()
-    path = tmp_path / "synthetic-reminders"
-    seed = {"key": "fixture", "start": "2026-10-24T12:00:00Z", "location": "SYNTHETIC arena", "title": "Cup"}
-    with closing(open_store(path)) as store:
-        owner = application(store).trips
-        owner.enable()
-        owner.sources("referee", [seed], True)
-        await owner.refresh_routes()
-        match, = owner.data["matches"]
-        outward = owner.leg_id(match, "out")
-        # A manual drive with matching endpoints and timing must remain independent.
-        manual = owner.upsert(owner.trips.state["trips"][outward])
-        owner.sources("referee", [{**seed, "start": "2026-10-24T13:00:00Z"}], True)
-        await owner.refresh_routes()
 
-    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(open_store(path)) as store:
-            owner = application(store).trips
-            sync = sync_client(owner, session, endpoint)
-            sync.connect("synthetic-ev", NOW)
+SEED = {"key": "fixture", "start": "2026-10-24T12:00:00Z", "location": "SYNTHETIC arena", "title": "Cup"}
+
+
+@pytest.mark.parametrize("interrupt", [None, "before", "after"])
+async def test_outbound_popup_is_insert_only_even_after_lost_reply(tmp_path, interrupt):
+    fake = ReminderProvider()
+    with closing(open_store(tmp_path / "synthetic-reminders")) as store:
+        app = application(store)
+        owner = app.trips
+        async with connected_calendar(app, fake):
             fake.interrupt = interrupt
-            await sync.reconcile()
+            owner.sources("referee", [SEED], True)
+            await owner.refresh_routes()
+            match, = owner.data["matches"]
             if interrupt:
-                assert outward in owner.trips.state["pending"]
-                await sync.reconcile()
+                assert owner.status()["matches"][0]["incomplete"] == "out"
+                await owner.match_action(match, "regenerate")
+                await owner.refresh_routes()
+            outward = owner.leg_id(match, "out")
+            manual = await owner.edit("save", owner.drives[outward])
             key = "em" + outward
-            assert set(fake.events) == {key, "em" + owner.leg_id(match, "back"), "em" + manual["id"]}
+            assert set(fake.events) == {key, "em" + owner.leg_id(match, "back"), manual["event_id"]}
             popup = {"useDefault": False, "overrides": [{"method": "popup", "minutes": 15}]}
             assert fake.events[key]["reminders"] == popup
-            assert instant(fake.events[key]["start"]["dateTime"]) == instant("2026-10-24T10:59:00Z")
             assert sum(method == "POST" for method, _ in fake.writes) == 3 + (interrupt == "before")
-            assert not owner.trips.pending()
-
-            owner.sources("referee", [seed], True)
+            owner.sources("referee", [{**SEED, "start": "2026-10-24T13:00:00Z"}], True)
             await owner.refresh_routes()
-            await sync.reconcile()
-            assert instant(fake.events[key]["start"]["dateTime"]) == instant("2026-10-24T09:59:00Z")
+            assert instant(fake.events[key]["start"]["dateTime"]) == instant("2026-10-24T10:59:00Z")
             assert fake.events[key]["reminders"] == popup
             for overrides in ([{"method": "popup", "minutes": 30}], []):
                 custom = {"useDefault": False, "overrides": overrides}
                 fake.events[key] = fake.stamp({**fake.events[key], "reminders": custom})
-                await sync.reconcile()
-                owner.match_action(match, "regenerate")
+                await owner.refresh()
+                await owner.match_action(match, "regenerate")
                 await owner.refresh_routes()
-                await sync.reconcile()
                 assert fake.events[key]["reminders"] == custom
-                assert not owner.trips.pending()
             assert len(fake.events) == 3
-            assert sum(method == "PATCH" and body["id"] == key for method, body in fake.writes) == 3
             for method, body in fake.writes:
                 if method == "POST" and body["id"] == key:
                     assert body["reminders"] == popup
                 else:
                     assert "reminders" not in body
 
-            # A calendar transfer inserts provider events for already published drives.
-            fake.events = {}
-            sync.connect("replacement-ev", NOW)
-            await sync.reconcile()
-            assert key in fake.events and "reminders" not in fake.events[key]
 
-
-async def test_existing_outbound_has_no_popup_even_on_first_export(tmp_path):
+@pytest.mark.parametrize("interrupt", ["before", "after"])
+async def test_partial_pair_keeps_only_confirmed_leg_and_regenerates_once_across_restart(tmp_path, interrupt):
     fake = ReminderProvider()
-    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(open_store(tmp_path / "synthetic-legacy")) as store:
-            owner = application(store).trips
-            owner.enable()
-            seed = {"key": "legacy", "start": "2026-10-24T12:00:00Z", "location": "Arena", "title": "Cup"}
-            owner.sources("referee", [seed], True)
-            match, = owner.data["matches"]
-            outward = owner.leg_id(match, "out")
-            owner.trips.edit({
-                "source": match, "title": "Drive to Arena", "mode": "routed", "timing": "arrive",
-                "origin": "Home", "destination": "Arena", "start": "2026-10-24T10:00:00Z",
-                "end": "2026-10-24T11:00:00Z",
-            }, NOW, identity=outward, actor="automatic", source_change=True)
+    fake.fail_leg = "back"
+    fake.interrupt = interrupt
+    path = tmp_path / "synthetic-pair"
+    with closing(open_store(path)) as store:
+        app = application(store)
+        owner = app.trips
+        async with connected_calendar(app, fake):
+            owner.sources("referee", [SEED], True)
             await owner.refresh_routes()
-            sync = sync_client(owner, session, endpoint)
-            sync.connect("synthetic-ev", NOW)
-            await sync.reconcile()
-            assert "em" + outward in fake.events
-            assert all("reminders" not in body for _, body in fake.writes)
+            match, = owner.status()["matches"]
+            assert match["incomplete"] == "back" and match["projected_legs"] == ["outbound"]
+            assert len(app.goals) == 1 and app.goals[0].return_at is None
+            first, = owner.drives.values()
+            assert first["event_id"] in fake.events
+            owner.sources("referee", [SEED], True)
+            await owner.refresh_routes()
+            assert len(fake.writes) == 2  # No automatic retry of an uncertain insert.
+    with closing(open_store(path)) as store:
+        app = application(store)
+        owner = app.trips
+        async with connected_calendar(app, fake):
+            # An already confirmed outbound must not block recovery of a still-future return.
+            if interrupt == "before":
+                app.now = lambda: instant("2026-10-24T11:30:00Z")
+            await owner.match_action(match["id"], "regenerate")
+            await owner.refresh_routes()
+            current, = owner.status()["matches"]
+            assert "incomplete" not in current and current["projected_legs"] == ["outbound", "return"]
+            assert all(goal.return_at is not None for goal in app.goals)
+            assert len(fake.events) == 2 and fake.events[first["event_id"]]["etag"] == first["revision"]
+            assert sum(method == "POST" for method, _ in fake.writes) == 2 + (interrupt == "before")
+
+
+async def test_switch_does_not_copy_or_regenerate_existing_referee_drives(tmp_path):
+    with closing(open_store(tmp_path / "synthetic-switch")) as store:
+        app = application(store)
+        owner = app.trips
+        async with connected_calendar(app) as fake:
+            owner.sources("referee", [SEED], True)
+            await owner.refresh_routes()
+            assert len(fake.events) == 2
+            fake.events = {}
+            fake.calls.clear()
+            await owner.connect("replacement-ev", [], [], {})
+            owner.sources("referee", [SEED], True)
+            await owner.refresh_routes()
+            assert not app.goals and not fake.events
+            owner.disconnect()
+            await owner.connect("replacement-ev", [], [], {})
+            owner.sources("referee", [SEED], True)
+            await owner.refresh_routes()
+            assert [method for method, _ in fake.calls] == ["GET", "GET"]
 
 
 @pytest.mark.asyncio
@@ -236,8 +248,8 @@ async def test_background_and_explicit_referee_sync_keep_last_complete_sources(t
                     assert await action(action="connect", calendar="synthetic-ev", referee_selected=[invalid]) == 400
                 assert await action(action="connect", calendar="synthetic-ev", selected=["context"],
                                     referee_selected=["b-referee", "a-referee"]) == 200
-                # No EV page request. The ordinary background loop reads and exports the drives.
-                await wait_for(lambda: len(fake.events) == 6)
+                # No EV page request. The ordinary background loop creates the drives in Google.
+                await wait_for(lambda: len(fake.events) == 6 and len(owner.drives) == 4)
                 current = (await (await client.get("/api/state")).json())["trip_calendar"]
                 assert current["referee_selected"] == ["a-referee", "b-referee"]
                 assert current["selected"] == ["context"]
@@ -252,7 +264,7 @@ async def test_background_and_explicit_referee_sync_keep_last_complete_sources(t
                 assert match["event"]["location"] == "SYNTHETIC arena"
                 assert match["event"]["source_label"] == "Personal a-referee"
                 out, back = (owner.leg_id(match["id"], leg) for leg in ("out", "back"))
-                by_id = owner.trips.state["trips"]
+                by_id = owner.drives
                 assert by_id[out]["end"] == "2026-10-24T20:15:00+00:00"
                 assert by_id[back]["start"] == "2026-10-24T23:45:00+00:00"
 
@@ -263,14 +275,15 @@ async def test_background_and_explicit_referee_sync_keep_last_complete_sources(t
                 fake.failure = "b-referee"
                 assert await action(action="sync") == 200
                 await wait_for(lambda: owner.referee_sync == "unavailable")
-                assert owner.trips.state["trips"][out]["revision"] == old
+                assert owner.drives[out]["revision"] == old
                 assert not owner.data["matches"][match["id"]]["missing"]
 
                 fake.failure = None
                 assert await action(action="sync") == 200
-                await wait_for(lambda: owner.trips.state["trips"][out]["revision"] > old)
-                assert owner.trips.state["trips"][out]["destination"] == "SYNTHETIC changed"
-                assert owner.trips.state["trips"][back]["start"] == "2026-10-25T02:45:00+00:00"
+                await wait_for(lambda: owner.drives[out]["revision"] != old and
+                               owner.drives[back]["start"] == "2026-10-25T02:45:00+00:00")
+                assert owner.drives[out]["destination"] == "SYNTHETIC changed"
+                assert owner.drives[back]["start"] == "2026-10-25T02:45:00+00:00"
 
                 fake.sources["a-referee"] = [open_series]
                 fake.sources["b-referee"] = []
@@ -281,16 +294,16 @@ async def test_background_and_explicit_referee_sync_keep_last_complete_sources(t
                 fake.failure = None
                 assert await action(action="sync") == 200
                 await wait_for(lambda: owner.data["matches"][match["id"]]["missing"])
-                assert not owner.trips.state["trips"][out]["deleted"]
-                assert await action(action="match", id=match["id"], operation="remove") == 200
-                assert owner.trips.state["trips"][out]["deleted"] and owner.trips.state["trips"][back]["deleted"]
+                assert out in owner.drives
+                assert await action(action="match", calendar="synthetic-ev", id=match["id"], operation="remove") == 200
+                assert out not in owner.drives and back not in owner.drives
 
                 assert await action(action="disconnect") == 200
                 drive = await client.post("/api/ev/drives", headers=HEADERS, json={
-                    "mode": "distance_only", "timing": "fixed", "manual_km": 14,
+                    "calendar": "", "mode": "distance_only", "timing": "fixed", "manual_km": 14,
                     "start": "2026-10-24T11:00:00Z", "end": "2026-10-24T12:00:00Z",
                 })
-                assert drive.status == 201
+                assert drive.status == 400
                 goal = await client.post("/api/goals", headers=HEADERS, json={
                     "title": "SYNTHETIC independent goal", "target_soc_percent": 65, "deadline": "2026-10-24T08:00:00Z",
                 })
@@ -302,98 +315,14 @@ async def test_background_and_explicit_referee_sync_keep_last_complete_sources(t
 
 
 @pytest.mark.asyncio
-async def test_cutover_adopts_legacy_ids_mappings_and_pending_manual_edit_after_restart(tmp_path):
-    fake = RefereeProvider()
-    seed = {
-        "uid": "legacy-series", "recurrence_id": "20261024T221500",
-        "start": "2026-10-24T21:15:00+00:00", "location": "SYNTHETIC arena", "title": "Original feed",
-    }
-    seed["key"] = sha256(f"{seed['uid']}\n{seed['recurrence_id']}".encode()).hexdigest()[:32]
-    legacy_ids = ["calendar-" + sha256(f"{feed}:{seed['key']}".encode()).hexdigest()[:32] for feed in ("one", "two")]
-    seed["legacy_ids"] = legacy_ids
-    path = tmp_path / "upgrade"
-    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        with closing(open_store(path)) as store:
-            app = application(store)
-            app.goals = ()
-            owner = app.trips
-            owner.enable()
-            owner.sources("referee", [seed], True)
-            await owner.refresh_routes()
-            match, = owner.data["matches"].values()
-            trip_ids = {owner.leg_id(match["id"], leg) for leg in ("out", "back")}
-            owner.sync = sync_client(owner, session, endpoint)
-            owner.sync.connect("synthetic-ev", NOW)
-            await owner.sync.reconcile()
-            previous_provider_ids = set(fake.events)
-            assert len(previous_provider_ids) == 2
-
-            outward_id = owner.leg_id(match["id"], "out")
-            out = owner.trips.state["trips"][outward_id]
-            edit = owner.upsert({**out, "manual_km": 56, "timing": "fixed"}, outward_id)
-            historical = owner.trips.edit({
-                "title": "SYNTHETIC past drive", "mode": "distance_only", "timing": "fixed", "manual_km": 9,
-                "origin": "Home", "destination": "Home",
-                "start": "2026-10-19T11:00:00Z", "end": "2026-10-19T12:00:00Z",
-            }, NOW)
-            owner.trips.acknowledge(historical["id"], historical["revision"])
-            app.goals += (
-                Goal("synthetic-soc", "SYNTHETIC unrelated goal", NOW + timedelta(hours=4)),
-                *(Goal(identity, "SYNTHETIC legacy projection", NOW + timedelta(hours=36), kind="trip", distance_km=50)
-                  for identity in legacy_ids),
-            )
-            store.put("goals", app.goals)
-            store.put("calendar_cache", {feed: {"events": [seed]} for feed in ("one", "two")})
-            owner.data["referee_selected"] = ["a-referee"]
-            owner.save()
-
-        fake.sources["a-referee"] = [
-            event("google_master", "2026-10-24T22:15:00+02:00", uid=seed["uid"], recurrence=["RRULE:FREQ=WEEKLY;COUNT=1"]),
-            event("google_instance", "2026-10-24T23:15:00+02:00", uid=seed["uid"], recurringEventId="google_master",
-                  originalStartTime={"dateTime": "2026-10-24T22:15:00+02:00", "timeZone": "Europe/Brussels"}),
-        ]
-        fake.instances_by_id["google_master"] = []
-        for attempt in range(2):
-            with closing(open_store(path)) as store:
-                app = application(store)
-                owner = app.trips
-                owner.sync = sync_client(owner, session, endpoint)
-                assert owner.data["referee_selected"] == ["a-referee"]
-                if attempt == 0:
-                    assert outward_id in owner.trips.state["pending"]
-                    assert set(legacy_ids) <= {goal.id for goal in app.goals}
-                    fake.failure = "outage"
-                    await owner.reconcile_referees()
-                    assert owner.referee_sync == "unavailable"
-                    assert trip_ids <= owner.trips.state["trips"].keys()
-                    fake.failure = None
-
-                await owner.reconcile_referees()
-                assert owner.referee_sync == "synchronized"
-                assert list(owner.data["matches"]) == [match["id"]]
-                assert not owner.data["matches"][match["id"]]["regenerate"]
-                await owner.refresh_routes()
-                await owner.sync.reconcile()
-                assert set(fake.events) == previous_provider_ids
-                assert owner.trips.state["trips"][outward_id]["revision"] == edit["revision"]
-                assert owner.trips.state["trips"][outward_id]["manual_km"] == 56
-                assert owner.trips.state["trips"][historical["id"]] == historical
-                assert {goal.id for goal in app.goals} == {"synthetic-soc", *("drive-" + key for key in trip_ids)}
-                assert not owner.trips.pending()
-        creations = [path for method, path in fake.calls if method == "POST" and path.endswith("/events")]
-        assert len(creations) == 2
-
-
-@pytest.mark.asyncio
 async def test_superseded_source_selection_cannot_confirm_disappearance(tmp_path):
     fake = RefereeProvider()
     fake.sources["a-referee"] = [event("original", "2026-10-26T14:00:00Z")]
     async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
         with closing(open_store(tmp_path / "superseded")) as store:
             owner = application(store).trips
-            owner.sync = sync_client(owner, session, endpoint)
-            owner.sync.connect("synthetic-ev", NOW)
-            owner.data["referee_selected"] = ["a-referee"]
+            owner.client = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3")))
+            await owner.connect("synthetic-ev", [], ["a-referee"], {})
             await owner.reconcile_referees()
             match, = owner.data["matches"].values()
             far = event("moved", "2027-04-04T20:15:00Z", uid="rolling", recurringEventId="open",

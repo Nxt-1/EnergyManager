@@ -309,7 +309,7 @@ export class EVSchedulePage {
     </section>`).join('');
     // The trip calendar replaces the week view, but it doesn't own timed SoC goals.
     const extraGoals = schedule.goals.filter(goal => goal.kind === 'manual' &&
-      (state.trip_calendar?.enabled || Date.parse(goal.deadline) >= schedule.end))
+      (state.trip_calendar?.calendar || Date.parse(goal.deadline) >= schedule.end))
       .sort((a, b) => Date.parse(a.deadline) - Date.parse(b.deadline));
     const timedGoals = extraGoals.map(goal => `<div class="card-heading">
       <button class="ev-agenda-title" data-ev-goal="${esc(goal.id)}">${esc(goal.title)}</button>
@@ -330,7 +330,7 @@ export class EVSchedulePage {
     if (calendarScroll.length) requestAnimationFrame(() => calendarScroll.forEach(({element,top,left}) => {
       element.scrollTop=top; element.scrollLeft=left;
     }));
-    this.root.querySelector('.ev-layout').hidden = !!state.trip_calendar?.enabled;
+    this.root.querySelector('.ev-layout').hidden = !!state.trip_calendar?.calendar;
     if (focusAttribute)[...this.root.querySelectorAll(`[${focusAttribute}]`)]
       .filter(button => button.getAttribute(focusAttribute) === focusValue)[focusIndex]?.focus({
         preventScroll: true

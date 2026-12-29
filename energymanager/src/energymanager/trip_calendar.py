@@ -1,33 +1,34 @@
-"""Local-drive application owner, route projection, referee generation and sync lifecycle."""
+"""Google-confirmed drives, referee generation and charging requirements."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterable
-from copy import deepcopy
+import hmac
+import secrets
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 import aiohttp
 
 from .calendar_oauth import AuthorizedCalendar, CalendarOAuth
 from .domain import Goal, instant
-from .google_calendar import CalendarError, SupersededCalendarRequest, calendar_request_guard
-from .referee_calendar import DETAIL_ROLES, SOURCE_WINDOW, legacy_occurrences, referee_events
+from .google_calendar import CalendarError, GoogleCalendarClient, SupersededCalendarRequest, calendar_request_guard
+from .referee_calendar import DETAIL_ROLES, SOURCE_WINDOW, referee_events
 from .routing import GoogleRoutesClient, Location, RouteLeg, RoutingUnavailable, home_coordinates
-from .trip_events import validate_drive
+from .trip_editor import default_title, edit_drive
+from .trip_events import drive_id, event_update, google_event, read_drive
 from .trip_places import TripPlaces
-from .trip_recurrence import google_rule, occurrences, weekly_rule
-from .trip_store import TripStore
-from .trip_sync import TripSync
+from .trip_recurrence import parse_google_rule
 
 if TYPE_CHECKING:
     from .service import Application
 
 
+CALENDAR_ERRORS = (CalendarError, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, OverflowError)
 MATCH_LIFETIME = timedelta(hours=3)
 ROUTE_ERRORS = (RoutingUnavailable, ValueError, aiohttp.ClientError, TimeoutError, OverflowError)
 
@@ -55,26 +56,56 @@ def route_issue(exc: Exception, leg: str, stage: str) -> dict[str, Any]:
 class TripCalendar:
     def __init__(self, app: Application) -> None:
         self.app = app
-        self.trips = TripStore(app.store)
-        self.data = app.store.get(
-            "trip_calendar_v1",
-            {"enabled": False, "series": {}, "matches": {}, "resolved": {}, "context": [], "selected": []},
-        )
+        self.data: dict[str, Any] = app.store.get("trip_calendar_v1", {})
         self.returned_through = app.store.get("trip_returned_through", self.data.get("returned_through"))
+        # Keep the existing calendar selection and match history, never import an editable trip or queued edit.
+        if "calendar" not in self.data:
+            old_sync = app.store.get("ev_calendar_sync_v1", {})
+            old_trips = app.store.get("ev_trips_v1", {})
+            binding = old_trips.get("binding") if old_sync.get("connected") else None
+            existing = bool(self.data or old_sync or old_trips)
+            self.data = {key: self.data[key] for key in ("selected", "referee_selected", "calendar_labels", "matches")
+                         if key in self.data}
+            self.data.update(calendar=binding or "", drives={}, resolved={}, blocked={})
+            self.reset_binding(self.data)
+            if existing:
+                app.store.put_states({"trip_calendar_v1": self.data, "ev_calendar_sync_v1": {}, "ev_trips_v1": {},
+                                      "trip_returned_through": self.returned_through})
+        self.data.setdefault("selected", [])
+        self.data.setdefault("matches", {})
         self.session: aiohttp.ClientSession | None = None
         self.oauth: CalendarOAuth | None = None
-        self.sync: TripSync | None = None
+        self.client: GoogleCalendarClient
         self.task: asyncio.Task[None] | None = None
         self.wake = asyncio.Event()
         self.lock = asyncio.Lock()
         self.router: GoogleRoutesClient | None = None
         self.last_sync: datetime | None = None
+        self.sync_status = "synchronizing" if self.calendar else "disconnected"
+        self.generation = 0
         self.force_routes = False
         self._maps_key = ""
         self.maps_revision = 0
         self.last_referee_sync: datetime | None = None
         self.referee_sync = "inactive"
         self.referee_generation = 0
+
+    @property
+    def calendar(self) -> str:
+        return str(self.data["calendar"])
+
+    @property
+    def drives(self) -> dict[str, dict[str, Any]]:
+        return self.data["drives"]
+
+    @property
+    def covered(self) -> bool:
+        return bool(self.calendar and self.data.get("until")
+                    and instant(self.data["from"]) <= self.app.now() < instant(self.data["until"]))
+
+    @property
+    def editable(self) -> bool:
+        return self.covered and self.sync_status in ("synchronized", "push_unavailable_reconciling")
 
     @property
     def maps_key(self) -> str:
@@ -92,9 +123,7 @@ class TripCalendar:
     def start(self) -> None:
         self.session = aiohttp.ClientSession()
         self.oauth = CalendarOAuth(self.app.store, self.session)
-        self.sync = TripSync(self.trips, AuthorizedCalendar(self.oauth))
-        # One wakeup source handles both verified push notices and local mutations.
-        self.sync.wake = self.wake
+        self.client = AuthorizedCalendar(self.oauth)
         self.task = asyncio.create_task(self.loop())
         self.wake.set()
 
@@ -105,234 +134,216 @@ class TripCalendar:
         if self.session:
             await self.session.close()
 
-    def enable(self) -> None:
-        self.data["enabled"] = True
-        self.save()
-        self.wake.set()
+    @contextmanager
+    def bound(self) -> Iterator[None]:
+        generation = self.generation
+        guard = calendar_request_guard.set(lambda: self.generation == generation and bool(self.calendar))
+        try:
+            yield
+        finally:
+            calendar_request_guard.reset(guard)
 
-    def upsert(self, data: dict[str, Any], identity: str | None = None) -> dict[str, Any]:
-        original = self.trips.state["trips"].get(identity) if identity else None
-        if identity and original is None:
-            raise ValueError("Unknown drive")
-        expected = data.get("revision")
-        if original and expected != original["revision"]:
-            raise ValueError("This drive changed; reopen it before saving")
-        mutable = {
-            "mode",
-            "origin",
-            "destination",
-            "origin_city",
-            "destination_city",
-            "timing",
-            "start",
-            "end",
-            "manual_km",
-            "rule",
-            "scope",
-            "revision",
-        }
-        data = {**(original or {}), **{key: value for key, value in data.items() if key in mutable}}
-        data["title"] = (
-            f"Drive · {data.get('manual_km')} km"
-            if data.get("mode") == "distance_only"
-            else "Drive to " + (data.get("destination_city") or data.get("destination") or "destination")
-        )
-        validate_drive(data)
-        if data["mode"] == "routed" and data["origin"] == data["destination"] and data["timing"] != "fixed":
-            raise ValueError("This trip starts and ends at the same place. Enter departure and return times.")
-        if data.get("rule") and (not original or data.get("scope") == "following"):
-            rule = weekly_rule(data["rule"])
-            series_id = data.get("series") or uuid4().hex
-            trial = {
-                "id": series_id,
-                "start": data["start"],
-                "end": data["end"],
-                "timezone": self.app.policy.timezone,
-                "rule": rule,
-                "template": {},
-            }
-            candidates = occurrences(
-                trial, instant(data["start"]), instant(data["start"]) + timedelta(weeks=rule["weeks"] + 1)
-            )
-            if not candidates:
-                raise ValueError("No recurrence occurs before the selected end date")
-            data.update(start=candidates[0]["start"], end=candidates[0]["end"])
-            if original and data.get("scope") == "following":
-                if instant(original["start"]) <= self.app.now():
-                    raise ValueError("Select a future occurrence; past drives remain unchanged")
-                master = self.data["series"][original["series"]]
-                master["cutoff"] = original["occurrence"]
-                self.publish_master(master)
-                for key, trip in list(self.trips.state["trips"].items()):
-                    if (
-                        trip.get("series") == original["series"]
-                        and trip["occurrence"] >= original["occurrence"]
-                        and instant(trip["start"]) > self.app.now()
-                    ):
-                        self.trips.delete(key, self.app.now())
-                        self.trips.acknowledge(key, self.trips.state["trips"][key]["revision"])
-                series_id = uuid4().hex
-            master = {
-                "id": series_id,
-                "start": data["start"],
-                "end": data["end"],
-                "timezone": self.app.policy.timezone,
-                "rule": rule,
-                "template": {
-                    key: value
-                    for key, value in data.items()
-                    if key not in ("id", "series", "occurrence", "rule", "scope", "revision")
-                },
-            }
-            validate_drive(data)
-            self.data["series"][series_id] = master
-            self.publish_master(master)
-            self.save()
-            self.expand(self.app.now(), self.app.now() + timedelta(days=7))
-            self.enable()
-            return master
-        data.pop("rule", None)
-        data.pop("scope", None)
-        if original and original.get("series"):
-            data["exception"] = True
-        result = self.trips.edit(data, self.app.now(), identity=identity)
-        self.enable()
-        return result
+    def unavailable(self, error: BaseException) -> None:
+        auth = isinstance(error, CalendarError) and error.status in (401, 403)
+        if auth and self.sync_status != "reauthorization_required":
+            self.notice("calendar", self.data.get("last_read", "initial"), "reauthorization")
+        self.sync_status = "reauthorization_required" if auth else "unavailable"
 
-    def delete(self, identity: str, scope: str = "occurrence") -> None:
-        original = self.trips.state["trips"][identity]
-        if scope == "following" and original.get("series"):
-            if instant(original["start"]) <= self.app.now():
-                raise ValueError("Select a future occurrence; past drives remain unchanged")
-            self.data["series"][original["series"]]["cutoff"] = original["occurrence"]
-            self.publish_master(self.data["series"][original["series"]])
-            for key, trip in list(self.trips.state["trips"].items()):
-                if (
-                    trip.get("series") == original["series"]
-                    and trip["occurrence"] >= original["occurrence"]
-                    and instant(trip["start"]) > self.app.now()
-                ):
-                    self.trips.delete(key, self.app.now())
-                    self.trips.acknowledge(key, self.trips.state["trips"][key]["revision"])
-        else:
-            self.trips.delete(identity, self.app.now())
-        self.save()
+    def snapshot(self, calendar: str, events: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+        drives: dict[str, Any] = {}
+        blocked: dict[str, Any] = {}
+        for event in events:
+            if event.get("status") == "cancelled":
+                continue
+            key = drive_id(calendar, event["id"])
+            previous = self.drives.get(key) if calendar == self.calendar else None
+            try:
+                drives[key] = read_drive(calendar, event, previous)
+            except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
+                blocked[key] = {"title": str(event.get("summary") or "Google drive")[:300]}
+                if previous:
+                    drives[key] = previous  # Invalid edit of a present event retains the last valid route.
+        return drives, blocked
+
+    async def read_window(self, calendar: str, now: datetime) -> dict[str, Any]:
+        # Preserve a still-away journey across refreshes until actual or projected return.
+        start = min((
+            goal.deadline for goal in self.app.goals
+            if calendar == self.calendar and goal.id.startswith("drive-")
+            and goal.deadline < now and (goal.return_at is None or goal.return_at > now)
+        ), default=now)
+        end = now + timedelta(days=7)
+        events = await self.client.window(calendar, start.isoformat(), end.isoformat())
+        drives, blocked = self.snapshot(calendar, events)
+        resolved = self.data["resolved"] if calendar == self.calendar else {}
+        return {"drives": drives, "blocked": blocked, "last_read": now.isoformat(),
+                "until": end.isoformat(), "from": start.isoformat(),
+                "resolved": {key: resolved[key] for key in drives if key in resolved}}
+
+    def install(self, data: dict[str, Any]) -> None:
+        self.app.store.put("trip_calendar_v1", data)
+        self.data = data
+        self.sync_status = "synchronized" if self.calendar else "disconnected"
+        self.last_sync = self.app.now()
+        for key in data["blocked"]:
+            self.notice(key, "google", "invalid_endpoints")
         self.project()
-        self.wake.set()
 
-    def reverse(self, identity: str, before: bool, recurring: bool) -> dict[str, Any]:
-        original = self.trips.state["trips"][identity]
-        duration = instant(original["end"]) - instant(original["start"])
-        start = instant(original["start"]) - duration if before else instant(original["end"])
-        data = {
-            key: value
-            for key, value in original.items()
-            if key not in ("id", "revision", "series", "occurrence", "source", "deleted", "source_change")
+    async def connect(self, calendar: str, selected: list[str], referee: list[str], labels: dict[str, str]) -> None:
+        generation = self.generation
+        window = await self.read_window(calendar, self.app.now())
+        if self.generation != generation:
+            raise SupersededCalendarRequest
+        data = {**self.data, **window, "calendar": calendar, "selected": selected,
+                "referee_selected": sorted(set(referee)), "calendar_labels": labels}
+        if calendar != self.calendar:
+            self.reset_binding(data)
+        self.install(data)
+        self.generation += 1
+        self.referee_selection_changed()
+
+    def reset_binding(self, data: dict[str, Any]) -> None:
+        data["notices"] = {}
+        if channel := data.pop("channel", None):
+            data["retired_channels"] = {**data.get("retired_channels", {}), channel["id"]: channel}
+        # A new calendar never inherits a pending generation, event ID or removal from the old destination.
+        data["matches"] = {
+            key: {**{field: match[field] for field in ("id", "source", "event", "fingerprint", "removed", "missing")
+                     if field in match}, "regenerate": False, "changed": False}
+            for key, match in data.get("matches", {}).items()
         }
-        data.update(
-            origin=original.get("destination"),
-            destination=original.get("origin"),
-            destination_city=original.get("origin_city", ""),
-            start=start.isoformat(),
-            end=(start + duration).isoformat(),
-            timing="fixed",
-        )
-        if recurring and original.get("series"):
-            data["rule"] = deepcopy(self.data["series"][original["series"]]["rule"])
-            zone = ZoneInfo(self.app.policy.timezone)
-            shift = (start.astimezone(zone).date() - instant(original["start"]).astimezone(zone).date()).days
-            data["rule"]["weekdays"] = [(day + shift) % 7 for day in data["rule"]["weekdays"]]
-            if shift % 7:
-                data["rule"]["week_start"] = (data["rule"].get("week_start", 0) + shift) % 7
-            if data["rule"].get("until"):
-                data["rule"]["until"] = (
-                    datetime.fromisoformat(data["rule"]["until"]).date() + timedelta(days=shift)
-                ).isoformat()
-        return self.upsert(data)
 
-    def expand(self, start: datetime, end: datetime) -> None:
-        if end - start > timedelta(days=370) or end <= start:
-            raise ValueError("Request at most one year of calendar occurrences")
-        for master in self.data["series"].values():
-            for item in occurrences(master, start, end):
-                if item["id"] not in self.trips.state["trips"]:
-                    self.trips.edit(item, self.app.now(), identity=item["id"], actor="automatic")
-                    # Native RRULE represents untouched occurrences remotely. Only
-                    # actual edits and route-derived exceptions need an instance write.
-                    self.trips.acknowledge(item["id"], self.trips.state["trips"][item["id"]]["revision"])
+    def disconnect(self) -> None:
+        data = {**self.data, "calendar": "", "drives": {}, "resolved": {}, "blocked": {}}
+        self.reset_binding(data)
+        for key in ("last_read", "from", "until"):
+            data.pop(key, None)
+        self.install(data)
+        self.generation += 1
+        self.referee_sync = "inactive"
+        self.referee_selection_changed()
 
-    def publish_master(self, master: dict[str, Any]) -> None:
-        if (
-            master.get("cutoff")
-            and master["cutoff"]
-            <= instant(master["start"]).astimezone(ZoneInfo(master["timezone"])).date().isoformat()
-        ):
-            self.trips.delete(master["id"], self.app.now())
-            master["master_revision"] = self.trips.state["trips"][master["id"]]["revision"]
-            return
-        trip = self.trips.edit(
-            {
-                **master["template"],
-                "series_master": True,
-                "rule": master["rule"],
-                "timezone": master["timezone"],
-                "recurrence": google_rule(master),
-                "start": master["start"],
-                "end": master["end"],
-            },
-            self.app.now(),
-            identity=master["id"],
-        )
-        master["master_revision"] = trip["revision"]
+    async def refresh(self) -> bool:
+        if not self.calendar:
+            return False
+        self.last_sync = self.app.now()
+        generation = self.generation
+        try:
+            with self.bound():
+                window = await self.read_window(self.calendar, self.last_sync)
+        except SupersededCalendarRequest:
+            return False
+        except CALENDAR_ERRORS as exc:
+            if generation == self.generation:
+                self.unavailable(exc)
+            return False
+        if generation != self.generation:
+            return False
+        self.install({**self.data, **window})
+        return True
 
-    def adopt_series(self) -> None:
-        for key, trip in list(self.trips.state["trips"].items()):
-            if not trip.get("series_master"):
-                continue
-            old = self.data["series"].get(key)
-            if old and old.get("master_revision") == trip["revision"]:
-                continue
-            if trip["deleted"]:
-                if old:
-                    old["cutoff"] = self.app.now().astimezone(ZoneInfo(old["timezone"])).date().isoformat()
-                    old["master_revision"] = trip["revision"]
-                for identity, child in list(self.trips.state["trips"].items()):
-                    if child.get("series") == key and instant(child["start"]) > self.app.now():
-                        self.trips.delete(identity, self.app.now())
-                continue
-            master = {
-                "id": key,
-                "start": trip["start"],
-                "end": trip["end"],
-                "rule": trip["rule"],
-                "timezone": trip["timezone"],
-                "master_revision": trip["revision"],
-                "template": {
-                    name: value
-                    for name, value in trip.items()
-                    if name not in ("id", "revision", "series_master", "recurrence", "rule", "timezone")
-                },
-            }
-            self.data["series"][key] = master
-            for identity, child in list(self.trips.state["trips"].items()):
-                if child.get("series") != key or instant(child["start"]) <= self.app.now():
-                    continue
-                if child.get("exception") and instant(child["edited_at"]) > instant(trip["edited_at"]):
-                    continue
-                day = datetime.fromisoformat(child["occurrence"]).replace(tzinfo=ZoneInfo(master["timezone"]))
-                expected = occurrences(master, day, day + timedelta(days=1))
-                if not expected:
-                    self.trips.delete(identity, self.app.now())
-                elif not child["deleted"]:
-                    self.trips.edit(expected[0], instant(trip["edited_at"]), identity=identity)
-                self.trips.acknowledge(identity, self.trips.state["trips"][identity]["revision"])
-            # Historical occurrences retain their recorded wall date and contents.
-            for child in occurrences(master, self.app.now(), self.app.now() + timedelta(days=7)):
-                previous = self.trips.state["trips"].get(child["id"])
-                if previous is None:
-                    self.trips.edit(child, self.app.now(), identity=child["id"], actor="automatic")
-                    self.trips.acknowledge(child["id"], self.trips.state["trips"][child["id"]]["revision"])
-            self.save()
+
+    async def view(self, start: datetime, end: datetime) -> dict[str, Any]:
+        """Additional dates are display only. Viewing another week cannot change charging requirements."""
+        if start >= end or end - start > timedelta(days=370):
+            raise ValueError("Request at most one year of calendar events")
+        series: dict[str, Any] = {}
+        context: list[dict[str, Any]] = []
+        extra: dict[str, Any] = {}
+        blocked: dict[str, Any] = {}
+        generation = self.generation
+        calendar = self.calendar
+        if self.editable:
+            try:
+                with self.bound():
+                    if start < instant(self.data["from"]) or end > instant(self.data["until"]):
+                        events = await self.client.window(calendar, start.isoformat(), end.isoformat())
+                        extra, blocked = self.snapshot(calendar, events)
+                        for key in self.drives:
+                            extra.pop(key, None)
+                    for drive in (*self.drives.values(), *extra.values()):
+                        identity = drive.get("series")
+                        if not identity or identity in series:
+                            continue
+                        series[identity] = {}
+                        master = await self.client.get(calendar, identity)
+                        try:
+                            zone = master["start"].get("timeZone", self.app.policy.timezone)
+                            rule = parse_google_rule(master["recurrence"], zone, master["start"]["dateTime"])
+                            series[identity] = {"rule": rule, "revision": master["etag"]}
+                        except (KeyError, ValueError, TypeError):
+                            continue  # Non-weekly series can still be displayed and edited per occurrence.
+            except CALENDAR_ERRORS as exc:
+                if generation == self.generation:
+                    self.unavailable(exc)
+            try:
+                with self.bound():
+                    for source in self.data["selected"]:
+                        if source == calendar:
+                            continue
+                        events = await self.client.window(source, start.isoformat(), end.isoformat())
+                        context.extend({"id": source + ":" + item["id"], "calendar_id": source,
+                                        "title": item.get("summary", "Appointment"),
+                                        "start": item["start"].get("dateTime", item["start"].get("date")),
+                                        "end": item["end"].get("dateTime", item["end"].get("date")), "editable": False}
+                                       for item in events if item.get("status") != "cancelled")
+            except CALENDAR_ERRORS:
+                context.clear()
+        if self.generation != generation:
+            raise SupersededCalendarRequest
+        return {**self.status(), "context": context, "series": series, "extra": list(extra.values()),
+                "blocked_imports": {**blocked, **self.data["blocked"]}}
+
+    def forget(self, identity: str) -> None:
+        self.drives.pop(identity, None)
+        self.data["blocked"].pop(identity, None)
+        self.data["resolved"].pop(identity, None)
+
+    def withdraw_series(self, master: str, cutoff: datetime) -> None:
+        for key, trip in list(self.drives.items()):
+            if trip.get("series") == master and instant(trip["original_start"]) >= cutoff:
+                self.forget(key)
+
+    def confirm(self, event: dict[str, Any]) -> dict[str, Any]:
+        """Accept only a confirmed Google response, and never extend the last read's coverage."""
+        if event.get("status") == "cancelled":
+            raise ValueError("Google did not confirm the drive")
+        drive = read_drive(self.calendar, event)
+        key = drive["id"]
+        if (instant(drive["start"]) < instant(self.data["until"])
+                and instant(drive["end"]) > instant(self.data["from"])):
+            self.drives[key] = drive
+            self.data["blocked"].pop(key, None)
+        else:
+            self.forget(key)
+        return drive
+
+    async def edit(self, action: str, data: dict[str, Any], identity: str | None = None) -> dict[str, Any]:
+        generation = self.generation
+        async with self.lock:
+            if generation != self.generation or data.get("calendar", self.calendar) != self.calendar:
+                raise ValueError("The calendar changed. Reopen the drive.")
+            if not self.editable:
+                raise ValueError("Connect and refresh Google Calendar before editing drives.")
+            with self.bound():
+                try:
+                    result = await edit_drive(self, action, data, identity)
+                except (CalendarError, aiohttp.ClientError, TimeoutError) as exc:
+                    if generation != self.generation:
+                        raise SupersededCalendarRequest from None
+                    if isinstance(exc, CalendarError) and exc.status in (404, 409, 410, 412):
+                        self.wake.set()
+                        raise ValueError("This drive changed. Refresh Google Calendar before editing.") from None
+                    self.unavailable(exc)
+                    raise ValueError("Change unconfirmed. Check Google Calendar before trying again.") from None
+                finally:
+                    if generation == self.generation:
+                        self.save()
+                        self.project()
+                if data.get("rule") or data.get("scope") == "following" or data.get("recurring"):
+                    await self.refresh()
+                await self.refresh_routes(submitted=result.get("id"))
+                return self.drives.get(result.get("id", ""), result)
 
     def referee_selection_changed(self) -> None:
         self.referee_generation += 1
@@ -340,21 +351,20 @@ class TripCalendar:
         self.wake.set()
 
     async def reconcile_referees(self) -> None:
-        if not self.sync or not self.sync.state["connected"] or not self.data.get("referee_selected"):
+        if not self.editable or not self.data.get("referee_selected"):
             self.referee_sync = "inactive"
             return
-        sync = self.sync
-        generation = (self.referee_generation, sync.generation)
+        generation = (self.referee_generation, self.generation)
         refresh_token = self.oauth.data.get("refresh_token") if self.oauth else None
-        selected = set(self.data["referee_selected"]) - {self.trips.state["binding"]}
+        selected = set(self.data["referee_selected"]) - {self.calendar}
         if not selected:
             self.referee_sync = "inactive"
             return
 
         def current() -> bool:
             return (
-                generation == (self.referee_generation, sync.generation)
-                and sync.state["connected"]
+                generation == (self.referee_generation, self.generation)
+                and self.editable
                 and (not self.oauth or self.oauth.data.get("refresh_token") == refresh_token)
             )
 
@@ -362,14 +372,14 @@ class TripCalendar:
         self.last_referee_sync = now
         guard = calendar_request_guard.set(current)
         try:
-            calendars = await sync.client.calendars()
+            calendars = await self.client.calendars()
             sources = {item["id"]: item for item in calendars if item.get("accessRole") in DETAIL_ROLES}
             if not selected <= sources.keys():
                 raise ValueError("Referee calendars require access to event details")
             canonical: dict[str, dict[str, Any]] = {}
             rolling: set[str] = set()
             for calendar in sorted(selected):
-                events, unbounded = await referee_events(sync.client, calendar, now)
+                events, unbounded = await referee_events(self.client, calendar, now)
                 rolling.update(unbounded)
                 label = sources[calendar].get("summaryOverride") or sources[calendar].get("summary")
                 for event in events:
@@ -378,7 +388,7 @@ class TripCalendar:
                     item.setdefault("calendar_events", {})[calendar] = event["provider_id"]
             if not current():
                 return
-            self.adopt_referee_identities(canonical.values())
+
         except SupersededCalendarRequest:
             return
         except (CalendarError, aiohttp.ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
@@ -404,51 +414,17 @@ class TripCalendar:
         self.sources("referee", list(canonical.values()), True, covered=covered)
         self.referee_sync = "synchronized"
 
-    def adopt_referee_identities(self, events: Iterable[dict[str, Any]]) -> None:
-        # Legacy feed IDs also identify provisional or routed goals that predate the trip store.
-        legacy: dict[str, list[tuple[dict[str, Any], str]]] = {}
-        for feed, cached in self.app.store.get("calendar_cache", {}).items():
-            for event in cached.get("events", []):
-                goal_id = "calendar-" + sha256(f"{feed}:{event['key']}".encode()).hexdigest()[:32]
-                legacy.setdefault(event["uid"], []).append((event, goal_id))
-        known: dict[str, list[tuple[dict[str, Any], str]]] = {}
-        for identity, match in self.data["matches"].items():
-            event = match["event"]
-            if match["source"] == "referee" and event.get("uid"):
-                known.setdefault(event["uid"], []).append((event, identity))
-
-        for event in events:
-            uid = event["uid"]
-            occurrence = event["recurrence_id"]
-            zones = {event.get("timezone") or self.app.policy.timezone}
-
-            def corresponds(old: dict[str, Any]) -> bool:
-                raw = old.get("recurrence_id", "")
-                if raw == occurrence:
-                    return True
-                try:
-                    return occurrence in legacy_occurrences(raw, zones)
-                except (ValueError, KeyError):
-                    return False
-
-            adopted = [(saved, identity) for saved, identity in known.get(uid, []) if corresponds(saved)]
-            if adopted:
-                # The canonical Google identity takes precedence once it has been adopted.
-                previous, identity = min(adopted, key=lambda pair: (not pair[0].get("calendars"), pair[1]))
-                event["match_id"] = identity
-                event["legacy_ids"] = previous.get("legacy_ids", ["calendar-" + identity])
-            event["legacy_ids"] = sorted(set(event.get("legacy_ids", [])) | {
-                identity for saved, identity in legacy.get(uid, []) if corresponds(saved)
-            })
-
     def sources(
         self, source: str, events: list[dict[str, Any]], complete: bool,
         *, covered: Callable[[dict[str, Any]], bool] | None = None,
     ) -> None:
+        matches = self.data["matches"]
+        identities = {(match["event"].get("uid"), match["event"].get("recurrence_id")): key
+                      for key, match in matches.items() if match["event"].get("uid")}
         known = set()
         changed = False
         for event in events:
-            key = event.get("match_id") or sha256(f"{source}:{event['key']}".encode()).hexdigest()[:32]
+            key = identities.get((event.get("uid"), event.get("recurrence_id"))) or sha256(f"{source}:{event['key']}".encode()).hexdigest()[:32]
             known.add(key)
             previous = self.data["matches"].get(key)
             start = instant(event["start"])
@@ -464,6 +440,8 @@ class TripCalendar:
                     "fingerprint": fingerprint,
                     "regenerate": True,
                     "changed": previous is not None,
+                    "legs": previous.get("legs", {}) if previous else {},
+                    "outbound_created": bool(previous and previous.get("outbound_created")),
                     "missing": False,
                     "removed": False,
                 }
@@ -492,12 +470,13 @@ class TripCalendar:
         if self.app.now() < instant(match["event"]["start"]) + MATCH_LIFETIME:
             return False
         if match.get("regenerate"):
-            # A skipped generation must not supersede a legacy planning goal.
-            match.update(regenerate=False, expired_unresolved=True)
+            match["regenerate"] = False
         match.pop("retry_at", None)
         return True
 
-    def match_action(self, identity: str, action: str) -> None:
+    async def match_action(self, identity: str, action: str) -> None:
+        if not self.editable:
+            raise ValueError("Refresh Google Calendar before changing a match")
         match = self.data["matches"][identity]
         if action == "regenerate":
             if self.expire_match(match):
@@ -512,22 +491,37 @@ class TripCalendar:
         elif action == "remove":
             if not match.get("missing"):
                 raise ValueError("Match is still present; delete individual drives instead")
-            for leg in ("out", "back"):
-                key = self.leg_id(identity, leg)
-                if key in self.trips.state["trips"]:
-                    self.trips.delete(key, self.app.now())
+            with self.bound():
+                for leg in ("out", "back"):
+                    key = self.leg_id(identity, leg)
+                    event = await self.existing_event(key)
+                    if event and event.get("status") != "cancelled":
+                        await self.client.delete(self.calendar, event["id"], event["etag"])
+                    self.forget(key)
+                    self.save()
+                    self.project()
             match["removed"] = True
         elif action == "retain":
-            match["removed"] = True  # Dismiss confirmation, retain local drives.
+            match["removed"] = True  # Dismiss confirmation, keep Google drives.
         else:
             raise ValueError("Unknown match action")
         self.save()
         self.project()
         self.wake.set()
 
-    @staticmethod
-    def leg_id(match: str, leg: str) -> str:
-        return sha256(f"{match}:{leg}".encode()).hexdigest()[:32]
+    def leg_id(self, match: str, leg: str) -> str:
+        known = self.data["matches"].get(match, {}).get("legs", {})
+        return str(known.get(leg) or sha256(f"{match}:{leg}".encode()).hexdigest()[:32])
+
+    async def existing_event(self, key: str) -> dict[str, Any] | None:
+        try:
+            return await self.client.get(self.calendar, "em" + key)
+        except CalendarError as exc:
+            if exc.status == 404:
+                return None
+            if exc.status == 410:
+                return {"status": "cancelled"}
+            raise
 
     async def leg(self, origin: str, destination: str, at: datetime, traffic: bool) -> RouteLeg:
         router = self.router or GoogleRoutesClient(self.maps_key, allow_requests=bool(self.maps_key))
@@ -614,7 +608,7 @@ class TripCalendar:
         }
 
     async def generate(self, match: dict[str, Any]) -> None:
-        event, key = match["event"], match["id"]
+        event, match_id = match["event"], match["id"]
         start = instant(event["start"])
         outward = {
             "mode": "routed",
@@ -625,7 +619,7 @@ class TripCalendar:
             "end": (start - timedelta(hours=1)).isoformat(),
             "manual_km": None,
             "title": "Drive to " + event["location"],
-            "source": key,
+            "source": match_id,
         }
         back = {
             **outward,
@@ -637,12 +631,13 @@ class TripCalendar:
             "end": (start + timedelta(hours=3.5)).isoformat(),
         }
         revision = self.maps_revision
+        generation = self.generation
         attempted = self.app.now()
 
         def current() -> bool:
             return (
-                self.data["matches"].get(key) is match
-                and self.maps_revision == revision
+                self.data["matches"].get(match_id) is match
+                and self.maps_revision == revision and self.generation == generation and self.editable
                 and not match.get("missing")
                 and not match.get("removed")
                 and not self.expire_match(match)
@@ -650,8 +645,25 @@ class TripCalendar:
 
         if not current():
             return
-        estimates = []
-        for leg, drive in (("outbound", outward), ("return", back)):
+        legs = {"out": outward, "back": back}
+        if match.get("incomplete") == "back":
+            # The outbound may already have departed. Verify and preserve it before fixing just the return.
+            try:
+                existing = await self.existing_event(self.leg_id(match_id, "out"))
+                if not current():
+                    return
+                if existing and existing.get("status") != "cancelled":
+                    self.confirm(existing)
+                    del legs["out"]
+            except CALENDAR_ERRORS as exc:
+                if current():
+                    match["regenerate"] = False
+                    self.unavailable(exc)
+                    self.save()
+                return
+        estimates = {}
+        for suffix, drive in legs.items():
+            leg = "outbound" if suffix == "out" else "return"
             try:
                 if not event["location"].strip():
                     raise RoutingUnavailable("Missing venue", code="destination")
@@ -673,68 +685,81 @@ class TripCalendar:
                 return
             if not current():
                 return
-            estimates.append(estimate)
-        # Both routes must be checked before replacing either last-good drive.
-        staged = TripStore(self.app.store)
-        staged.state = deepcopy(self.trips.state)
-        staged.defer_writes = True
-        resolved = self.data["resolved"].copy()
-        updated = {**match, "regenerate": False, "last_attempt": attempted.isoformat()}
-        for field in ("error", "failure", "retry_at", "failures"):
-            updated.pop(field, None)
-        if estimates[0].get("place_warning"):
-            previous = staged.state["trips"].get(self.leg_id(key, "out"), {})
-            if previous.get("destination") == outward["destination"] and previous.get("destination_city"):
-                estimates[0].update(
-                    destination_city=previous["destination_city"],
-                    title=("Drive to " + previous["destination_city"])[:1000],
-                )
-        for leg, drive, estimate in zip(("out", "back"), (outward, back), estimates, strict=True):
-            identity = self.leg_id(key, leg)
-            # First export can follow several offline revisions. Existing drives never opt in.
-            if match["source"] == "referee" and leg == "out" and identity not in staged.state["trips"]:
-                staged.state.setdefault("pending_departure_reminders", {})[identity] = 15
-            drive.update(
-                {
-                    field: estimate[field]
-                    for field in ("start", "end", "title", "destination_city")
-                    if field in estimate
-                }
-            )
-            trip = staged.edit(
-                drive, self.app.now(), identity=identity, actor="automatic", source_change=True
-            )
-            resolved[identity] = {
-                **estimate,
-                "revision": trip["revision"],
-                "checked_at": self.app.now().isoformat(),
-            }
+            estimates[suffix] = estimate
+        # Validate both routes first. Google can still accept one event and reject the other.
+        match.update(last_attempt=attempted.isoformat(), regenerate=False)
+        for field in ("error", "failure", "retry_at", "failures", "place_warning"):
+            match.pop(field, None)
+        if warning := estimates.get("out", {}).get("place_warning"):
+            match["place_warning"] = warning
+        for leg, drive in legs.items():
+            estimate = estimates[leg]
+            if not current():
+                return
+            try:
+                key = self.leg_id(match_id, leg)
+                existing = await self.existing_event(key)
+                if not current():
+                    return
+                if existing and existing.get("status") == "cancelled":
+                    # Google retains cancelled IDs. Only explicit regeneration or a changed match gets here.
+                    self.forget(key)
+                    key, existing = uuid4().hex, None
+                drive.update({name: estimate[name] for name in ("start", "end", "title", "destination_city")
+                              if name in estimate})
+                drive["id"] = key
+                body = event_update(drive, existing) if existing else google_event(drive)
+                if leg == "out" and not existing and not match.get("outbound_created"):
+                    body["reminders"] = {"useDefault": False, "overrides": [{"method": "popup", "minutes": 15}]}
+                match.setdefault("legs", {})[leg] = key
+                match["incomplete"] = leg
+                self.save()
+                saved = await self.client.write(self.calendar, body, existing["etag"] if existing else None)
+                if not current():
+                    return
+                confirmed = self.confirm(saved)
+                if leg == "out":
+                    match["outbound_created"] = True
+                    match["incomplete"] = "back"
+                else:
+                    match.pop("incomplete", None)
+                if key in self.drives:
+                    self.remember_route(confirmed, estimate)
+                self.save()
+                self.project()
+            except CALENDAR_ERRORS as exc:
+                if current():
+                    match["incomplete"] = leg
+                    if isinstance(exc, CalendarError) and exc.status in (401, 403):
+                        self.unavailable(exc)
+                    self.save()
+                return
         if match["changed"]:
-            staged.notice(key, match["fingerprint"], "match_changed")
-        matches = {**self.data["matches"], key: updated}
-        data = {**self.data, "resolved": resolved, "matches": matches}
-        self.app.store.put_states({"ev_trips_v1": staged.state, "trip_calendar_v1": data})
-        self.trips.state = staged.state
-        self.data = data
+            self.notice(match["id"], match["fingerprint"], "match_changed")
+        self.save()
 
-    async def refresh_routes(self) -> None:
+    async def refresh_routes(self, *, submitted: str | None = None) -> None:
+        if not self.editable:
+            self.project()
+            return
+        generation = self.generation
         force_routes, self.force_routes = self.force_routes, False
-        paired = set()
+        paired: set[str] = set()
         for match in list(self.data["matches"].values()):
             if self.expire_match(match) or not match.get("regenerate"):
                 continue
             if match.get("removed") or match.get("missing"):
                 continue
-            # A forced refresh must not also republish either leg independently.
             paired.add(match["id"])
             if match.get("retry_at") and instant(match["retry_at"]) > self.app.now() and not force_routes:
                 continue
-            await self.generate(match)
-        for key, drive in list(self.trips.state["trips"].items()):
+            with self.bound():
+                await self.generate(match)
+            if self.generation != generation:
+                return
+        for key, drive in list(self.drives.items()):
             old = self.data["resolved"].get(key, {})
-            if drive.get("source") in paired and (
-                drive["actor"] == "automatic" or old.get("revision") == drive["revision"]
-            ):
+            if key in self.data["blocked"] or drive.get("source") in paired:
                 continue
             anchor = drive["end"] if drive["timing"] == "arrive" else drive["start"]
             underway = (
@@ -742,20 +767,12 @@ class TripCalendar:
                 and old.get("start")
                 and instant(old["start"]) <= self.app.now()
             )
-            if (
-                drive["deleted"]
-                or drive.get("series_master")
-                or instant(anchor) <= self.app.now()
-                or underway
-            ):
+            if instant(anchor) <= self.app.now() or underway:
                 continue
             if (
                 not old.get("error")
                 and old.get("revision") == drive["revision"]
-                and (
-                    instant(drive["start"]) > self.app.now() + timedelta(days=7)
-                    or self.app.now() - instant(old["checked_at"]) < timedelta(hours=4)
-                )
+                and self.app.now() - instant(old["checked_at"]) < timedelta(hours=4)
                 and not force_routes
             ):
                 continue
@@ -771,7 +788,7 @@ class TripCalendar:
             try:
                 estimate = await self.estimate(drive)
             except ROUTE_ERRORS:
-                if self.trips.state["trips"][key]["revision"] != revision or self.maps_revision != maps_revision:
+                if self.drives.get(key) is not drive or generation != self.generation or self.maps_revision != maps_revision:
                     continue
                 failures = old.get("failures", 0) + 1 if old.get("attempt_revision") == revision else 1
                 delay = min(14400, 300 * 2 ** min(6, failures - 1))
@@ -782,70 +799,94 @@ class TripCalendar:
                     "failures": failures,
                     "retry_at": (self.app.now() + timedelta(seconds=delay)).isoformat(),
                 }
-                self.trips.notice(key, revision, "invalid_endpoints")
+                self.notice(key, revision, "invalid_endpoints")
                 continue
-            if self.trips.state["trips"][key]["revision"] != revision or self.maps_revision != maps_revision:
+            if self.drives.get(key) is not drive or generation != self.generation or self.maps_revision != maps_revision:
                 continue
-            changed = {
-                field: estimate[field]
-                for field in ("start", "end", "title", "destination_city")
-                if field in estimate
-                and estimate[field] != drive.get(field)
-                and (field != "destination_city" or estimate[field])
-            }
-            if changed:
-                drive.update(**changed, revision=revision + 1)
-                self.trips.state["pending"][key] = drive["revision"]
-                self.trips.save()
-            duration = estimate["duration_seconds"]
-            warning = (
-                drive["timing"] == "fixed"
-                and duration is not None
-                and (duration - (instant(drive["end"]) - instant(drive["start"])).total_seconds() > 600)
-            )
-            self.data["resolved"][key] = {
-                **estimate,
-                "revision": drive["revision"],
-                "planning_revision": (
-                    old.get("planning_revision", 0) + 1
-                    if any(
-                        old.get(field) != estimate.get(field)
-                        for field in ("start", "end", "distance_km", "destination")
-                    )
-                    else old.get("planning_revision", 1)
-                ),
-                "title": drive["title"],
-                "warning": warning,
-                "checked_at": self.app.now().isoformat(),
-            }
-            if warning:
-                self.trips.notice(key, drive.get("edit_revision", revision), "duration")
+            # Reading an existing calendar must not rewrite its events. Only an explicit edit or
+            # later automatic routing refinement can update calculated times and generated names.
+            if not old and not (submitted and submitted in (key, drive.get("series"))):
+                estimate.update(start=drive["start"], end=drive["end"])
+                self.remember_route(drive, estimate)
+                continue
+            fields = ["start", "end"]
+            if drive.get("edit_revision") and drive["title"] == default_title(drive):
+                fields.extend(("title", "destination_city"))
+            changes = {field: estimate[field] for field in fields
+                       if estimate.get(field) and estimate[field] != drive.get(field)}
+            if changes:
+                try:
+                    with self.bound():
+                        patch: dict[str, Any] = {"id": drive["event_id"]}
+                        for field in ("start", "end"):
+                            if field in changes:
+                                patch[field] = {"dateTime": changes[field]}
+                        if "title" in changes:
+                            patch["summary"] = changes["title"]
+                        if "destination_city" in changes:
+                            patch["extendedProperties"] = {"private": {"em_destination_city": changes["destination_city"]}}
+                        event = await self.client.write(self.calendar, patch, revision)
+                    if generation != self.generation:
+                        return
+                    drive = self.confirm(event)
+                except CALENDAR_ERRORS as exc:
+                    if generation == self.generation:
+                        self.unavailable(exc)
+                    break
+            if key in self.drives:
+                self.remember_route(drive, estimate)
         self.save()
         self.project()
 
-    def project(self) -> None:
-        if not self.data["enabled"]:
-            return
+    def remember_route(self, drive: dict[str, Any], estimate: dict[str, Any]) -> None:
+        key, revision = drive["id"], drive["revision"]
+        old = self.data["resolved"].get(key, {})
+        duration = estimate["duration_seconds"]
+        warning = (
+            drive["timing"] == "fixed"
+            and duration is not None
+            and (duration - (instant(drive["end"]) - instant(drive["start"])).total_seconds() > 600)
+        )
+        self.data["resolved"][key] = {
+            **estimate,
+            "revision": drive["revision"],
+            "planning_revision": (
+                old.get("planning_revision", 0) + 1
+                if any(
+                    old.get(field) != estimate.get(field)
+                    for field in ("start", "end", "distance_km", "destination")
+                )
+                else old.get("planning_revision", 1)
+            ),
+            "title": drive["title"],
+            "warning": warning,
+            "checked_at": self.app.now().isoformat(),
+        }
+        if warning:
+            self.notice(key, drive.get("edit_revision", revision), "duration")
+        source = drive.get("source")
+        if source and source in self.data["matches"] and key == self.leg_id(source, "out"):
+            self.data["matches"][source].pop("place_warning", None)
+
+    def project(self, *, restoring: bool = False) -> None:
+        covered = self.covered
         checked = [
-            (key, drive, self.data["resolved"].get(key, {}))
-            for key, drive in self.trips.state["trips"].items()
-            if not drive["deleted"]
-            and not drive.get("series_master")
-            and self.data["resolved"].get(key, {}).get("distance_km") is not None
+            (key, drive, self.data["resolved"][key])
+            for key, drive in self.drives.items()
+            if covered and self.data["resolved"].get(key, {}).get("distance_km") is not None
         ]
         checked.sort(key=lambda item: instant(item[2]["start"]))
         now, observed = self.app.now(), self.app.observation
         if (
-            observed.connected
+            covered and not restoring and observed.connected
             and observed.ev_state_known
             and observed.quality not in ("unknown", "stale", "settling")
-            and (now - observed.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
+            and 0 <= (now - observed.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
         ):
             stamp = observed.at.isoformat()
             if stamp != self.returned_through:
                 self.app.store.put("trip_returned_through", stamp)
                 self.returned_through = stamp
-                self.data.pop("returned_through", None)
         goals = []
         for key, drive, route in checked:
             start = instant(route["start"])
@@ -857,17 +898,8 @@ class TripCalendar:
                 ),
                 None,
             )
-            actual_return = (
-                observed.connected
-                and observed.ev_state_known
-                and observed.at > start
-                and (now - observed.at).total_seconds() <= self.app.policy.measurement_max_age_seconds
-                and observed.quality not in ("unknown", "stale", "settling")
-            )
-            returned_through = self.returned_through
             if (
-                actual_return
-                or (returned_through and start < instant(returned_through))
+                (self.returned_through and start < instant(self.returned_through))
                 or home_return
                 and home_return <= now
             ):
@@ -878,33 +910,40 @@ class TripCalendar:
                     route.get("title", drive["title"]),
                     start,
                     kind="trip",
-                    revision=route.get("planning_revision", route["revision"]),
+                    revision=route["planning_revision"],
                     distance_km=route["distance_km"],
                     return_at=home_return,
                 )
             )
-        replaced = {
-            identity
-            for key, match in self.data["matches"].items()
-            if not match.get("regenerate") and not match.get("expired_unresolved")
-            for identity in match["event"].get("legacy_ids", ["calendar-" + key])
-        }
-        preserved = tuple(
-            goal for goal in self.app.goals if not goal.id.startswith("drive-") and goal.id not in replaced
-        )
+        preserved = tuple(goal for goal in self.app.goals if not goal.id.startswith("drive-"))
         updated = preserved + tuple(goals)
-        if updated != self.app.goals:
+        if restoring:
+            self.app.goals = updated
+        elif updated != self.app.goals:
             previous = {goal.id: goal for goal in self.app.goals}
             current = {goal.id: goal for goal in updated}
+            self.app.goals = updated
+            self.app.changed("drive_projection_changed", ev=True)
             for key in previous.keys() | current.keys():
                 if previous.get(key) != current.get(key):
                     self.app.clear_goal_issues(key)
-            self.app.goals = updated
-            self.app.store.put("goals", updated)
-            self.app.changed("drive_projection_changed", ev=True)
+
+    def notice(self, identity: str, revision: int | str, kind: str) -> bool:
+        """Claim one durable notification intent per edit, before asynchronous delivery."""
+        key = f"{identity}:{revision}:{kind}"
+        if key in self.data["notices"]:
+            return False
+        self.data["notices"][key] = {
+            "trip": identity,
+            "revision": revision,
+            "kind": kind,
+            "delivered": False,
+        }
+        self.save()
+        return True
 
     def notice_active(self, key: str) -> bool:
-        notice = self.trips.state["notices"].get(key)
+        notice = self.data["notices"].get(key)
         if not notice or notice.get("dismissed"):
             return False
         identity = notice["trip"]
@@ -912,13 +951,11 @@ class TripCalendar:
         return bool(
             notice["kind"] == "match_changed"
             or notice["kind"] == "calendar_setup"
-            and self.sync
-            and self.sync.status == "push_unavailable_reconciling"
+            and self.sync_status == "push_unavailable_reconciling"
             or notice["kind"] == "reauthorization"
-            and self.sync
-            and self.sync.status == "reauthorization_required"
+            and self.sync_status == "reauthorization_required"
             or notice["kind"] == "invalid_endpoints"
-            and (route.get("error") or self.sync and identity in self.sync.state["blocked"])
+            and (route.get("error") or identity in self.data["blocked"])
             or notice["kind"] == "duration"
             and route.get("warning")
         )
@@ -931,7 +968,7 @@ class TripCalendar:
             "reauthorization": "Google Calendar authorization needs attention. Reconnect in the EV trip calendar.",
             "calendar_setup": "Google Calendar push setup was rejected. Check the webhook URL and reverse proxy; periodic synchronization continues.",
         }
-        for key, notice in self.trips.state["notices"].items():
+        for key, notice in self.data["notices"].items():
             if not notice["delivered"] and self.notice_active(key):
                 self.app.notifications.enqueue("drive:" + key, {
                     "kind": notice["kind"], "message": messages[notice["kind"]]
@@ -945,53 +982,78 @@ class TripCalendar:
                 pass
             triggered = self.wake.is_set()
             self.wake.clear()
-            if not self.data["enabled"]:
+            if not self.calendar:
                 continue
             async with self.lock:
-                self.adopt_series()
-                self.expand(self.app.now(), self.app.now() + timedelta(days=7))
-                if (
-                    self.last_referee_sync is None
-                    or self.app.now() - self.last_referee_sync >= timedelta(minutes=5)
-                    or self.force_routes
-                ):
-                    await self.reconcile_referees()
-                await self.refresh_routes()
-                if (
-                    self.sync
-                    and self.sync.state["connected"]
-                    and (
-                        triggered
-                        or self.last_sync is None
-                        or self.app.now() - self.last_sync >= timedelta(minutes=5)
-                    )
-                ):
-                    await self.sync.reconcile()
-                    self.adopt_series()
-                    self.last_sync = self.app.now()
-                    if self.oauth and self.sync.status in ("synchronized", "needs_correction"):
-                        try:
-                            await self.sync.renew_channel(self.oauth.data["webhook_uri"], self.app.now())
-                        except CalendarError as exc:
-                            if exc.status in (400, 403, 404):
-                                setup = sha256(self.oauth.data["webhook_uri"].encode()).hexdigest()[:16]
-                                self.trips.notice("calendar", setup, "calendar_setup")
-                            self.sync.status = "push_unavailable_reconciling"
-                        except (aiohttp.ClientError, TimeoutError, ValueError):
-                            self.sync.status = "push_unavailable_reconciling"
-                await self.refresh_routes()
-                if (
-                    self.sync
-                    and self.sync.state["connected"]
-                    and self.sync.status
-                    in ("synchronized", "needs_correction", "push_unavailable_reconciling")
-                    and any(
-                        self.sync.state["blocked"].get(item["id"]) != item["revision"]
-                        for item in self.trips.pending()
-                    )
-                ):
-                    self.wake.set()
+                try:
+                    now = self.app.now()
+                    if triggered or self.last_sync is None or now - self.last_sync >= timedelta(minutes=5):
+                        if await self.refresh():
+                            await self.watch_calendar()
+                    if self.last_referee_sync is None or now - self.last_referee_sync >= timedelta(minutes=5) or self.force_routes:
+                        await self.reconcile_referees()
+                    await self.refresh_routes()
+                except SupersededCalendarRequest:
+                    continue
                 self.queue_notices()
+
+    async def watch_calendar(self) -> None:
+        if not self.oauth or not self.oauth.data.get("webhook_uri"):
+            return
+        try:
+            await self.renew_channel(self.oauth.data["webhook_uri"], self.app.now())
+        except CALENDAR_ERRORS as exc:
+            self.sync_status = "push_unavailable_reconciling"
+            if isinstance(exc, CalendarError) and exc.status in (400, 403, 404):
+                setup = sha256(self.oauth.data["webhook_uri"].encode()).hexdigest()[:16]
+                self.notice("calendar", setup, "calendar_setup")
+
+    async def renew_channel(self, webhook: str, now: datetime) -> None:
+        if not self.calendar:
+            return
+        with self.bound():
+            channel = self.data.get("channel")
+            retired = self.data.setdefault("retired_channels", {})
+            if not channel or int(channel.get("expiration", 0)) <= (now.timestamp() + 3600) * 1000:
+                request = {
+                    "id": uuid4().hex,
+                    "type": "web_hook",
+                    "address": webhook,
+                    "token": secrets.token_urlsafe(32),
+                    "expiration": int((now.timestamp() + 86400) * 1000),
+                }
+                created = await self.client.watch(self.calendar, request)
+                if created.get("id") != request["id"] or not created.get("resourceId"):
+                    raise ValueError("Google did not confirm the push channel")
+                self.data["channel"] = {**created, "token": request["token"]}
+                if channel:
+                    retired[channel["id"]] = channel
+                self.save()
+            for identity, old in list(retired.items()):
+                try:
+                    if int(old.get("expiration", 0)) > now.timestamp() * 1000:
+                        await self.client.stop(identity, old["resourceId"])
+                except (CalendarError, aiohttp.ClientError, TimeoutError) as exc:
+                    if not isinstance(exc, CalendarError) or exc.status not in (404, 410):
+                        continue
+                retired.pop(identity)
+                self.save()
+
+    def webhook(self, headers: dict[str, str]) -> bool:
+        normalized = {key.lower(): value for key, value in headers.items()}
+        channel = self.data.get("channel", {})
+        if not self.calendar or not channel:
+            return False
+        for header, key in (
+            ("X-Goog-Channel-ID", "id"),
+            ("X-Goog-Resource-ID", "resourceId"),
+            ("X-Goog-Channel-Token", "token"),
+        ):
+            expected, actual = channel.get(key, ""), normalized.get(header.lower(), "")
+            if not expected or not hmac.compare_digest(expected, actual):
+                return False
+        self.wake.set()
+        return True
 
     def match_status(self, match: dict[str, Any], goal_ids: set[str]) -> dict[str, Any]:
         result = match.copy()
@@ -1014,42 +1076,25 @@ class TripCalendar:
             leg for leg, suffix in (("outbound", "out"), ("return", "back"))
             if "drive-" + self.leg_id(identity, suffix) in goal_ids
         ]
-        result["legacy_projection"] = bool(
-            goal_ids.intersection(match["event"].get("legacy_ids", ["calendar-" + identity]))
-        )
         return result
 
     def status(self) -> dict[str, Any]:
         goal_ids = {goal.id for goal in self.app.goals}
-        notices = [{"key": key, **notice} for key, notice in self.trips.state["notices"].items()
+        notices = [{"key": key, **notice} for key, notice in self.data["notices"].items()
                    if self.notice_active(key)]
-        pending = self.trips.state["pending"]
-        export_failures = self.sync.failed_exports if self.sync else {}
-        blocked = self.sync.state["blocked"] if self.sync else {}
-        blocked_imports: dict[str, dict[str, str]] = {identity: {} for identity in blocked}
-        if blocked and self.sync:
-            for mapping in self.sync.state["remote"].values():
-                identity = mapping["trip"]
-                if identity not in blocked or identity in self.trips.state["trips"]:
-                    continue
-                title = mapping["body"].get("summary")
-                if isinstance(title, str):
-                    blocked_imports[identity]["title"] = title[:300]
         return {
-            "enabled": self.data["enabled"],
             "calendar_labels": self.data.get("calendar_labels", {}),
-            "failed_exports": [
-                identity for identity, revision in export_failures.items() if pending.get(identity) == revision
-            ],
-            "blocked_imports": blocked_imports,
-            "trips": list(self.trips.state["trips"].values()),
+            "blocked_imports": self.data["blocked"],
+            "trips": list(self.drives.values()),
             "resolved": self.data["resolved"],
-            "matches": [self.match_status(match, goal_ids) for match in self.data["matches"].values()],
-            "series": self.data["series"],
+            "matches": [self.match_status(match, goal_ids) for match in self.data["matches"].values()]
+                       if self.calendar else [],
             "notices": notices,
-            "sync": self.sync.status if self.sync else "disconnected",
-            "pending": len(self.trips.pending()),
-            "calendar": self.trips.state["binding"],
+            "sync": self.sync_status,
+            "editable": self.editable,
+            "last_read": self.data.get("last_read"),
+            "until": self.data.get("until"),
+            "calendar": self.calendar,
             "selected": self.data["selected"],
             "referee_selected": self.data.get("referee_selected", []),
             "referee_sync": self.referee_sync,

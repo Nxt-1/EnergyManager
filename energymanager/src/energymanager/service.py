@@ -87,7 +87,7 @@ class Application:
         self.policy = policy or Policy()
         self.revision = int(store.get("revision", 1))
         saved_goals = store.get("goals")
-        self.goals = tuple(Goal.from_dict(g) for g in saved_goals or [])
+        self.goals = tuple(Goal.from_dict(g) for g in saved_goals or [] if g.get("kind") != "trip")
         self.snapshot = snapshot or demo_snapshot(
             policy=self.policy, goals=self.goals if saved_goals is not None else None, revision=self.revision
         )
@@ -150,6 +150,7 @@ class Application:
         self.hardware: HardwareControl | None = None
         self.configuration_error: str | None = None
         self.trips = TripCalendar(self)
+        self.trips.project(restoring=True)
         self.ev_faults: EVFaults | None = None
         self.daily_estimates = DailyEstimates(self)
         self.last_live_sample: datetime | None = None
@@ -1695,7 +1696,7 @@ class Application:
         """Retire manual requirements durably; calendar and routed sources own their records."""
         completed = []
         for goal in self.goals:
-            if goal.id.startswith(("calendar-", "journey-", "drive-")):
+            if goal.id.startswith("drive-"):
                 continue
             reconnected = (
                 goal.kind == "trip" and observed is not None and observed.connected
@@ -1710,14 +1711,14 @@ class Application:
                 self.clear_goal_issues(goal.id)
         if completed:
             self.goals = tuple(goal for goal in self.goals if goal.id not in completed)
-            self.store.put("goals", self.goals)
+            self.save_goals()
             # Removing elapsed work does not revoke useful instructions for other goals.
             self.changed("goals_archived")
 
     def upsert_goal(self, data: dict[str, Any]) -> Goal:
         old = next((g for g in self.goals if g.id == data.get("id")), None)
-        if str(data.get("id", "")).startswith(("calendar-", "journey-", "drive-")):
-            raise ValueError("Use the Drive editor for managed trips")
+        if data.get("kind", "manual") != "manual" or old and old.kind != "manual":
+            raise ValueError("Use the Google Calendar Drive editor for trips")
         allowed = {
             "id",
             "title",
@@ -1725,8 +1726,6 @@ class Application:
             "target_soc_percent",
             "kind",
             "priority",
-            "distance_km",
-            "return_at",
             "earliest",
         }
         if set(data) - allowed:
@@ -1738,22 +1737,24 @@ class Application:
             raise ValueError("Deadline must be in the future")
         self.goals = tuple(g for g in self.goals if g.id != new.id) + (new,)
         self.store.event("goal_revised" if old else "goal_created", new)
-        self.store.put("goals", self.goals)
+        self.save_goals()
         self.clear_goal_issues(new.id)
         self.changed("goal_changed", ev=old is not None)
         return new
 
+    def save_goals(self) -> None:
+        # Calendar goals are rebuilt from Google's bounded snapshot, including on restart.
+        self.store.put("goals", tuple(goal for goal in self.goals if goal.kind == "manual"))
+
     def delete_goal(self, identity: str) -> None:
-        if identity.startswith("drive-"):
-            self.trips.delete(identity[6:])
-            return
-        if identity.startswith(("calendar-", "journey-")):
-            raise ValueError("This trip is source-managed")
-        if not any(g.id == identity for g in self.goals):
+        goal = next((g for g in self.goals if g.id == identity), None)
+        if goal is None:
             raise KeyError(identity)
-        self.store.event("goal_cancelled", next(g for g in self.goals if g.id == identity))
+        if goal.kind != "manual":
+            raise ValueError("Use the Google Calendar Drive editor for trips")
+        self.store.event("goal_cancelled", goal)
         self.goals = tuple(g for g in self.goals if g.id != identity)
-        self.store.put("goals", self.goals)
+        self.save_goals()
         self.clear_goal_issues(identity)
         self.changed("goal_cancelled", ev=True)
 
@@ -1999,7 +2000,7 @@ class Application:
                 if not any(g.id==key and g.kind!="trip" for g in self.goals):
                     raise ValueError("Requirement changed")
                 self.goals=tuple(replace(g,deadline=instant(opt["deadline"]),revision=g.revision+1) if g.id==key else g for g in self.goals)
-                self.store.put("goals",self.goals)
+                self.save_goals()
                 self.changed("accepted_deadline",ev=True)
             self.pending_decision={}
             self.store.put("v6.pending",None)

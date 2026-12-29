@@ -327,7 +327,7 @@ async def run(admin: str, dsn: str, recovery_dsn: str, *, serve: bool = False, p
                     "location": "Fixture hall, Test town", "start": {"dateTime": start.isoformat()},
                     "end": {"dateTime": (start + timedelta(hours=2)).isoformat()},
                 }
-                return web.json_response({"items": [event], "nextSyncToken": "synthetic-referee"})
+                return web.json_response({"items": [event]})
             return await super().calendar(request)
 
     provider = SyntheticRefereeCalendar()

@@ -1,10 +1,8 @@
-from datetime import UTC, datetime
-
 import pytest
 
-from pg_fixture import open_store
-from energymanager.trip_events import description_with_origin, drive_from_google, google_event, read_origin
-from energymanager.trip_store import TripStore
+from energymanager.trip_events import (
+    description_with_origin, drive_from_google, event_update, google_event, read_drive, read_origin,
+)
 
 
 def drive():
@@ -53,24 +51,17 @@ def test_origin_and_distance_only_validation():
     assert drive_from_google(direct)["manual_km"] == 65
 
 
-def test_outbox_restart_and_stale_ack(tmp_path):
-    path = tmp_path / "synthetic"
-    store = open_store(path)
-    trips = TripStore(store)
-    at = datetime(2026, 11, 12, tzinfo=UTC)
-    first = trips.edit(drive(), at, identity="a" * 32)
-    second = trips.edit({**drive(), "manual_km": 55}, at, identity=first["id"])
-    assert not trips.acknowledge(first["id"], first["revision"])
-    assert trips.notice(first["id"], second["revision"], "duration")
-    store.close()
-    store = open_store(path)
-    trips = TripStore(store)
-    assert trips.pending()[0]["manual_km"] == 55
-    assert not trips.notice(first["id"], second["revision"], "duration")
-    trips.delete(first["id"], at)
-    assert trips.pending()[0]["deleted"]
-    automatic = trips.edit(drive(), at, identity=first["id"], actor="automatic")
-    assert automatic["deleted"]
-    regenerated = trips.edit(drive(), at, identity=first["id"], actor="automatic", source_change=True)
-    assert not regenerated["deleted"]
-    store.close()
+def test_provider_instance_identity_and_private_fields_survive_edit():
+    event = google_event(drive(), "Preserve this personal note\n")
+    event["extendedProperties"]["private"]["unrelated"] = "keep"
+    event.update(etag='"original"', recurringEventId=event["id"], originalStartTime=event["start"])
+    first = read_drive("A", {**event, "id": "instance1"})
+    second = read_drive("A", {**event, "id": "instance2"})
+    assert first["id"] != second["id"] != drive()["id"]
+    assert first["id"] != read_drive("B", {**event, "id": "instance1"})["id"]
+    patch = event_update({**first, "manual_km": None}, {**event, "id": "instance1"})
+    assert patch["id"] == "instance1" and patch["description"].startswith("Preserve this personal note")
+    assert patch["extendedProperties"]["private"]["unrelated"] == "keep"
+    assert patch["extendedProperties"]["private"]["em_km"] is None
+    with pytest.raises(ValueError):
+        read_drive("A", {**event, "etag": ""})

@@ -1,9 +1,8 @@
-"""Weekly wall-time recurrence with independent, stable occurrence identities."""
+"""Weekly rule fields for the Drive editor. Google supplies every occurrence."""
 
 from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta
-from hashlib import sha256
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -77,47 +76,19 @@ def parse_google_rule(lines: list[str], timezone: str, start: str | None = None)
     )
 
 
-def wall_instant(day: date, clock: time, zone: ZoneInfo, fold: int) -> datetime | None:
-    naive = datetime.combine(day, clock.replace(tzinfo=None))
-    candidate = naive.replace(tzinfo=zone, fold=fold)
-    checked = instant(candidate).astimezone(zone)
-    # RFC recurrence omits nonexistent wall times rather than moving the drive.
-    return checked if checked.replace(tzinfo=None) == naive else None
-
-
-def occurrences(
-    master: dict[str, Any], start: datetime, end: datetime, *, limit: int | None = None
-) -> list[dict[str, Any]]:
-    rule = weekly_rule(master["rule"])
-    zone = ZoneInfo(master["timezone"])
-    first = instant(master["start"]).astimezone(zone)
-    finish = instant(master["end"]).astimezone(zone)
-    anchor = first.date() - timedelta(days=(first.weekday() - rule.get("week_start", 0)) % 7)
-    day = max(first.date(), instant(start).astimezone(zone).date() - timedelta(days=2))
-    last = instant(end).astimezone(zone).date()
-    if rule["until"]:
-        last = min(last, date.fromisoformat(rule["until"]))
-    if master.get("cutoff"):
-        last = min(last, date.fromisoformat(master["cutoff"]) - timedelta(days=1))
-    result = []
-    while day <= last:
-        if day.weekday() in rule["weekdays"] and (day - anchor).days // 7 % rule["weeks"] == 0:
-            left = wall_instant(day, first.timetz(), zone, first.fold)
-            right = wall_instant(day + (finish.date() - first.date()), finish.timetz(), zone, finish.fold)
-            key = day.isoformat()
-            if left is not None and right is not None and instant(start) <= instant(left) < instant(end):
-                identity = sha256(f"{master['id']}:{key}".encode()).hexdigest()[:32]
-                result.append(
-                    {
-                        **master["template"],
-                        "id": identity,
-                        "series": master["id"],
-                        "occurrence": key,
-                        "start": instant(left).isoformat(),
-                        "end": instant(right).isoformat(),
-                    }
-                )
-                if limit is not None and len(result) >= limit:
-                    break
-        day += timedelta(days=1)
-    return result
+def series_start(drive: dict[str, Any], timezone: str) -> None:
+    """Align the first event sent to Google with the selected weekdays."""
+    rule = weekly_rule(drive["rule"])
+    zone = ZoneInfo(timezone)
+    start, end = (instant(drive[key]).astimezone(zone) for key in ("start", "end"))
+    offset = min((day - start.weekday()) % 7 for day in rule["weekdays"])
+    if (start.weekday() - rule.get("week_start", 0)) % 7 + offset >= 7:
+        offset += 7 * (rule["weeks"] - 1)
+    if offset:
+        start, end = start + timedelta(days=offset), end + timedelta(days=offset)
+    if rule["until"] and start.date() > date.fromisoformat(rule["until"]):
+        raise ValueError("No recurrence occurs before the selected end date")
+    if any(instant(value).astimezone(zone) != value for value in (start, end)):
+        raise ValueError("Choose a valid local time for the first drive")
+    drive.update(start=instant(start).isoformat(), end=instant(end).isoformat(), timezone=timezone)
+    drive["recurrence"] = google_rule(drive)

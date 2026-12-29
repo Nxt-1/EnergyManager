@@ -14,20 +14,26 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({
 let library;
 
 const displayKey = 'energymanager.ev.calendar-display.v1';
-const localCalendar = '';
 
-function syncLabel(info) {
+function syncLabel(info, state) {
+  if (!info.calendar) return 'Connect Google Calendar to plan and edit drives.';
   const labels = {
-    synchronizing: 'Syncing Google Calendar',
+    synchronizing: 'Checking Google Calendar',
     synchronized: 'Google Calendar up to date',
-    disconnected: 'Google Calendar disconnected · local trips kept',
-    unavailable: 'Calendar temporarily unavailable · changes saved locally',
+    unavailable: 'Google Calendar unavailable',
     reauthorization_required: 'Reconnect Google Calendar',
-    push_unavailable_reconciling: 'Instant updates unavailable. EnergyManager will keep checking for changes.',
-    needs_correction: 'A drive needs correction'
+    push_unavailable_reconciling: 'Instant updates unavailable. EnergyManager will keep checking for changes.'
   };
-  const referee = info.referee_sync === 'unavailable' ? ' \u00b7 Referee calendars unavailable. Saved matches retained.' : '';
-  return `${labels[info.sync] || info.sync} · ${info.pending} pending ${info.pending === 1 ? 'change' : 'changes'}${referee}`;
+  const details = [labels[info.sync] || 'Google Calendar'];
+  if (!info.editable) {
+    details.push('Editing disabled');
+    if (info.last_read) details.push('Last refreshed ' + localStamp(info.last_read, state.policy.timezone));
+    details.push(Date.parse(info.until) > Date.parse(state.now) ?
+      'Using confirmed drives through ' + localStamp(info.until, state.policy.timezone) :
+      'Trip readiness unknown. Daily and manual targets still apply.');
+  }
+  if (info.referee_sync === 'unavailable') details.push('Referee calendars unavailable');
+  return details.join(' · ');
 }
 
 function routeDiagnosis(issue, expired = false) {
@@ -199,7 +205,7 @@ export class TripCalendarPage {
       <fieldset class="wide" data-repeat><legend>Repeat</legend><label><select name="repeat"><option value="no">Once</option><option value="yes">Every N weeks</option></select></label><div data-rule><label>Weeks<input name="weeks" type="number" value="1" min="1" max="52"></label><div class="trip-weekdays">${['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map((day,index)=>`<label><input type="checkbox" name="day${index}">${day}</label>`).join('')}</div><label>End date (optional)<input name="until"></label></div></fieldset>
       <label class="wide" data-scope>Apply to<select name="scope"><option value="occurrence">This drive</option><option value="following">This and following drives</option></select></label>
       </div><p class="trip-feedback" data-form-error role="alert"></p><div class="trip-actions"><button type="submit" class="primary">Save drive</button><button type="button" data-cancel>Cancel</button><button type="button" data-delete>Delete</button><button type="button" data-reverse>Add reverse drive</button></div><div data-reverse-options hidden><label>Position<select name="reverse_position"><option value="after">Immediately after</option><option value="before">Immediately before</option></select></label><label><input type="checkbox" name="reverse_recurring">Create independent reverse series</label><button type="button" data-confirm-reverse>Create reverse</button></div></form></dialog>
-      <dialog data-connection><form><h2>Google Calendar connection</h2><p>Create a dedicated EV trips calendar in Google, then select it here. Local trips remain available while disconnected.</p><div class="trip-fields">
+      <dialog data-connection><form><h2>Google Calendar connection</h2><p>Select a dedicated Google calendar for EV drives. Switching calendars copies nothing. Disconnecting removes drives from the plan and leaves Google events unchanged.</p><div class="trip-fields">
       <label class="wide">OAuth web client ID<input name="client_id" autocomplete="off"></label><label class="wide">Client secret (blank keeps saved)<input name="client_secret" type="password" autocomplete="new-password"></label><label class="wide">Exact OAuth redirect URL<input name="redirect_uri" type="url" placeholder="https://your-domain/api/ev/calendar/callback"></label><label class="wide">Exact push URL<input name="webhook_uri" type="url" placeholder="https://your-domain/api/ev/calendar/push"></label></div>
       <div class="trip-actions"><button type="submit">Save setup</button><button type="button" data-authorize>Authorize Google</button><button type="button" data-list>Load calendars</button></div><div data-calendar-list></div><div class="trip-actions"><button type="button" data-connect>Connect selected calendars</button><button type="button" data-disconnect>Disconnect</button><button type="button" data-close-connection>Close</button></div><p class="trip-feedback" data-connection-error role="alert"></p><a data-auth-link target="_blank" rel="noopener" hidden>Continue authorization with Google</a></form></dialog>`;
     this.editor = this.root.querySelector('[data-editor]');
@@ -299,6 +305,7 @@ export class TripCalendarPage {
         if (button.hasAttribute('data-calculated')) this.form.elements.manual_km.value = '';
         if (button.hasAttribute('data-delete')) {
           await this.api(`ev/drives/${this.current.id}`, 'DELETE', {
+            ...this.target,
             scope: this.form.elements.scope.value
           });
           this.editor.close();
@@ -308,6 +315,7 @@ export class TripCalendarPage {
           false;
         if (button.hasAttribute('data-confirm-reverse')) {
           await this.api(`ev/drives/${this.current.id}/reverse`, 'POST', {
+            ...this.target,
             before: this.form.elements.reverse_position.value === 'before',
             recurring: this.form.elements.reverse_recurring.checked
           });
@@ -352,13 +360,13 @@ export class TripCalendarPage {
           this.root.querySelector('[data-review-status]').textContent = 'Retry queued.';
         }
         if (button.dataset.match) {
-          const result = await this.api('ev/calendar', 'POST', {
+          await this.api('ev/calendar', 'POST', {
             action: 'match',
+            calendar: this.info.calendar,
             id: button.dataset.match,
             operation: button.dataset.operation
           });
-          this.info = result;
-          this.renderEvents();
+          await this.reload();
           if (button.dataset.operation !== 'regenerate') {
             this.root.querySelector('[data-review-status]').textContent =
               button.dataset.operation === 'retain' ? 'Drives kept.' : 'Drives removed.';
@@ -398,7 +406,17 @@ export class TripCalendarPage {
     this.state = state;
     const info = state.trip_calendar;
     if (!info) return;
-    if (!this.info || !this.busy) this.info = info;
+    const changed = this.info && (this.info.calendar !== info.calendar ||
+      this.info.last_read !== info.last_read || this.info.editable !== info.editable);
+    if (!this.info || !this.busy) {
+      if (changed) {
+        this.sequence++;
+        this.context = [];
+        this.extra = [];
+        this.series = {};
+      }
+      this.info = info;
+    }
     this.renderStatus();
     if (!this.calendar) {
       if (this.loading) return;
@@ -438,7 +456,8 @@ export class TripCalendarPage {
             minute: '2-digit',
             hour12: false
           },
-          editable: true,
+          editable: false,
+          selectAllow: () => this.info.editable,
           eventResizableFromStart: true,
           selectable: true,
           selectMirror: true,
@@ -480,6 +499,7 @@ export class TripCalendarPage {
       }
     } else if (!this.busy) {
       this.renderEvents();
+      if (changed) await this.perform(() => this.reload());
       requestAnimationFrame(() => this.calendar?.updateSize());
     }
   }
@@ -494,12 +514,23 @@ export class TripCalendarPage {
     if (sequence !== this.sequence || this.disposed) return;
     this.info = info;
     this.context = info.context || [];
+    this.extra = info.extra || [];
+    this.series = info.series || {};
     this.renderEvents();
   }
 
   renderStatus() {
     if (!this.info) return;
-    const label = syncLabel(this.info);
+    const live = this.editor?.open ? this.state.trip_calendar : this.info;
+    const label = syncLabel(live, this.state);
+    this.root.querySelector('[data-new]').disabled = !live.editable;
+    if (this.editor?.open) {
+      const disabled = !live.editable || this.target.calendar !== live.calendar;
+      for (const button of this.form.querySelectorAll('[type="submit"],[data-delete],[data-confirm-reverse]')) {
+        button.disabled = disabled;
+      }
+      if (disabled) this.form.querySelector('[data-form-error]').textContent = 'Calendar unavailable or changed. Reopen this drive after refreshing.';
+    }
     for (const status of this.root.querySelectorAll('[data-sync-status],[data-collapsed-status]')) {
       if (status.textContent !== label) status.textContent = label;
     }
@@ -508,11 +539,12 @@ export class TripCalendarPage {
   renderEvents() {
     if (!this.calendar) return;
     const {info} = this;
-    const driveCalendar = info.calendar || localCalendar;
+    const driveCalendar = info.calendar;
     const refereeCalendars = new Set(info.referee_selected);
     const sourceCalendars = [...new Set([...info.selected, ...refereeCalendars])].filter(id => id !== driveCalendar);
     const labels = info.calendar_labels || {};
-    const rows = new Map([[driveCalendar, labels[driveCalendar] || 'EV trips']]);
+    const rows = new Map();
+    if (driveCalendar) rows.set(driveCalendar, labels[driveCalendar] || 'EV trips');
     for (const id of sourceCalendars) rows.set(id, labels[id] || id);
     const rowSignature = JSON.stringify([...rows]);
     if (rowSignature !== this.rowSignature) {
@@ -533,48 +565,38 @@ export class TripCalendarPage {
     }
 
     const signature = JSON.stringify([info.calendar, info.trips, info.resolved, info.matches, info.notices,
-      info.failed_exports, info.blocked_imports, this.context, rowSignature, this.display]);
+      info.editable, info.blocked_imports, this.extra, this.context, rowSignature, this.display]);
     this.renderStatus();
     if (signature === this.signature) return;
     this.signature = signature;
     const events = new Map();
     const matches = new Map(info.matches.map(match => [match.id, match]));
-    const exports = new Set(info.failed_exports);
     const blockedImports = info.blocked_imports || {};
 
     for (const source of this.context || []) {
-      // Old cached windows did not store calendar_id. Calendar IDs may contain colons.
-      const id = source.calendar_id || sourceCalendars.filter(key => source.id.startsWith(key + ':'))
-        .sort((left, right) => right.length - left.length)[0];
+      const id = source.calendar_id;
       if (sourceCalendars.includes(id)) events.set(source.id, {...source, calendarId: id, issues: []});
     }
-    for (const drive of info.trips) {
+    for (const drive of [...(this.extra || []), ...info.trips]) {
       const match = matches.get(drive.source);
       const route = info.resolved[drive.id];
       const issues = [];
-      const lastGood = !drive.deleted && route?.distance_km != null;
-      if (exports.has(drive.id)) issues.push({
-        kind: 'sync', label: 'Sync failed',
-        detail: 'Saved in EnergyManager. Google Calendar hasn’t updated yet.' +
-          (lastGood ? ' The plan still includes this drive.' : ''),
-        retry: true
-      });
+      const lastGood = route?.distance_km != null;
       if (Object.hasOwn(blockedImports, drive.id)) issues.push({
         kind: 'sync', label: 'Google edit needs correction',
         detail: lastGood ? 'The plan still uses the previous trip estimate.' :
           'Correct the Google event or edit the drive in EnergyManager.'
       });
-      if (!drive.deleted && !drive.series_master && (route?.error || route?.warning)) issues.push({
+      if (route?.error || route?.warning) issues.push({
         kind: 'route', label: route.error ? 'Couldn’t calculate the route' : 'Travel time warning',
         detail: route.error ? userMessage(route.error, 'Route unavailable').replace(/\.$/, '') + (lastGood ?
           '. The plan still uses the previous trip estimate.' : '. No new trip estimate is available.') :
           'Travel time exceeds the allotted duration by more than 10 minutes.',
         retry: Boolean(route.error)
       });
-      const displayable = !drive.deleted && !drive.series_master;
-      if (displayable || issues.length) events.set(drive.id, {
+      events.set(drive.id, {
         id: drive.id, title: drive.title, start: drive.start, end: drive.end, calendarId: driveCalendar,
-        drive: drive.deleted ? null : drive, match, displayable, issues
+        drive, match, issues
       });
     }
     for (const [id, info] of Object.entries(blockedImports)) {
@@ -593,6 +615,9 @@ export class TripCalendarPage {
       const update = updates.get(match.id);
       if (match.missing) issues.push({kind: 'source', label: 'Source match missing',
         detail: 'Keep its drives or remove them.'});
+      else if (match.incomplete) issues.push({kind: 'sync',
+        label: (match.incomplete === 'back' ? 'Return' : 'Outbound') + ' drive unconfirmed',
+        detail: 'Check Google Calendar' + (match.expired ? '.' : ' or regenerate drives.')});
       else if (match.error && !match.expired) issues.push({kind: 'route', label: 'Couldn’t calculate the route',
         detail: routeDiagnosis(match.failure)});
       else if (match.place_warning) issues.push({kind: 'route', label: 'Place name unavailable',
@@ -628,7 +653,7 @@ export class TripCalendarPage {
           .map(value => value <= .04045 ? value / 12.92 : ((value + .055) / 1.055) ** 2.4);
         const light = channels[0] * .2126 + channels[1] * .7152 + channels[2] * .0722 > .179;
         this.calendar.addEvent({
-          id: item.id, title: item.title, start: item.start, end: item.end, editable: Boolean(item.drive),
+          id: item.id, title: item.title, start: item.start, end: item.end, editable: Boolean(info.editable && item.drive),
           backgroundColor: color, borderColor: color, textColor: light ? '#000' : '#fff'
         });
       }
@@ -640,7 +665,7 @@ export class TripCalendarPage {
   calendarColor(id) {
     const color = this.display[id]?.color;
     if (/^#[0-9a-f]{6}$/i.test(color)) return color;
-    return id === (this.info.calendar || localCalendar) ? '#167b76' :
+    return id === this.info.calendar ? '#167b76' :
       (this.info.referee_selected || []).includes(id) ? '#6551a2' : '#718096';
   }
 
@@ -732,6 +757,7 @@ export class TripCalendarPage {
     if (match && !match.removed && !match.missing) {
       const message = match.queued ? 'Regeneration queued.' :
         match.expired ? 'Regeneration ends three hours after kickoff.' :
+        match.incomplete ? 'Check Google Calendar for missing drives.' :
         match.error ? 'Couldn’t calculate the route.' : match.last_attempt ? 'Both drives regenerated.' : '';
       if (reviewStatus.textContent !== message) reviewStatus.textContent = message;
     }
@@ -746,12 +772,12 @@ export class TripCalendarPage {
       ${match && !match.removed && (!match.missing || (match.expired && match.error)) ?
         this.matchDetails(match, current.drive) : ''}
       <div class="trip-actions">
-        ${current.drive ? '<button type="button" data-edit-drive>Edit drive</button>' : ''}
+        ${this.info.editable && current.drive ? '<button type="button" data-edit-drive>Edit drive</button>' : ''}
         ${current.issues.some(issue => issue.retry) ? '<button type="button" data-retry-sync>Retry</button>' : ''}
-        ${match && !match.missing && !match.removed && !match.expired ?
+        ${this.info.editable && match && !match.missing && !match.removed && !match.expired ?
           `<button type="button" data-match="${esc(match.id)}" data-operation="regenerate"
             ${match.queued ? 'disabled' : ''}>Regenerate drives</button>` : ''}
-        ${current.match?.missing && !current.match.removed ?
+        ${this.info.editable && current.match?.missing && !current.match.removed ?
           `<button type="button" data-match="${esc(current.match.id)}" data-operation="retain">Keep drives</button>
           <button type="button" data-match="${esc(current.match.id)}" data-operation="remove">Remove drives</button>` : ''}
       </div>` : '';
@@ -768,9 +794,9 @@ export class TripCalendarPage {
     const legs = match.projected_legs || [];
     const projection = legs.length === 2 ? 'Both drives have trip estimates.' :
       legs.length ? 'Only the ' + legs[0] + ' drive has a trip estimate.' :
-      match.legacy_projection ? 'The plan still uses the previous trip estimate.' :
-        'No new trip estimate is available.';
+      'No trip estimate is available.';
     const retry = match.expired ? 'No more retries. The three-hour limit after kickoff has passed.' :
+      match.incomplete ? 'Use Regenerate drives to check and complete the pair.' :
       match.queued ? 'Waiting for the route calculation.' :
       match.retry_at ? 'Next retry ' + this.eventTime(match.retry_at) + '.' :
       match.error ? 'No retry scheduled before the three-hour cutoff.' :
@@ -787,14 +813,17 @@ export class TripCalendarPage {
   }
 
   open(drive = null, start = null, end = null) {
-    if (!this.state) return;
+    if (!this.state || !this.info.editable) return;
+    const series = drive?.series && this.series?.[drive.series];
+    this.target = {calendar: this.info.calendar, event_id: drive?.event_id, revision: drive?.revision,
+      series_revision: series?.revision};
     this.current = drive ? structuredClone(drive) : null;
     this.selectedPlaces = {};
     this.tokens = {};
     this.searchSequence = {};
     const begin = start || new Date(Date.parse(this.state.now) + 86400000).toISOString();
     const finish = end || new Date(Date.parse(begin) + 3600000).toISOString();
-    const previous = this.info?.trips.filter(item => !item.deleted && !item.series_master && Date.parse(item.end) <=
+    const previous = [...this.info.trips, ...(this.extra || [])].filter(item => Date.parse(item.end) <=
       Date.parse(begin)).sort((a, b) => Date.parse(b.end) - Date.parse(a.end))[0];
     const values = {
       mode: drive?.mode || 'routed',
@@ -812,14 +841,15 @@ export class TripCalendarPage {
     for (const key of ['start', 'end']) {
       this.picker.setValue(this.form.elements[key], drive?.[key] || (key === 'start' ? begin : finish));
     }
-    const rule = drive?.series && this.info.series[drive.series]?.rule;
+    const rule = series?.rule;
     this.picker.setValue(this.form.elements.until, rule?.until);
     if (rule) {
       this.form.elements.weeks.value = rule.weeks;
       rule.weekdays.forEach(day => this.form.elements['day' + day].checked = true);
     }
     this.root.querySelector('[data-title]').textContent = drive ? 'Edit drive' : 'New drive';
-    this.form.querySelector('[data-scope]').hidden = !drive?.series;
+    this.form.querySelector('[data-scope]').hidden = !rule;
+    this.form.elements.reverse_recurring.closest('label').hidden = !rule;
     this.form.querySelector('[data-repeat]').hidden = !!drive && !drive.series;
     this.form.querySelector('[data-delete]').hidden = this.form.querySelector('[data-reverse]').hidden = !drive;
     this.form.querySelector('[data-reverse-options]').hidden = true;
@@ -831,6 +861,7 @@ export class TripCalendarPage {
     this.form.querySelectorAll('[data-results]').forEach(node => node.replaceChildren());
     this.toggle();
     if (!this.editor.open) this.editor.showModal();
+    this.renderStatus();
     this.editor.scrollTop = 0;
   }
 
@@ -871,6 +902,7 @@ export class TripCalendarPage {
       end = this.instant('end');
     }
     const body = {
+      ...this.target,
       mode: f.mode.value,
       timing,
       start,
@@ -883,7 +915,6 @@ export class TripCalendarPage {
       destination_city: this.selectedPlaces.destination?.city || (f.destination.value.trim() === this.current
         ?.destination ? this.current?.destination_city : '') || ''
     };
-    if (this.current) body.revision = this.current.revision;
     if (f.repeat.value === 'yes' || f.scope.value === 'following') {
       body.rule = {
         weeks: Number(f.weeks.value),
@@ -893,7 +924,7 @@ export class TripCalendarPage {
         }, (_, i) => i).filter(i => f['day' + i].checked)
       };
       body.scope = f.scope.value;
-      const originalRule = this.current?.series && this.info.series[this.current.series]?.rule;
+      const originalRule = this.current?.series && this.series?.[this.current.series]?.rule;
       if (originalRule?.week_start != null) body.rule.week_start = originalRule.week_start;
     }
     await this.api(this.current ? `ev/drives/${this.current.id}` : 'ev/drives', 'POST', body);
@@ -903,15 +934,15 @@ export class TripCalendarPage {
 
   async move(change) {
     this.gestureActive = false;
-    if (this.busy) {
+    const original = this.events.get(change.event.id)?.drive;
+    if (this.busy || !original || !this.info.editable) {
       change.revert();
       return;
     }
-    const original = this.info.trips.find(item => item.id === change.event.id);
     this.pending = true;
     try {
       await this.api(`ev/drives/${original.id}`, 'POST', {
-        ...original,
+        calendar: this.info.calendar, event_id: original.event_id, revision: original.revision,
         timing: 'fixed',
         start: change.event.start.toISOString(),
         end: change.event.end.toISOString()

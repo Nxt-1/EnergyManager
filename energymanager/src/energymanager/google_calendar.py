@@ -1,4 +1,4 @@
-"""Direct Calendar API transport; callers supply OAuth and own durable sync state."""
+"""Google Calendar transport for trips and read-only source calendars."""
 
 from __future__ import annotations
 
@@ -17,6 +17,11 @@ calendar_request_guard: ContextVar[Callable[[], bool] | None] = ContextVar("cale
 
 class SupersededCalendarRequest(RuntimeError):
     """The dedicated calendar changed before the request was sent."""
+
+
+def check_calendar() -> None:
+    if (guard := calendar_request_guard.get()) is not None and not guard():
+        raise SupersededCalendarRequest("The selected calendar changed. Reopen it before editing.")
 
 
 class CalendarError(RuntimeError):
@@ -46,8 +51,7 @@ class GoogleCalendarClient:
         etag: str | None = None,
     ) -> dict[str, Any]:
         # Authorization may have awaited an access token after the sync operation began.
-        if (guard := calendar_request_guard.get()) is not None and not guard():
-            raise SupersededCalendarRequest
+        check_calendar()
         headers = {"Authorization": f"Bearer {self.token}"}
         if etag:
             headers["If-Match"] = etag
@@ -57,6 +61,7 @@ class GoogleCalendarClient:
                 method, self.base_url + path, json=body, params=params, headers=headers, allow_redirects=False
             ) as response,
         ):
+            check_calendar()
             if response.status >= 300:
                 # Never expose provider responses, tokens or private appointment details as errors.
                 raise CalendarError(response.status)
@@ -67,6 +72,7 @@ class GoogleCalendarClient:
                 content.extend(chunk)
                 if len(content) > 8 * 1024 * 1024:
                     raise ValueError("Calendar page exceeds the response size limit")
+            check_calendar()
             document = json.loads(content)
             if not isinstance(document, dict):
                 raise ValueError("Invalid Calendar response")
@@ -76,82 +82,45 @@ class GoogleCalendarClient:
     def events_path(calendar: str) -> str:
         return "/calendars/" + quote(calendar, safe="") + "/events"
 
-    async def calendars(self) -> list[dict[str, Any]]:
+    async def pages(self, path: str, **params: str) -> list[dict[str, Any]]:
+        """Only return a complete result. An invalid page must never look like an empty calendar."""
         result: list[dict[str, Any]] = []
-        params = {"maxResults": "250"}
+        seen: set[str] = set()
         while True:
-            page = await self.request("GET", "/users/me/calendarList", params=params)
-            result.extend(page.get("items", []))
-            if not page.get("nextPageToken"):
-                return result
-            params["pageToken"] = page["nextPageToken"]
-
-    async def changes(self, calendar: str, token: str | None = None) -> tuple[list[dict[str, Any]], str]:
-        """Return a complete multi-page delta; callers commit token only with all changes."""
-        params = {"maxResults": "250", "showDeleted": "true"}
-        if token:
-            params["syncToken"] = token
-        result: list[dict[str, Any]] = []
-        pages = set()
-        while True:
-            page = await self.request("GET", self.events_path(calendar), params=params)
-            items = page.get("items", [])
-            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-                raise ValueError("Invalid Calendar event page")
+            page = await self.request("GET", path, params={"maxResults": "250", **params})
+            items = page.get("items")
+            if items is None and page.get("kind") in ("calendar#events", "calendar#calendarList"):
+                items = []
+            if not isinstance(items, list) or any(
+                not isinstance(item, dict) or not isinstance(item.get("id"), str) or not item["id"]
+                for item in items
+            ):
+                raise ValueError("Invalid Google Calendar page")
             result.extend(items)
-            if not page.get("nextPageToken"):
-                next_token = page.get("nextSyncToken")
-                if not isinstance(next_token, str) or not next_token:
-                    raise ValueError("Calendar response has no reconciliation token")
-                return result, next_token
-            next_page = page["nextPageToken"]
-            if next_page in pages:
-                raise ValueError("Repeated Calendar event page")
-            pages.add(next_page)
-            params["pageToken"] = next_page
+            token = page.get("nextPageToken")
+            if token is None:
+                return result
+            if not isinstance(token, str) or not token or token in seen:
+                raise ValueError("Invalid Google Calendar page token")
+            seen.add(token)
+            params["pageToken"] = token
+
+    async def calendars(self) -> list[dict[str, Any]]:
+        return await self.pages("/users/me/calendarList")
 
     async def get(self, calendar: str, identity: str) -> dict[str, Any]:
         return await self.request("GET", self.events_path(calendar) + "/" + quote(identity, safe=""))
 
     async def window(self, calendar: str, start: str, end: str) -> list[dict[str, Any]]:
-        params = {"timeMin": start, "timeMax": end, "singleEvents": "true", "maxResults": "250"}
-        result: list[dict[str, Any]] = []
-        while True:
-            page = await self.request("GET", self.events_path(calendar), params=params)
-            result.extend(page.get("items", []))
-            if not page.get("nextPageToken"):
-                return result
-            params["pageToken"] = page["nextPageToken"]
+        return await self.pages(
+            self.events_path(calendar), timeMin=start, timeMax=end, singleEvents="true", showDeleted="false"
+        )
 
     async def referee_instances(
         self, calendar: str, master: str, start: str, end: str | None
     ) -> list[dict[str, Any]]:
         path = self.events_path(calendar) + "/" + quote(master, safe="") + "/instances"
-        params = {"timeMin": start, "maxResults": "250"}
-        if end:
-            params["timeMax"] = end
-        events: list[dict[str, Any]] = []
-        pages = set()
-        while True:
-            page = await self.request("GET", path, params=params)
-            items = page.get("items", [] if page.get("kind") == "calendar#events" else None)
-            if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
-                raise ValueError("Invalid Calendar instance page")
-            events.extend(items)
-            token = page.get("nextPageToken")
-            if not token:
-                return events
-            if token in pages:
-                raise ValueError("Repeated Calendar instance page")
-            pages.add(token)
-            params["pageToken"] = token
-
-    async def instance(self, calendar: str, master: str, original_start: str) -> dict[str, Any]:
-        return await self.request(
-            "GET",
-            self.events_path(calendar) + "/" + quote(master, safe="") + "/instances",
-            params={"originalStart": original_start, "showDeleted": "true", "maxResults": "10"},
-        )
+        return await self.pages(path, timeMin=start, **({"timeMax": end} if end else {}))
 
     async def write(self, calendar: str, event: dict[str, Any], etag: str | None = None) -> dict[str, Any]:
         if etag:

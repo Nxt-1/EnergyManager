@@ -1,7 +1,6 @@
 """Read Google referee fixtures and translate their durable occurrence identities."""
 
-from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 import re
 from typing import Any
@@ -16,17 +15,6 @@ SOURCE_WINDOW = timedelta(days=90)
 
 def occurrence_key(uid: str, occurrence: str) -> str:
     return sha256(f"{uid}\n{occurrence}".encode()).hexdigest()[:32]
-
-
-def legacy_occurrences(raw: str, zones: Iterable[str]) -> set[str]:
-    """The legacy parser serialized floating or TZID recurrence IDs without their zone."""
-    if not raw:
-        return {""}
-    utc = raw.endswith("Z")
-    wall = datetime.strptime(raw.removesuffix("Z"), "%Y%m%dT%H%M%S")
-    if utc:
-        return {wall.replace(tzinfo=UTC).isoformat()}
-    return {wall.replace(tzinfo=ZoneInfo(zone)).astimezone(UTC).isoformat() for zone in zones}
 
 
 def event_time(value: dict[str, Any]) -> datetime | None:
@@ -83,7 +71,7 @@ async def referee_events(
     client: GoogleCalendarClient, calendar: str, now: datetime
 ) -> tuple[list[dict[str, Any]], set[str]]:
     """Read raw items for one-offs, exceptions and rules, then expand each timed master in Google."""
-    raw, _ = await client.changes(calendar)
+    raw = await client.pages(client.events_path(calendar), showDeleted="true")
     masters = {item["id"]: item for item in raw if item.get("recurrence") and item.get("status") != "cancelled"}
     rolling_uids = {item["iCalUID"] for item in masters.values() if unbounded(item["recurrence"])}
     events = []

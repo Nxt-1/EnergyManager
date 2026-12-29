@@ -93,7 +93,7 @@ def test_last_goal_retirement_stays_empty_on_restart_without_injecting_demo_goal
     app.store.close()
 
 
-@pytest.mark.parametrize("case", ["underway", "unknown_return", "external_return", "future", "calendar", "routed"])
+@pytest.mark.parametrize("case", ["underway", "unknown_return", "external_return", "future", "google"])
 def test_retirement_preserves_active_requirements_and_source_owned_records(tmp_path, case):
     snapshot = tiny()
     now = snapshot.observation.at
@@ -105,9 +105,8 @@ def test_retirement_preserves_active_requirements_and_source_owned_records(tmp_p
         goal = replace(goal, distance_km=1000, return_at=now - timedelta(minutes=1))
     elif case == "future":
         goal = replace(goal, deadline=now + timedelta(minutes=1))
-    elif case in ("calendar", "routed"):
-        goal = replace(goal, id="calendar-fixture" if case == "calendar" else "journey-fixture",
-                       return_at=now - timedelta(minutes=1))
+    elif case == "google":
+        goal = replace(goal, id="drive-fixture", return_at=now - timedelta(minutes=1))
     app = Application(open_store(tmp_path / "synthetic-active"), snapshot=snapshot)
     app.now = lambda: now
     app.goals = (goal,)
@@ -115,7 +114,7 @@ def test_retirement_preserves_active_requirements_and_source_owned_records(tmp_p
     assert app.goals == (goal,)
     assert not app.requested.is_set()
     projected = {g["id"] for g in app.state()["goals"]}
-    assert (goal.id in projected) == (case not in ("calendar", "routed"))
+    assert (goal.id in projected) == (case != "google")
     app.store.close()
 
 

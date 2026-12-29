@@ -1758,7 +1758,7 @@ test('EV page mounts the trip calendar alongside the EV controls and forecast', 
       assert.ok(root.innerHTML.includes('data-ev-remove="'+id+'"'));
     }
     assert.doesNotMatch(root.innerHTML, /data-ev-edit="near"|Later <goal>/);
-    state.trip_calendar = {enabled:true};
+    state.trip_calendar = {calendar:'synthetic-ev'};
     page.render(state);
     assert.match(root.innerHTML, /data-ev-edit="near"/);
     assert.match(root.innerHTML, /Later &lt;goal&gt;/);
@@ -2952,14 +2952,72 @@ test('Diagnostics never drops a human action while status polling is in flight',
   assert.equal(page.job.state, 'running');
 });
 
-test('match details distinguish legacy, retry, expiry and optional Places results in local time', () => {
+test('calendar outages show confirmed coverage and disable creating and moving drives', async () => {
+  const page = Object.create(TripCalendarPage.prototype);
+  const status = {}, button = {};
+  page.state = {now: '2026-12-17T10:00:00Z', policy: {timezone: 'Europe/Brussels'}};
+  page.root = {querySelector: () => button, querySelectorAll: () => [status]};
+  page.info = {sync: 'unavailable', calendar: 'ev', editable: false,
+    last_read: '2026-12-17T09:00:00Z', until: '2026-12-24T09:00:00Z'};
+  page.renderStatus();
+  assert.equal(button.disabled, true);
+  assert.match(status.textContent, /Last refreshed 17\/12\/2026 10:00.*24\/12\/2026 10:00/);
+  page.open();
+  assert.equal(page.current, undefined);
+  page.editor = page.connection = {};
+  page.events = new Map([['drive', {drive: {id: 'drive'}}]]);
+  let reverted = false;
+  await page.move({event: {id: 'drive'}, revert: () => { reverted = true; }});
+  assert.ok(reverted);
+  page.state.now = page.info.until;
+  page.renderStatus();
+  assert.match(status.textContent, /Trip readiness unknown/);
+  page.info = {calendar: '', editable: false};
+  page.renderStatus();
+  assert.match(status.textContent, /Connect Google Calendar/);
+  assert.doesNotMatch(status.textContent, /confirmed drives|pending/);
+});
+
+test('calendar change disables the open editor and dragging targets the displayed Google instance', async () => {
+  const page = Object.create(TripCalendarPage.prototype);
+  const submit = {}, message = {};
+  page.root = {querySelector: () => ({}), querySelectorAll: () => []};
+  page.form = {querySelector: () => message, querySelectorAll: () => [submit]};
+  page.info = {editable: true, calendar: 'first', sync: 'synchronized'};
+  page.calendar = {};
+  page.editor = {open: true};
+  page.connection = {};
+  page.target = {calendar: 'first'};
+  await page.update({trip_calendar: {...page.info, calendar: 'second'}});
+  assert.equal(submit.disabled, true);
+  assert.match(message.textContent, /changed/);
+  assert.equal(page.target.calendar, 'first');
+
+  page.editor.open = false;
+  const drive = {id: 'extra', event_id: 'google-instance', revision: '"etag"'};
+  page.events = new Map([[drive.id, {drive}]]);
+  page.info = page.state.trip_calendar;
+  const calls = [];
+  page.api = async (...args) => { calls.push(args); };
+  page.reload = async () => {};
+  const start = new Date('2026-12-29T09:00:00Z'), end = new Date('2026-12-29T10:00:00Z');
+  await page.move({event: {id: drive.id, start, end}, revert() {assert.fail('Move rejected');}});
+  assert.deepEqual(calls, [['ev/drives/extra', 'POST', {
+    calendar: 'second', event_id: drive.event_id, revision: drive.revision,
+    start: start.toISOString(), end: end.toISOString(), timing: 'fixed'
+  }]]);
+});
+
+test('match details distinguish retry, expiry, partial writes and optional Places results in local time', () => {
   const page = Object.create(TripCalendarPage.prototype);
   page.state = {policy: {timezone: 'Europe/Brussels'}};
   const match = {error: 'unknown', projected_legs: [], retry_at: '2026-12-17T13:05:00Z'};
   const legacy = page.matchDetails(match, true);
   assert.match(legacy, /The cause wasn’t recorded/);
   assert.match(legacy, /Last attempt unknown/);
-  assert.match(legacy, /No new trip estimate/);
+  assert.match(legacy, /No trip estimate/);
+  assert.match(page.matchDetails({incomplete: 'back', projected_legs: ['outbound']}, true),
+    /Only the outbound.*Regenerate drives/);
   assert.ok(legacy.includes('Next retry 17/12/2026 14:05.'));
   assert.doesNotMatch(page.matchDetails({...match, expired: true}, true), /Next retry/);
   const warning = page.matchDetails({
@@ -2985,7 +3043,7 @@ test('referee expiry refreshes open details and leaves independent issues on hid
     event: {title: 'Synthetic match ' + day, start: '2026-12-' + day + 'T09:00:00Z', calendars: ['referee']}
   });
   const info = page.info = {calendar: 'drives', referee_selected: ['referee'], selected: [], resolved: {},
-    matches: [legacy('05'), legacy('12')], trips: [], notices: [], failed_exports: []};
+    matches: [legacy('05'), legacy('12')], trips: [], notices: [], editable: true};
   const toggle = element('[data-issues-toggle]');
   const list = element('[data-issues-list]');
   const detail = element('[data-event-detail]');
@@ -2999,7 +3057,7 @@ test('referee expiry refreshes open details and leaves independent issues on hid
   assert.doesNotMatch(detail.innerHTML, /fresh attempt|Regenerate drives/);
 
   const match = {...legacy('17'), expired: false, last_attempt: '2026-12-17T08:30:00Z',
-    failure: {leg: 'return', stage: 'routes', code: 'provider', http_status: 503}, legacy_projection: true};
+    failure: {leg: 'return', stage: 'routes', code: 'provider', http_status: 503}};
   info.matches.push(match, {...legacy('20'), expired: false});
   page.renderEvents();
   assert.equal(toggle.textContent, 'Issues (2)');
@@ -3013,17 +3071,17 @@ test('referee expiry refreshes open details and leaves independent issues on hid
   assert.doesNotMatch(list.innerHTML, /Synthetic match 17/);
   assert.match(detail.innerHTML, /Return .*Routes .*HTTP 503.*Service unavailable/);
   assert.ok(detail.innerHTML.includes(page.eventTime(match.last_attempt)));
-  assert.match(detail.innerHTML, /plan still uses the previous trip estimate/);
+  assert.match(detail.innerHTML, /No trip estimate/);
   assert.doesNotMatch(detail.innerHTML, /Try again|Next retry|Regenerate drives/);
 
   info.notices.push({kind: 'match_changed', trip: '17', key: 'change'});
   info.matches[1].missing = true;
   info.trips.push({id: 'drive', title: 'Synthetic drive', source: '17'});
-  info.failed_exports.push('drive');
+  info.matches.push({...legacy('21'), expired: false, error: null, incomplete: 'back'});
   page.renderEvents();
   assert.equal(toggle.textContent, 'Issues (4)');
   assert.match(list.innerHTML, /Source match missing/);
-  assert.match(list.innerHTML, /Sync failed/);
+  assert.match(list.innerHTML, /Return drive unconfirmed/);
   assert.match(list.innerHTML, /Match updated/);
   assert.match(detail.innerHTML, /Dismiss/);
   assert.match(detail.innerHTML, /HTTP 503/);

@@ -19,7 +19,7 @@ from energymanager.ev_learning import events, replay, vehicle_entities
 from energymanager.store import StorageUnavailable
 from pg_fixture import archived, open_store
 from energymanager.web import create_web
-from test_trip_calendar import SyntheticRoutes, SyntheticHome, drive
+from test_trip_calendar import SyntheticRoutes, SyntheticHome, connected_calendar, drive
 
 NOW = datetime(2026, 11, 12, 9, tzinfo=UTC)
 T = NOW.timestamp()
@@ -264,7 +264,7 @@ def authority(app):
     return deepcopy((app.revision, app.planning_request_id, app.requested.is_set(), app.planning_activity,
                      app.snapshot, app.goals, app.observation, app.ev_progress.state, app.controller.ev_task,
                      app.ev_valid, app.current_command, app.last_command, app.actuator.enabled,
-                     app.trips.data, app.trips.trips.state,
+                     app.trips.data,
                      [(g.withdrawal(app.policy), g.target(app.snapshot.capabilities, app.policy)) for g in app.goals],
                      app.store.connection.execute("SELECT * FROM state WHERE key NOT LIKE 'ev_consumption%' ORDER BY key").fetchall(),
                      app.store.connection.execute("SELECT * FROM events ORDER BY sequence").fetchall()))
@@ -456,8 +456,8 @@ async def test_same_routes_targets_and_control_with_and_without_learning(configu
     app.now = lambda: NOW - timedelta(minutes=10)
     app.ha = SyntheticHome()
     app.trips.router = SyntheticRoutes()
-    app.trips.upsert(drive(start=NOW.isoformat(), end=(NOW + timedelta(minutes=45)).isoformat()))
-    await app.trips.refresh_routes()
+    async with connected_calendar(app):
+        await app.trips.edit("save", drive(start=NOW.isoformat(), end=(NOW + timedelta(minutes=45)).isoformat()))
     await asyncio.gather(*app.protective_tasks)
     assert app.goals
     app.forecast.pv = SimpleNamespace(generated_at_utc=NOW - timedelta(minutes=15))
@@ -492,8 +492,8 @@ async def test_same_routes_targets_and_control_with_and_without_learning(configu
         control.now = app.now
         control.ha = SyntheticHome()
         control.trips.router = SyntheticRoutes()
-        control.trips.upsert(drive(start=NOW.isoformat(), end=(NOW + timedelta(minutes=45)).isoformat()))
-        await control.trips.refresh_routes()
+        async with connected_calendar(control):
+            await control.trips.edit("save", drive(start=NOW.isoformat(), end=(NOW + timedelta(minutes=45)).isoformat()))
         await asyncio.gather(*control.protective_tasks)
         await control.trips.refresh_routes()
         assert routes == control.trips.router.calls

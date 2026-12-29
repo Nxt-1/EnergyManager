@@ -1,10 +1,8 @@
 """Exercise the real adapters against local, explicitly synthetic HTTP endpoints."""
 
 import asyncio
-from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
-from uuid import UUID
 
 import aiohttp
 from aiohttp import web
@@ -12,11 +10,11 @@ from aiohttp.test_utils import TestClient, TestServer
 import pytest
 
 from energymanager.calendar_oauth import AuthorizedCalendar, CalendarOAuth
-from energymanager.domain import instant
 from energymanager.google_calendar import GoogleCalendarClient
 from energymanager.service import Application
 from pg_fixture import open_store
-from energymanager.trip_sync import TripSync
+from energymanager.google_calendar import SupersededCalendarRequest
+from test_trip_calendar import connected_calendar, drive, SyntheticRoutes, SyntheticHome
 from energymanager.web import create_web
 from tools.trip_calendar_preview import SyntheticProviders
 
@@ -55,7 +53,7 @@ async def test_connect_endpoint_switches_writer_and_preserves_saved_context(tmp_
     app = Application(store)
     async with TestServer(provider) as endpoint, TestClient(TestServer(create_web(app))) as client:
         owner = app.trips
-        owner.sync.client.base_url = str(endpoint.make_url("/calendar/v3"))
+        owner.client.base_url = str(endpoint.make_url("/calendar/v3"))
         owner.oauth.token_url = str(endpoint.make_url("/token"))
         owner.oauth.data.update(
             client_id="synthetic-client",
@@ -71,7 +69,7 @@ async def test_connect_endpoint_switches_writer_and_preserves_saved_context(tmp_
         assert response.status == 200 and refreshes == ["refresh_token"]
         for invalid in ("synthetic-work", "synthetic-missing"):
             assert (await action(action="connect", calendar=invalid)).status == 400
-            assert store.get("ev_trips_v1")["binding"] == "synthetic-a"
+            assert store.get("trip_calendar_v1")["calendar"] == "synthetic-a"
         response = await action(action="connect", calendar="synthetic-b")
         body = await response.json()
         assert response.status == 200 and body["calendar"] == "synthetic-b"
@@ -93,8 +91,6 @@ async def test_switch_prevents_a_delayed_authorized_write_from_reaching_old_http
     app = Application(store)
     app.now = lambda: now
     owner = app.trips
-    owner.upsert({"mode": "distance_only", "timing": "fixed", "manual_km": 10,
-                  "start": "2026-11-15T09:00:00Z", "end": "2026-11-15T10:00:00Z"})
     waiting_for_token, token_ready = asyncio.Event(), asyncio.Event()
     token_calls = 0
 
@@ -111,181 +107,103 @@ async def test_switch_prevents_a_delayed_authorized_write_from_reaching_old_http
         oauth.access_token = access_token
         client = AuthorizedCalendar(oauth)
         client.base_url = str(endpoint.make_url("/calendar/v3"))
-        sync = TripSync(owner.trips, client)
-        sync.connect("synthetic-a", now)
-        task = asyncio.create_task(sync.reconcile())
+        owner.client = client
+        await owner.connect("synthetic-a", [], [], {})
+        task = asyncio.create_task(owner.edit("save", distance()))
         await asyncio.wait_for(waiting_for_token.wait(), timeout=2)
-        sync.connect("synthetic-b", now)
+        await owner.connect("synthetic-b", [], [], {})
         token_ready.set()
-        await task
-        await sync.reconcile()
+        with pytest.raises(SupersededCalendarRequest):
+            await task
         assert not old.events and [method for method, _ in old.calls] == ["GET"]
-        assert len(new.events) == 1 and not owner.trips.pending()
+        assert not new.events and not owner.drives and owner.calendar == "synthetic-b"
+        with pytest.raises(ValueError, match="calendar changed"):
+            await owner.edit("save", {**distance(), "calendar": "synthetic-a"})
     store.close()
 
 
-@pytest.mark.asyncio
-async def test_switch_publishes_future_trips_and_series_to_new_calendar(tmp_path, monkeypatch):
-    store = open_store(tmp_path / "synthetic")
+def distance(**changes):
+    return drive(mode="distance_only", manual_km=20, **changes)
+
+
+def synthetic(store):
     app = Application(store)
-    app.goals = ()
-    app.request_plan = lambda reason, **kwargs: {"requested": False}
     app.now = lambda: datetime(2026, 11, 12, 9, tzinfo=UTC)
-    owner = app.trips
-    fake = SwitchCalendars()
-    old, new = fake.destinations.values()
-    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        client = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3")))
-        sync = owner.sync = TripSync(owner.trips, client)
-        sync.connect("synthetic-a", app.now())
-        drive = {"mode": "distance_only", "timing": "fixed", "manual_km": 20}
-
-        def dated(day, start=9, end=10):
-            return {**drive, "start": f"2026-11-{day:02d}T{start:02d}:00:00Z",
-                    "end": f"2026-11-{day:02d}T{end:02d}:00:00Z"}
-
-        past = owner.upsert(dated(12))
-        active = owner.upsert(dated(19, 8, 10))
-        future = owner.upsert(dated(29))
-        removed = owner.upsert(dated(28))
-        # The persisted outbox sorts by ID. Force the master after its exceptions.
-        monkeypatch.setattr("energymanager.trip_calendar.uuid4", lambda: UUID("ffffffff-ffff-4fff-bfff-ffffffffffff"))
-        master = owner.upsert({**dated(15), "rule": {"weeks": 1, "weekdays": [6], "until": "2026-12-13"}})
-        master_id = "em" + master["id"]
-        owner.expand(app.now(), app.now() + timedelta(days=35))
-        children = {item["occurrence"]: item for item in owner.trips.state["trips"].values() if item.get("series")}
-        moved = children["2026-11-15"]
-        owner.upsert({**moved, **dated(23), "manual_km": 21}, moved["id"])
-        historical = children["2026-11-22"]
-        owner.upsert({**historical, **dated(18), "manual_km": 22}, historical["id"])
-        exception = children["2026-11-29"]
-        owner.upsert({**exception, "manual_km": 44}, exception["id"])
-        await sync.reconcile()
-        assert sync.status == "synchronized"
-        await sync.renew_channel("https://synthetic.invalid/push", app.now() + timedelta(days=7))
-        old_channel = deepcopy(sync.state["channel"])
-        old_events = deepcopy(old.events)
-        old_calls = list(old.calls)
-
-        app.now = lambda: datetime(2026, 11, 19, 9, tzinfo=UTC)
-        owner.delete(removed["id"])
-        owner.delete(children["2026-12-06"]["id"])
-        owner.upsert({**future, "manual_km": 35}, future["id"])
-        owner.project()
-        planned = deepcopy(app.goals)
-        local = deepcopy(owner.trips.state["trips"])
-        sync.connect("synthetic-b", app.now())
-        assert sync.state["token"] is None and not sync.state["remote"]
-        assert not sync.webhook({
-            "X-Goog-Channel-ID": old_channel["id"],
-            "X-Goog-Resource-ID": old_channel["resourceId"],
-            "X-Goog-Channel-Token": old_channel["token"],
-        })
-        # Restart through the durable switch before making any request to B.
-        owner.trips = type(owner.trips)(store)
-        assert owner.trips.pending()[-1]["id"] == master["id"]
-        sync = owner.sync = TripSync(owner.trips, client)
-        await sync.reconcile()
-        assert sync.status == "synchronized"
-        await sync.renew_channel("https://synthetic.invalid/push", app.now())
-        assert sync.state["channel"]["id"] != old_channel["id"]
-        assert ("POST", "/calendar/v3/channels/stop") in fake.calls
-        assert not sync.state["retired_channels"]
-        assert not owner.trips.pending()
-        assert old.events == old_events and old.calls == old_calls
-        assert all("em" + item["id"] not in new.events for item in (past, active, removed))
-        assert new.events["em" + future["id"]]["extendedProperties"]["private"]["em_km"] == "35"
-        assert new.events[master_id]["start"]["dateTime"].startswith("2026-11-22")
-        assert "UNTIL=" in new.events[master_id]["recurrence"][0]
-        assert new.events["em" + moved["id"]]["start"]["dateTime"].startswith("2026-11-23")
-        assert new.events[master_id + "_20261122"]["status"] == "cancelled"
-        assert new.events[master_id + "_20261129"]["extendedProperties"]["private"]["em_km"] == "44"
-        assert new.events[master_id + "_20261206"]["status"] == "cancelled"
-        assert all(
-            instant(event["start"]["dateTime"]) > app.now()
-            for event in new.events.values() if event.get("status") != "cancelled"
-        )
-        writes = len([call for call in new.calls if call[0] != "GET"])
-        sync.connect("synthetic-b", app.now() + timedelta(days=2))
-        await sync.reconcile()
-        owner.adopt_series()
-        owner.project()
-        assert len([call for call in new.calls if call[0] != "GET"]) == writes
-        assert owner.trips.state["trips"] == local
-        assert app.goals == planned
-
-        remote = new.events[master_id]
-        new.events[master_id] = new.stamp({**remote, "summary": "SYNTHETIC renamed master"})
-        await sync.reconcile()
-        owner.adopt_series()
-        assert owner.data["series"][master["id"]]["start"] == master["start"]
-        assert owner.trips.state["trips"][master["id"]]["title"] == "SYNTHETIC renamed master"
-        assert owner.trips.state["trips"][past["id"]] == local[past["id"]]
-        assert old.events == old_events and old.calls == old_calls
-    store.close()
+    app.ha = SyntheticHome()
+    app.goals = ()
+    app.trips.router = SyntheticRoutes()
+    return app
 
 
-@pytest.mark.asyncio
 async def test_native_weekly_master_instance_edit_and_delete(tmp_path):
     store = open_store(tmp_path / "synthetic")
-    app = Application(store)
-    app.now = lambda: datetime(2026, 11, 12, 9, tzinfo=UTC)
+    app = synthetic(store)
     owner = app.trips
-    master = owner.upsert(
-        {
-            "mode": "distance_only",
-            "timing": "fixed",
-            "manual_km": 20,
-            "start": "2026-11-15T09:00:00+00:00",
-            "end": "2026-11-15T10:00:00+00:00",
-            "rule": {"weeks": 1, "weekdays": [6], "until": None},
-        }
-    )
-    fake = SyntheticProviders()
-    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        sync = TripSync(
-            owner.trips, GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3")))
-        )
-        owner.sync = sync
-        sync.connect("synthetic-ev")
-        await sync.reconcile()
-        assert sync.status == "synchronized"
-        assert len(fake.events) == 1 and fake.events["em" + master["id"]]["recurrence"]
-        child = next(
-            trip for trip in owner.trips.state["trips"].values() if trip.get("series") == master["id"]
-        )
-        owner.upsert({**child, "manual_km": 44}, child["id"])
-        await sync.reconcile()
-        assert sync.status == "synchronized"
-        instance = next(event for event in fake.events.values() if event.get("recurringEventId"))
+    async with connected_calendar(app) as fake:
+        master = await owner.edit("save", distance(rule={"weeks": 1, "weekdays": [6]}))
+        assert len(fake.events) == 1 and fake.events[master["id"]]["recurrence"]
+        child, = owner.drives.values()
+        assert child["series"] == master["id"]
+        changed = await owner.edit("save", {**child, "manual_km": 44}, child["id"])
+        instance = fake.events[child["event_id"]]
         assert instance["extendedProperties"]["private"]["em_km"] == "44"
-        current = owner.trips.state["trips"][child["id"]]
-        # A routed same-endpoint override can return to calculated distance; for
-        # this distance-only fixture keep positive km until changing its mode.
-        owner.upsert(
-            {
-                **current,
-                "mode": "routed",
-                "origin": "Home",
-                "destination": "Synthetic city",
-                "manual_km": None,
-            },
-            child["id"],
-        )
-        await sync.reconcile()
+        assert len(app.goals) == 1 and app.goals[0].distance_km == 44
+        with pytest.raises(ValueError, match="changed"):
+            await owner.edit("delete", child, child["id"])
+        updated = await owner.edit("save", {**changed, "mode": "routed", "origin": "Home",
+                                          "destination": "Synthetic city", "manual_km": None}, child["id"])
         assert "em_km" not in fake.events[instance["id"]]["extendedProperties"]["private"]
-        owner.delete(child["id"])
-        await sync.reconcile()
+        await owner.edit("delete", updated, child["id"])
         assert fake.events[instance["id"]]["status"] == "cancelled"
-        assert not owner.trips.pending()
-        await sync.renew_channel("https://synthetic.invalid/push", app.now())
-        assert sync.webhook(
-            {
-                "x-goog-channel-id": sync.state["channel"]["id"],
-                "x-goog-resource-id": "synthetic-resource",
-                "x-goog-channel-token": sync.state["channel"]["token"],
-            }
-        )
+        assert await owner.refresh() and not owner.drives and not app.goals
+        assert fake.events[master["id"]].get("status") != "cancelled"
+    store.close()
+
+
+async def test_following_uses_google_original_and_keeps_independent_reverse(tmp_path):
+    store = open_store(tmp_path / "synthetic")
+    app = synthetic(store)
+    owner = app.trips
+    async with connected_calendar(app) as fake:
+        rule = {"weeks": 1, "weekdays": [6, 0]}
+        master = await owner.edit("save", drive(rule=rule))
+        first, second = sorted(owner.drives.values(), key=lambda row: row["start"])
+        assert first["series"] == second["series"] == master["id"]
+        view = await owner.view(app.now(), app.now() + timedelta(days=7))
+        revision = view["series"][master["id"]]["revision"]
+        reverse = await owner.edit("reverse", {**first, "series_revision": revision, "recurring": True}, first["id"])
+        assert reverse["id"] != master["id"]
+        assert fake.events[reverse["id"]]["location"] == "Home"
+        moved = await owner.edit("save", {**second, "start": "2026-11-17T09:00:00Z",
+                                         "end": "2026-11-17T10:00:00Z"}, second["id"])
+        assert moved["original_start"] == second["start"]
+        following = {**moved, "scope": "following", "rule": rule, "destination": "New destination"}
+        with pytest.raises(ValueError, match="series changed"):
+            await owner.edit("save", {**following, "series_revision": "stale"}, moved["id"])
+        replacement = await owner.edit("save", {**following, "series_revision": revision}, moved["id"])
+        assert replacement["id"] not in (master["id"], reverse["id"])
+        assert fake.events[replacement["id"]]["location"] == "New destination"
+        assert "UNTIL=20261115T225959Z" in fake.events[master["id"]]["recurrence"][0]
+        assert any(row["series"] == reverse["id"] for row in owner.drives.values())
+        assert owner.drives[first["id"]]["destination"] == "Synthetic city"
+        assert moved["id"] not in owner.drives
+    store.close()
+
+
+async def test_google_resolves_weekly_dates_over_clock_change(tmp_path):
+    store = open_store(tmp_path / "synthetic")
+    app = synthetic(store)
+    app.now = lambda: datetime(2026, 10, 17, tzinfo=UTC)
+    owner = app.trips
+    async with connected_calendar(app) as provider:
+        await owner.edit("save", distance(start="2026-10-18T07:00:00Z", end="2026-10-18T08:00:00Z",
+                                          rule={"weeks": 1, "weekdays": [6], "until": "2026-11-01"}))
+        calls = len(provider.calls)
+        view = await owner.view(app.now(), app.now() + timedelta(days=23))
+        rows = [*view["trips"], *view["extra"]]
+        assert [row["start"][11:16] for row in rows] == ["07:00", "08:00", "08:00"]
+        assert len(owner.drives) == len(app.goals) == 1
+        assert all(method == "GET" for method, _ in provider.calls[calls:])
     store.close()
 
 
@@ -304,13 +222,13 @@ async def test_oauth_state_pkce_refresh_and_secrets_stay_server_side(tmp_path):
     fake.router.add_post("/token", token)
 
     async def empty_calendar(request):
-        return web.json_response({"nextSyncToken": "synthetic-empty-complete"})
+        return web.json_response({"kind": "calendar#events"})
 
     fake.router.add_get("/empty/calendars/{calendar}/events", empty_calendar)
     store = open_store(tmp_path / "synthetic")
     async with TestServer(fake) as endpoint, aiohttp.ClientSession() as session:
         empty = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/empty")))
-        assert await empty.changes("synthetic") == ([], "synthetic-empty-complete")
+        assert await empty.window("synthetic", "2026-11-12T00:00:00Z", "2026-11-19T00:00:00Z") == []
         oauth = CalendarOAuth(store, session, str(endpoint.make_url("/token")))
         oauth.configure(
             {
@@ -336,55 +254,4 @@ async def test_oauth_state_pkce_refresh_and_secrets_stay_server_side(tmp_path):
         assert "synthetic-secret" not in str(oauth.status()) and "synthetic-refresh" not in str(
             oauth.status()
         )
-    store.close()
-
-@pytest.mark.asyncio
-async def test_calendar_reports_export_failure_for_the_attempted_revision_only(tmp_path):
-    class RejectExport(SyntheticProviders):
-        reject_writes = False
-
-        async def calendar(self, request):
-            if self.reject_writes and request.method == "POST" and request.path.endswith("/events"):
-                return web.json_response({"error": "Synthetic export failure"}, status=503)
-            return await super().calendar(request)
-
-    fake = RejectExport()
-    store = open_store(tmp_path / "synthetic")
-    app = Application(store)
-    app.now = lambda: datetime(2026, 12, 8, 8, tzinfo=UTC)
-    owner = app.trips
-    async with TestServer(fake.app()) as endpoint, aiohttp.ClientSession() as session:
-        client = GoogleCalendarClient(session, "synthetic", str(endpoint.make_url("/calendar/v3")))
-        owner.sync = TripSync(owner.trips, client)
-        owner.sync.connect("synthetic-ev", app.now())
-        drive = owner.upsert({"mode": "distance_only", "timing": "fixed", "manual_km": 10,
-                              "start": "2026-12-10T09:00:00Z", "end": "2026-12-10T10:00:00Z"})
-        await owner.refresh_routes()
-        assert owner.status()["resolved"][drive["id"]]["distance_km"] == 10
-        fake.failed = True
-        await owner.sync.reconcile()
-        assert owner.status()["sync"] == "unavailable"
-        assert owner.status()["failed_exports"] == []
-        fake.failed = False
-        fake.reject_writes = True
-        await owner.sync.reconcile()
-        assert owner.status()["failed_exports"] == [drive["id"]]
-        assert owner.status()["resolved"][drive["id"]]["distance_km"] == 10
-        updated = owner.upsert({**drive, "manual_km": 12}, drive["id"])
-        assert updated["revision"] > drive["revision"]
-        assert owner.status()["failed_exports"] == []
-        await owner.sync.reconcile()
-        assert owner.status()["failed_exports"] == [drive["id"]]
-        fake.reject_writes = False
-        await owner.sync.reconcile()
-        assert not owner.status()["failed_exports"] and owner.status()["pending"] == 0
-
-        fake.events["bad-drive"] = fake.stamp({
-            "id": "bad-drive", "summary": "SYNTHETIC malformed drive",
-            "start": {"dateTime": "2026-12-10T11:00:00Z"}, "end": {"dateTime": "2026-12-10T12:00:00Z"},
-        })
-        await owner.sync.reconcile()
-        blocked = owner.status()["blocked_imports"]
-        assert list(blocked.values()) == [{"title": "SYNTHETIC malformed drive"}]
-        assert next(iter(blocked)) not in owner.trips.state["trips"]
     store.close()

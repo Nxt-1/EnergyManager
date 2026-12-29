@@ -10,9 +10,11 @@ from json import loads
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from dateutil.rrule import rrulestr
 
 from energymanager.adapters import HomeAssistantAdapter
 from energymanager.domain import instant
@@ -22,7 +24,6 @@ from energymanager.routing import RouteLeg
 from energymanager.service import Application
 from energymanager.store import Store
 from energymanager.trip_places import TripPlaces
-from energymanager.trip_recurrence import occurrences, parse_google_rule
 from energymanager.web import create_web
 
 
@@ -42,30 +43,51 @@ class SyntheticProviders:
         }
 
     def instances(self, event: dict[str, Any], start: datetime, end: datetime) -> list[dict[str, Any]]:
-        zone = event["start"].get("timeZone", "UTC")
-        master = {
-            "id": event["id"],
-            "start": event["start"]["dateTime"],
-            "end": event["end"]["dateTime"],
-            "timezone": zone,
-            "rule": parse_google_rule(event["recurrence"], zone, event["start"]["dateTime"]),
-            "template": {},
-        }
+        # An independent provider-side expansion. The application sees only returned instances.
+        zone = ZoneInfo(event["start"].get("timeZone", "UTC"))
+        first = instant(event["start"]["dateTime"])
+        duration = instant(event["end"]["dateTime"]) - first
+        rule = rrulestr(event["recurrence"][0], dtstart=first.astimezone(zone))
         result = []
-        for item in occurrences(master, start, end):
-            identity = event["id"] + "_" + item["occurrence"].replace("-", "")
-            result.append(
-                self.events.get(identity)
-                or {
-                    **deepcopy(event),
-                    "id": identity,
-                    "recurringEventId": event["id"],
-                    "originalStartTime": {"dateTime": item["start"]},
-                    "start": {"dateTime": item["start"], "timeZone": zone},
-                    "end": {"dateTime": item["end"], "timeZone": zone},
-                }
-            )
+        for when in rule.between(start - duration, end, inc=True):
+            at = when.astimezone(UTC)
+            if at.astimezone(zone).replace(tzinfo=None) != when.replace(tzinfo=None):
+                continue
+            identity = event["id"] + at.strftime("_%Y%m%dT%H%M%SZ")
+            item = {**event, "id": identity, "recurringEventId": event["id"],
+                    "originalStartTime": {"dateTime": at.isoformat()},
+                    "start": {"dateTime": at.isoformat(), "timeZone": zone.key},
+                    "end": {"dateTime": (at + duration).isoformat(), "timeZone": zone.key}}
+            item.pop("recurrence")
+            result.append(item)
         return result
+
+    def lookup(self, identity: str) -> dict[str, Any] | None:
+        if identity in self.events:
+            return self.events[identity]
+        parent, _, suffix = identity.rpartition("_")
+        master = self.events.get(parent)
+        if not master or "recurrence" not in master or master.get("status") == "cancelled":
+            return None
+        at = datetime.strptime(suffix, "%Y%m%dT%H%M%SZ").replace(tzinfo=UTC)
+        return next((row for row in self.instances(master, at, at) if row["id"] == identity), None)
+
+    def window(self, start: datetime, end: datetime) -> list[dict[str, Any]]:
+        rows = []
+        for event in self.events.values():
+            if event.get("status") == "cancelled":
+                continue
+            if "recurrence" in event:
+                rows.extend(row for row in self.instances(event, start, end) if row["id"] not in self.events)
+            elif "recurringEventId" not in event:
+                rows.append(event)
+            else:
+                parent = self.events[event["recurringEventId"]]
+                original = instant(event["originalStartTime"]["dateTime"])
+                if parent.get("status") != "cancelled" and self.instances(parent, original, original):
+                    rows.append(event)
+        return [row for row in rows if instant(row["start"]["dateTime"]) < end
+                and instant(row["end"]["dateTime"]) > start]
 
     async def calendar(self, request: web.Request) -> web.Response:
         self.calls.append((request.method, request.path))
@@ -97,12 +119,6 @@ class SyntheticProviders:
         if request.path.endswith("/stop"):
             return web.Response(status=204)
         tail = request.match_info.get("tail", "").strip("/")
-        if tail.endswith("/instances"):
-            identity = tail.split("/")[0]
-            start = instant(request.query["originalStart"])
-            return web.json_response(
-                {"items": self.instances(self.events[identity], start, start + timedelta(days=1))}
-            )
         if request.method == "GET" and not tail:
             if request.match_info.get("calendar") == "synthetic-work":
                 start = instant(request.query.get("timeMin", datetime.now(UTC).isoformat())) + timedelta(
@@ -118,48 +134,32 @@ class SyntheticProviders:
                                 "end": {"dateTime": (start + timedelta(hours=1)).isoformat()},
                             }
                         ],
-                        "nextSyncToken": "synthetic-token",
                     }
                 )
-            return web.json_response(
-                {"items": list(self.events.values()), "nextSyncToken": "synthetic-token"}
-            )
+            assert request.query["singleEvents"] == "true" and request.query["showDeleted"] == "false"
+            return web.json_response({"items": self.window(
+                instant(request.query["timeMin"]), instant(request.query["timeMax"]))})
+        old = self.lookup(tail) if tail else None
+        if tail and old is None:
+            return web.Response(status=404)
         if request.method == "GET":
-            if tail not in self.events:
-                return web.Response(status=404)
-            return web.json_response(self.events[tail])
+            return web.json_response(old)
         if request.method == "DELETE":
-            old = self.events.get(tail)
-            if old is None:
-                return web.Response(status=404)
             if request.headers.get("If-Match") != old["etag"]:
                 return web.Response(status=412)
             self.events[tail] = self.stamp({**old, "status": "cancelled"})
             return web.Response(status=204)
         event = await request.json()
         identity = tail or event["id"]
-        old = self.events.get(identity)
-        if old is None and "_" in identity:
-            master_id, day = identity.split("_", 1)
-            if master_id in self.events:
-                at = datetime.strptime(day, "%Y%m%d").replace(tzinfo=UTC)
-                old = next(
-                    (
-                        item
-                        for item in self.instances(
-                            self.events[master_id], at - timedelta(days=1), at + timedelta(days=2)
-                        )
-                        if item["id"] == identity
-                    ),
-                    None,
-                )
+        old = old or self.events.get(identity)
         if request.method == "POST" and old:
             return web.Response(status=409)
         if old and request.headers.get("If-Match") != old["etag"]:
             return web.Response(status=412)
         merged = {**(old or {}), **event}
         if "extendedProperties" in merged:
-            private = merged["extendedProperties"].get("private", {})
+            private = {**(old or {}).get("extendedProperties", {}).get("private", {}),
+                       **merged["extendedProperties"].get("private", {})}
             merged["extendedProperties"]["private"] = {
                 key: value for key, value in private.items() if value is not None
             }
@@ -225,7 +225,7 @@ class TripPreviewProviders(SyntheticProviders):
                 "id": "synthetic-match", "iCalUID": "synthetic-match", "summary": "SYNTHETIC referee match",
                 "start": {"dateTime": self.kickoff.isoformat()}, "location": "SYNTHETIC stadium",
                 "end": {"dateTime": (self.kickoff + timedelta(hours=2)).isoformat()},
-            }], "nextSyncToken": "synthetic-source"})
+            }]})
         return await super().calendar(request)
 
 
@@ -255,17 +255,15 @@ async def run(port: int) -> None:
 
             async def seed(app: web.Application) -> None:
                 owner.oauth.data["webhook_uri"] = "https://synthetic.invalid/api/ev/calendar/push"
-                owner.sync.client = GoogleCalendarClient(
+                owner.client = GoogleCalendarClient(
                     owner.session, "synthetic-token", str(endpoint.make_url("/calendar/v3"))
                 )
-                owner.sync.connect("synthetic-ev")
-                owner.data["selected"] = ["synthetic-work"]
-                owner.data["referee_selected"] = ["synthetic-referee"]
+                await owner.connect("synthetic-ev", ["synthetic-work"], ["synthetic-referee"], {})
                 owner.places = lambda: TripPlaces(
                     owner.session, "synthetic-key", str(endpoint.make_url("/places/v1"))
                 )
                 tomorrow = application.now() + timedelta(days=1)
-                owner.upsert(
+                await owner.edit("save",
                     {
                         "mode": "routed",
                         "origin": "Home",

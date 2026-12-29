@@ -490,7 +490,7 @@ export async function mountApplication(root, options = {}) {
       if (pendingTrip) {
         const intent = pendingTrip;
         pendingTrip = null;
-        const drive = state.trip_calendar?.trips.find(item => item.id === intent.id && !item.deleted);
+        const drive = state.trip_calendar?.trips.find(item => item.id === intent.id);
         if (!intent.id || drive) evPage.tripCalendar.open(drive || null);
       }
       return;

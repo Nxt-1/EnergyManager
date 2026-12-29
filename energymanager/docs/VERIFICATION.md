@@ -2,6 +2,12 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## Google EV calendar
+
+The [synthetic calendar checks](../tests/test_google_trips.py) use disposable PostgreSQL and a loopback provider. A weekly drive cancelled eight days ahead stayed absent when the date entered the planning window, including after a restart. Incomplete reads retained the previous plan within its original coverage. A complete empty read, a calendar switch and a disconnect withdrew the old requirements without copying drives.
+
+The [editor checks](../tests/test_calendar_http.py) cover Google instances, stale edits, series changes and reverse drives. [Referee checks](../tests/test_referee_calendar.py) cover a missing return, a lost response, restart, retry after outbound departure and Google reminder edits. The [routed application fixture](../tools/offline_e2e.py) produced exactly two drives for one match. Both the 42 km outbound and 47 km return entered the accepted seven-day plan. The standard fixture also passed. No real OAuth, provider, hardware or reminder delivery is exercised.
+
 ## 6.2.18
 
 **December replay.** Fresh planning from the 26 December export, with its original charger model, 240-second allowance and no prior schedule, produced all 95 commands of the earlier two-window proposal as the second edit. The comparison used the reference only after generation. The full score fell from 23.95819 to 23.74382 for that edit. Further changes brought the first session forward from 05:40 to 23:25 the night before, kept noon and reduced the full score to 22.93473. Both sessions used one phase at 6 A. The independent 168-hour replay verified in 7.89 seconds on the test PC.

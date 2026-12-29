@@ -182,11 +182,11 @@ async def test_calendar_alerts_use_current_issue_and_shared_receipts(tmp_path):
     phone = FakePhone()
     app = configured(store, phone)
     calendar = app.trips
-    calendar.sync = SimpleNamespace(status="reauthorization_required", state={"blocked": {}})
+    calendar.sync_status = "reauthorization_required"
     calendar.data["resolved"]["test-drive"] = {"warning": True}
-    calendar.trips.notice("test-drive", 1, "duration")
-    calendar.trips.notice("test-match", 1, "match_changed")
-    calendar.trips.notice("calendar", 1, "reauthorization")
+    calendar.notice("test-drive", 1, "duration")
+    calendar.notice("test-match", 1, "match_changed")
+    calendar.notice("calendar", 1, "reauthorization")
     calendar.queue_notices()
     assert len(app.notifications.pending) == 3
     assert all(key.startswith("drive:") for key in app.notifications.pending)
@@ -194,13 +194,13 @@ async def test_calendar_alerts_use_current_issue_and_shared_receipts(tmp_path):
     phone.fail = True
     await app.notifications.send_pending(app)
     assert len(app.notifications.pending) == 3
-    calendar.sync.status = "ok"
+    calendar.sync_status = "synchronized"
     calendar.data["resolved"]["test-drive"].clear()
     phone.fail = False
     await app.notifications.send_pending(app)
     assert not app.notifications.pending
     assert len(phone.calls) == 1 and "referee" in phone.calls[0][2]["message"]
-    assert store.get("ev_trips_v1")["notices"]["test-match:1:match_changed"]["delivered"]
+    assert store.get("trip_calendar_v1")["notices"]["test-match:1:match_changed"]["delivered"]
     calendar.queue_notices()
     assert not app.notifications.pending
     store.close()

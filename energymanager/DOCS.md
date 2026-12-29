@@ -29,6 +29,8 @@ The shared banner’s hardware switch applies immediately. The EV tab has its ow
 
 ## Calendar and history
 
-The EV tab owns trip editing. **Calendar connection** optionally adds Google synchronization. Follow the [callback and proxy procedure](docs/RUNBOOK.md#calendar-callback-and-proxy-boundary) if configuring public callback/push. Open Diagnostics for pending decisions, errors and downloads. Its tab turns orange for a decision and pulses red for an active error. With reduced motion, red stays steady. Diagnostics can check available history and prepare a planning dataset for download.
+To plan drives, open **EV → Calendars → Connection** and choose a dedicated writable Google calendar. Drive edits go straight to Google. During an outage, EnergyManager uses previously confirmed drives only through the dates shown. Timed SoC goals work independently. Switching calendars copies nothing. Disconnecting removes drives from the plan and leaves Google events intact.
+
+If just one referee drive appears, check the event in Google and use **Regenerate drives** to complete the pair. Follow the [callback and proxy procedure](docs/RUNBOOK.md#calendar-callback-and-proxy-boundary) if configuring public callback/push. Open Diagnostics for pending decisions, errors and downloads. Its tab turns orange for a decision and pulses red for an active error. With reduced motion, red stays steady. Diagnostics can check available history and prepare a planning dataset for download.
 
 Times follow the installation clock. On the autumn clock change, a new entry during the repeated hour uses the earlier match. Existing times keep their original meaning.

@@ -1,3 +1,9 @@
+## 6.2.19 - Google Calendar owns EV drives
+
+- EnergyManager plans drives from your selected Google EV calendar. Cancelling one occurrence of a recurring drive in Google removes it from the charging plan on the next successful refresh. Check that the drives you need are in Google before upgrading. Existing local-only drives are ignored.
+- Drive edits go directly to Google and require a connection. During an outage, EnergyManager uses confirmed drives only for the dates covered by the last successful refresh. Daily and manual charging targets still work.
+- Switching calendars copies nothing. Disconnecting removes drives from the plan and leaves your Google events intact. If only one leg of a referee trip was saved, use **Regenerate drives** to complete the pair.
+
 ## 6.2.18 - More ways to schedule charging and appliances
 
 - EnergyManager can move, combine or split charging sessions while keeping useful parts of the week. It also tries charging around fixed appliance cycles and compares alternative appliance starts with the home battery and grid in the same calculation.
