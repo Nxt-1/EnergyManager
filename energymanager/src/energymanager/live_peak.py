@@ -206,7 +206,11 @@ class LivePeak:
                     power_kw=flows["import_kw"][index]
                     planned_kwh += power_kw * (right - left).total_seconds() / 3600
             wanted = max(baseline_kw, min(limit_kw, planned_kwh * 4))
-        import_without_override = max(0., direct.import_kw + direct.ess_kw - max(ordinary_kw, 0.))
+        demand_kw = direct.net_demand_at_meter_kw
+        if demand_kw is None:
+            # Direct P1 protection must still work without an export reading.
+            demand_kw = direct.import_kw + direct.ess_kw
+        import_without_override = max(0., demand_kw - max(ordinary_kw, 0.))
         prefix = self.protected_prefix(plan, at, direct.prefix_at)
         projected = prefix + import_without_override * seconds / 3600
         if not self.target_kw or wanted <= self.target_kw or projected <= self.target_kw * .25 + 1e-7:

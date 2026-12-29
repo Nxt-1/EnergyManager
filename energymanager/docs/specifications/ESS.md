@@ -55,6 +55,8 @@ On compatible replacement preserve the original window, its measured use and any
 
 ## Quarter protection dispatch
 
+Project import without the override from the [same paired net demand as household support](#planned-dispatch-and-delivery). Subtract ordinary discharge once and floor projected import at zero. If the pair is unavailable, use direct import plus signed inverter output without assuming any export. This calculation grants no additional EV headroom.
+
 Use the direct P1 projection and valid intended quarter target described in [Live control](LIVE_CONTROL.md#quarter-hour-protection). Calculate how much of the projected excess can be recovered with measured/expected load reduction and available ESS output, remaining stock and time. Wait through a brief recoverable excursion where appropriate. Act when persistence or an additional input/response delay would miss the recoverable window. Apply available reserve only for the remaining need and re-evaluate on new P1 observations.
 
 The timing estimate starts at a provisional 2 kW sustained AC output per available Victron unit, lowered by known device, battery or shared constraints. Only output additional to what the projection already counts can cover residual excess. The estimate controls timing and is separate from actual physical command limits. A pending change is not measured delivery. Stop reserve discharge when threat clears, evidence fails or the true lower limit is reached. Record measured reserve use and distinguish it from the command request.

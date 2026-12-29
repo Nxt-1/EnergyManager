@@ -1,3 +1,7 @@
+## 6.2.21 - Stop unnecessary battery discharge after a load drops
+
+- Quarter-hour peak protection now accounts for power already going back to the grid. When an appliance switches off, EnergyManager releases the extra battery discharge as soon as the remaining demand fits the quarter's import budget.
+
 ## 6.2.20 - Fewer database reads during forecast refresh
 
 - EnergyManager skips an unused read of 35 days of household measurements each time it rebuilds the forecast. The seven-day household estimate and five-minute sampling schedule stay the same. No settings changes are needed.

@@ -209,6 +209,20 @@ def test_meter_pair_recovery_and_independent_peak_override():
     assert ctl.peak_evidence["ess_peak_override"]
 
 
+def test_peak_protection_stops_when_export_covers_battery_output():
+    ctl, o, _ = scenario()
+    # 5 Wh left in this quarter. Only the export channel changes as the load drops.
+    values = dict(grid_import_kw=0., grid_export_kw=0., ess_kw=2., ess_soc=43.,
+                  pv_ac_kw=.5, pv_dc_kw=0., ev_kw=0., quarter_import_kwh=.745, monthly_peak_kw=3.)
+    ha, tick = meter_control(ctl, o, None, values)
+    assert tick(838, **values) > 0.
+    assert tick(839, grid_export_kw=.5) > 0.  # Still supporting 1.5 kW of demand.
+    assert tick(840, grid_export_kw=2.2) == 0.
+    assert not ctl.peak_evidence["ess_peak_override"]
+    assert ha.direct_peak(ctl.c, o.at + timedelta(seconds=840)).non_ev_import(o) == 0.
+    assert tick(841, grid_export_kw=2.) == 0.
+
+
 def test_export_and_inverter_events_cannot_multiply_the_same_surplus():
     ctl, o, plan = scenario()
     values = dict(grid_import_kw=0., grid_export_kw=.518, ess_kw=.005, ess_soc=43.,

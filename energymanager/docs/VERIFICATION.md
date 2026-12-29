@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.21
+
+The [synthetic P1 test](../tests/test_ess_surplus.py) keeps inverter output at 2 kW with 5 Wh left in the quarter. At 500 W export, 1.5 kW of local demand still requires protection. At 2.2 kW export, 6.2.20 requested 2.5 kW of discharge. The corrected controller requests zero, including when export exactly matches output. The EV import baseline stays at zero.
+
 ## Google EV calendar
 
 The [synthetic calendar checks](../tests/test_google_trips.py) use disposable PostgreSQL and a loopback provider. A weekly drive cancelled eight days ahead stayed absent when the date entered the planning window, including after a restart. Incomplete reads retained the previous plan within its original coverage. A complete empty read, a calendar switch and a disconnect withdrew the old requirements without copying drives.
