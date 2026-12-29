@@ -41,7 +41,7 @@ def test_rolling_seven_days_cover_both_clock_changes_and_current_partial_quarter
     measured_history(store,start)
     try:
         source = InstallationForecast(HomeAssistantAdapter("http://127.0.0.1/api", {}), store)
-        data = source.build_data(pv, (LoadSample(start, 400),), start)
+        data = source.build_data(pv, start)
         snapshot = demo_snapshot(start=start, goals=())
         normalized = JsonForecastAdapter.snapshot(data, snapshot.observation, snapshot.capabilities,
                                                   snapshot.policy, (), 1, start)
@@ -75,7 +75,7 @@ def test_missing_or_malformed_weather_is_rejected(fault):
         parse_plane_response("front_roof", payload)
 
 
-async def test_original_provider_query_four_setups_and_cached_failure_without_timestamp_laundering(tmp_path):
+async def test_original_provider_query_four_setups_and_cached_failure_without_timestamp_laundering(tmp_path, monkeypatch):
     at = datetime.now(UTC)
     requests = []
     fail = False
@@ -115,11 +115,13 @@ async def test_original_provider_query_four_setups_and_cached_failure_without_ti
                     assert data["intervals"][0]["house_kw"] == 0.4  # EV not counted or subtracted twice.
                     assert store.get("pv_forecast_evidence")["calibration_version"] == "2026-10-03-seed"
                     assert len(store.load_samples(at - timedelta(days=35))) == 13
+                    monkeypatch.setattr(store, "load_samples", lambda since: pytest.fail("Unused bulk history read"))
                     fail = True
                     later = at + timedelta(minutes=31)
                     cached = await source.read(replace(observation, at=later), later)
                     await source.weather_task
                     assert source.status["weather_error"]
+                    assert cached["load_generated_at"] == later.isoformat()
                     assert cached["issued_at"] == data["issued_at"]
                     stale = at + timedelta(hours=2, seconds=1)
                     with pytest.raises(ValueError, match="stale"):

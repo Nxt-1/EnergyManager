@@ -107,12 +107,10 @@ class InstallationForecast:
             raise ValueError("Cached weather is stale; awaiting a successful refresh")
         if (self.data is None or self.data.get("background_meter") != self.background.meter
                 or (at - datetime.fromisoformat(self.data["load_generated_at"])).total_seconds() >= 1800):
-            since = at - timedelta(days=35)
-            samples = await asyncio.to_thread(self.store.load_samples, since)
             while True:
                 pv = self.pv
                 try:
-                    data = await asyncio.to_thread(self.build_data, pv, samples, at)
+                    data = await asyncio.to_thread(self.build_data, pv, at)
                 except BackgroundCoverageError as exc:
                     self.status.update(background=exc.summary,load_stage="insufficient measured coverage")
                     raise
@@ -124,7 +122,7 @@ class InstallationForecast:
                                    "background_estimate": self.data["forecast_status"]["background"]})
         return self.data
 
-    def build_data(self, pv: PvForecast, samples: tuple[LoadSample, ...], at: datetime) -> dict[str, Any]:
+    def build_data(self, pv: PvForecast, at: datetime) -> dict[str, Any]:
         start = datetime.fromtimestamp(int(at.timestamp()) // 900 * 900, UTC)
         # A single measured level covers the complete horizon, including the current partial quarter.
         estimate = constant_estimate(self.store, at, self.background.meter)

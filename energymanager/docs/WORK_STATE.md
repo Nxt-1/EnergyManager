@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 29 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.18** - [1c88497](https://github.com/Nxt-1/EnergyManager/commit/1c884972c4c03d942286bf9744d5bc8e1c7d0a17) | [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52181584689) and [publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52181584689/job/161655244023) passed. See [schedule qualification](VERIFICATION.md#6218) and `checkpoints/schedule-6218.md`. |
-| Last independently verified image | **6.2.18** - 1c88497 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:8df25f89c9a027d9c90dc4b81e15af47de260064f73e79d8bb8741e01b018665`. |
+| Last confirmed publication | **6.2.19** - [58ef2c5](https://github.com/Nxt-1/EnergyManager/commit/58ef2c507c00da1aefcc6af65007b940c650b28c) | [CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52510179931) and [publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52510179931/job/162460989659) passed. See [calendar verification](VERIFICATION.md#google-ev-calendar) and `checkpoints/google-calendar.md`. |
+| Last independently verified image | **6.2.19** - 58ef2c5 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:b3d0475920dc88b908d278b92b36b8e1116a4ce8c4f2c30b48ea3987f0411a77`. |
 | Last operator-reported installation | **6.2.15** | Arne confirmed the PostgreSQL release to Review Main. See `checkpoints/postgres-6215.md`. |
 
 ## Active implementations
 
-**[Google EV calendar](specifications/EV.md#trip-calendar-and-synchronization) · 6.2.19.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to release the calendar changes on `codex/google-calendar` from `1c88497`. [Offline verification](VERIFICATION.md#google-ev-calendar) covers cancellation, outages, calendar changes and incomplete referee drives. Confirm CI, publication and the registry image for the main commit. Browser and live verification remain open. See `checkpoints/google-calendar.md`. No installation.
+**[Forecast refresh](specifications/FORECASTING.md#default-measured-background) · 6.2.20.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to release R09-11 on `codex/release-6220` from 6.2.19 (`58ef2c5`). Remove the unused 35-day history read on refresh and preserve seven-day estimates and restart sampling. Confirm CI, publication and the registry image for the main commit. See `checkpoints/forecast-6220.md`. No installation.
 
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.
 

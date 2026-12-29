@@ -1,3 +1,7 @@
+## 6.2.20 - Fewer database reads during forecast refresh
+
+- EnergyManager skips an unused read of 35 days of household measurements each time it rebuilds the forecast. The seven-day household estimate and five-minute sampling schedule stay the same. No settings changes are needed.
+
 ## 6.2.19 - Google Calendar owns EV drives
 
 - EnergyManager plans drives from your selected Google EV calendar. Cancelling one occurrence of a recurring drive in Google removes it from the charging plan on the next successful refresh. Check that the drives you need are in Google before upgrading. Existing local-only drives are ignored.
