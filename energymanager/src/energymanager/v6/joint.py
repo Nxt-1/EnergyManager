@@ -155,6 +155,7 @@ class Joint:
         normal = c.ev_capacity_kwh * p.normal_soc_percent / 100
         self.pieces: list[Piece] = []
         self.restoration = Restoration(req, scope.recovery, m, order) if scope.recovery and order else None
+        self.below_reserve = o.ess_kwh < c.ess_automatic_kwh and not scope.recovery and not cover
         withdrawn = 0.0
         for i, s in enumerate(spans):
             a = s.interval
@@ -232,10 +233,8 @@ class Joint:
                     m.equal({**row, duration: -power}, 0)
             m.equal({ac_out: 1, discharge: -c.ac_discharge_efficiency, invert: -c.ac_discharge_efficiency}, 0)
             m.equal({charge: 1, ac_in: -c.ac_charge_efficiency, store: -c.dc_efficiency}, 0)
-            # Before a measured recovery route is active, an initially low
-            # store may idle or charge. This restricted order chooses no
-            # discharge for that opening. It proves nothing about siblings.
-            if o.ess_kwh < c.ess_automatic_kwh and not self.restoration and not cover:
+            # Measured recovery needs a fixed order to establish its charging priority.
+            if scope.recovery and not order and not cover:
                 m.hi[discharge] = 0.0
             es = m.col(min(o.ess_kwh, c.ess_automatic_kwh), c.ess_capacity_kwh)
             vs = m.col(
@@ -397,6 +396,80 @@ class Joint:
         return result
 
     def allocate(self, deadline: float, bounds: dict[int, tuple[float, float]]) -> Solution:
+        if not self.below_reserve:
+            return self._dispatch(deadline, bounds)
+
+        minimum = self.req.caps.ess_automatic_kwh
+        discharge = FLOWS.index("discharge")
+        if self.order and not bounds:
+            # The first solve proposes directions only. Avoid selecting flows
+            # that trade entirely inside the reserve.
+            seed = self._dispatch(deadline, bounds)
+            if any(seed.values[p.ess_stock] > minimum + 1e-9 for p in self.pieces):
+                return seed
+            if not any(seed.values[p.columns[discharge]] > 0 for p in self.pieces):
+                return seed
+
+        def attempt(trial: dict[int, tuple[float, float]]) -> Solution | None:
+            try:
+                return self._dispatch(deadline, trial)
+            except Miss as error:
+                if "Infeasible" not in str(error):
+                    raise
+                return None
+
+        def rank(solution: Solution) -> tuple[float, float]:
+            retained = solution.values[self.retained] if self.retained is not None else 0.
+            return -round(retained, 9), solution.objective
+
+        # With directions selected, charge and discharge cannot coincide.
+        # A positive withdrawal ending at the floor must have started above it.
+        enabled = [p for p in self.pieces if p.columns[discharge] not in bounds]
+        if not enabled:
+            return self._dispatch(deadline, bounds)
+
+        def floor(part: Piece) -> tuple[float, float]:
+            return max(minimum, self.matrix.lo[part.ess_stock]), self.matrix.hi[part.ess_stock]
+
+        ready = attempt(bounds | {p.ess_stock: floor(p) for p in enabled}) if bounds else None
+        best = attempt(bounds | {p.columns[discharge]: (0., 0.) for p in enabled})
+        if ready:
+            return ready if not best or rank(ready) < rank(best) else best
+        if not self.order:
+            # Only guide the search. If the load needs battery support, leave
+            # its timing open until we have a physical order to check.
+            return best or self._dispatch(deadline, bounds)
+
+        # An early withdrawal may be impossible even though a later one is
+        # essential. Any withdrawal leaves the reserve intact thereafter.
+        pending = [(0, len(enabled) - 1)]
+        while pending:
+            first, last = pending.pop()
+            trial = bounds.copy()
+            for part in enabled[:first]:
+                trial[part.columns[discharge]] = (0., 0.)
+            for part in enabled[last:]:
+                trial[part.ess_stock] = floor(part)
+            candidate = attempt(trial)
+            if candidate is None or (best and rank(best) <= rank(candidate)):
+                continue
+            x = candidate.values
+            violations = [
+                i for i, part in enumerate(enabled[first:last], first)
+                if x[part.columns[discharge]] > 0 and x[part.ess_stock] < minimum - 1e-9
+            ]
+            if not violations:
+                best = candidate
+                continue
+            # Either reach the reserve by this withdrawal or defer all
+            # withdrawals past it. Neither restriction leaks into the other.
+            split = violations[len(violations) // 2]
+            pending.extend(((split + 1, last), (first, split)))
+        if best is None:
+            raise Miss("Infeasible discharge from reserve")
+        return best
+
+    def _dispatch(self, deadline: float, bounds: dict[int, tuple[float, float]]) -> Solution:
         """Preserve as much forecast headroom as feasible inside this higher-priority domain."""
         column = self.retained
         if column is None:

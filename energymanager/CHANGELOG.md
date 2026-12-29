@@ -1,3 +1,7 @@
+## 6.2.23 - Plan battery use after a refill
+
+- When the battery starts just below its automatic minimum, EnergyManager can now plan to use energy stored later in the day. For example, a battery starting at 19% with a 20% minimum can supply an evening appliance after solar charging. The plan keeps 20% in reserve. The recovery threshold and live peak protection stay the same.
+
 ## 6.2.22 - Clear battery power when live readings stop
 
 - If the Home Assistant live connection drops, EnergyManager now requests 0 W over HTTP. Charging and discharging commands remain blocked until live readings return. The inverter's own fallback still matters if Home Assistant is unreachable.

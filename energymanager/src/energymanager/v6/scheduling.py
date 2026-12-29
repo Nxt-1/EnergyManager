@@ -299,7 +299,11 @@ def plausible_supply(req: Request, order: Order) -> bool:
     """Quickly exclude impossible placements before checking the full joint dispatch."""
     spans, _, _ = timeline(req, order.starts, order)
     c = req.caps
-    discharge = c.ac_discharge_kw if req.observation.ess_kwh >= c.ess_automatic_kwh else 0.0
+    # A low opening alone cannot rule out battery support after a refill.
+    # The joint allocation checks the projected stock for the actual load.
+    discharge = c.ac_discharge_kw
+    if req.observation.ess_kwh < c.ess_automatic_kwh and Scope.capture(req).recovery:
+        discharge = 0.0
     for s in spans:
         a = s.interval
         load = a.house_kw + s.appliance + exposure_kw(c, s.ev or 0.0) - a.pv_ac_kw

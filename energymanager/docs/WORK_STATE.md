@@ -6,13 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 29 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.21** - [351d183](https://github.com/Nxt-1/EnergyManager/commit/351d1831f9732757dec52b63a549aab1107bd266) | Image verified after the [CI retry](https://github.com/Nxt-1/EnergyManager/actions/runs/52527703723/attempts/2). See [peak protection](VERIFICATION.md#6221) and `checkpoints/ess-peak-6221.md`. |
-| Last independently verified image | **6.2.21** - 351d183 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:64924e786f51db38594505ee2463d5bedff0d68e86c60acfaeb54cec870994c0`. |
+| Last confirmed publication | **6.2.22** - [ae29a52](https://github.com/Nxt-1/EnergyManager/commit/ae29a5223a2fd85e5735a043d4d15722e72d3d48) | [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52533656086) passed. See [battery clear](VERIFICATION.md#6222) and `checkpoints/ess-disconnect-6222.md`. |
+| Last independently verified image | **6.2.22** - ae29a52 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:f6af601ac6fe31c6498a848ab171d1ab83c10e50a42c3eccdeeb866d7571310c`. |
 | Last operator-reported installation | **6.2.15** | Arne confirmed the PostgreSQL release to Review Main. See `checkpoints/postgres-6215.md`. |
 
 ## Active implementations
 
-**[ESS clear on connection loss](specifications/LIVE_CONTROL.md#independent-dispatch) · 6.2.22.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to fix R01-3 on `codex/ess-disconnect-6222` from 6.2.21 (`351d183`) and release to main. Test the protective HTTP zero when WebSocket updates stop, rejection of ordinary commands and recovery. Confirm CI, publication and the registry image. See `checkpoints/ess-disconnect-6222.md`. No installation.
+**[Planned ESS discharge after refill](specifications/ESS.md#stock-and-operating-limits) · 6.2.23.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to fix R06-2 and release to main from 6.2.22 (`ae29a52`) on `codex/ess-planned-floor-6223`. [Reserve tests](VERIFICATION.md#6223) and paired replays cover the change. Active recovery, live protection and search budgets stay unchanged. Confirm CI, publication and the registry image. See `checkpoints/ess-planned-floor-6223.md`. No installation.
 
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.
 

@@ -96,6 +96,74 @@ def split(args, values, minutes=15):
     return args
 
 
+def below_reserve():
+    at = START - 30 * SEC
+    args = prices(inputs(at, ess=1.9, ev=10., house=0.3, monthly_peak_kw=2.4), 0.2, 0.04)
+    args["policy"] = replace(
+        args["policy"], ess_value_eur_kwh=0., ev_value_eur_kwh=0., automatic_peak_kw=2.4,
+        billing_floor_kw=2.4, capacity_eur_kw_month=0.,
+    )
+    args["caps"] = replace(
+        args["caps"], ess_capacity_kwh=10., ess_min_kwh=2., ess_automatic_soc_percent=20.,
+        ess_lower_soc_percent=5., ess_recovery_hysteresis_pp=2., grid_connection_kw=2.4,
+        ac_charge_efficiency=0.93, ac_discharge_efficiency=0.93,
+    )
+    args["reserve"].observe(at, 1.9, args["caps"])
+    assert args["reserve"].used_at is None
+    return args
+
+
+@pytest.mark.parametrize("solar", [0., 0.5, 0.3 + 0.1 / (0.25 * 0.93), 2.])
+def test_04_discharge_only_from_projected_surplus(solar):
+    args = split(below_reserve(), {"pv_ac": (solar, 0.)})
+    req = Request.capture(**args)
+    model = Joint(req, order=Order((Command("idle", req.start, 0, 0),)))
+    result = evaluate(model, req.deadline)
+    rows = result.candidate.dispatch
+    assert not rows[0].discharge and not result.audit.priority
+    if solar == 2.:
+        # 1.7 kW of surplus for 15 minutes, less conversion losses and the opening deficit.
+        used = sum(d.discharge * (d.end - d.start).total_seconds() / 3600 for d in rows)
+        assert used == pytest.approx(1.7 * 0.25 * 0.93 - 0.1)
+        assert result.audit.ess == pytest.approx(2.)
+    else:
+        assert not any(d.discharge for d in rows)
+        assert result.audit.ess == pytest.approx(1.9)
+        assert not any(d.ac_in for d in rows)
+
+
+def test_04_17_skip_early_discharge_and_serve_later_appliance():
+    from energymanager.v6.scheduling import plausible_supply
+
+    args = below_reserve()
+    at = args["start"]
+    args["caps"] = replace(args["caps"], ac_charge_kw=0.15)
+    start = at + 150 * MIN
+    args["appliances"] = (Appliance("wash", start, start + 15 * MIN, 900., ((0., 1800.), (900., 0.)), 0.),)
+    # One quarter cannot refill the reserve in time for the expensive second quarter.
+    # Two more hours of sun can support 3.1 kW of load on a 2.4 kW connection.
+    cuts = [at, at + 15 * MIN, at + 30 * MIN, start, start + 15 * MIN, at + WEEK]
+    values = {
+        "pv_ac": (0.5, 0., 2., 0., 0.),
+        "house": (0.3, 0.3, 0.3, 1.3, 0.3),
+        "purchase": (0.2, 0.9, 0.2, 0.2, 0.2),
+    }
+    args["series"] = tuple(
+        replace(s, periods=tuple(Period(a, b, v) for a, b, v in zip(cuts, cuts[1:], values[s.kind])))
+        if s.kind in values else s for s in args["series"]
+    )
+    plan = search(args)
+    assert plan.best and plan.disposition() == "verified"
+    candidate = plan.best.candidate
+    assert candidate.starts == (("wash", start),)
+    assert plausible_supply(plan.request, Order(candidate.commands, candidate.starts))
+    assert not any(d.discharge for d in candidate.dispatch if d.start < at + 30 * MIN)
+    assert any(d.discharge for d in candidate.dispatch if d.start == start)
+    assert max(n for _, n in plan.best.audit.imports) * 4 <= 2.4
+    assert plan.best.audit.ess == pytest.approx(2.)
+    assert not plan.grants
+
+
 def trade(active=True):
     at = START - 30 * SEC
     args = prices(inputs(at, ev=10.0, ess=2.3, house=1.6, monthly_peak_kw=3.6))
