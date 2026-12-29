@@ -1,3 +1,7 @@
+## 6.2.22 - Clear battery power when live readings stop
+
+- If the Home Assistant live connection drops, EnergyManager now requests 0 W over HTTP. Charging and discharging commands remain blocked until live readings return. The inverter's own fallback still matters if Home Assistant is unreachable.
+
 ## 6.2.21 - Stop unnecessary battery discharge after a load drops
 
 - Quarter-hour peak protection now accounts for power already going back to the grid. When an appliance switches off, EnergyManager releases the extra battery discharge as soon as the remaining demand fits the quarter's import budget.

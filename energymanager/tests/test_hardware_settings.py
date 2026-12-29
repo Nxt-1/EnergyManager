@@ -188,6 +188,60 @@ async def test_no_ess_write_across_disconnect_or_revocation(ess_dispatch):
     assert [r["value"] for r in calls] == [-1000]
 
 
+async def test_disconnected_ess_allows_only_a_current_protective_zero(ess_dispatch):
+    app, report, _, calls = ess_dispatch
+    ha = app.ha.subscription
+    report("0")
+    ha.ready = False
+    clear = Command(app.revision, None, app.now(), 0, 0., 1, 0, 4., "SYNTHETIC loss", required_stop=True)
+
+    async def dispatch(command):
+        app.dispatch_pending["ess"] = command, app.observation
+        await app.dispatch("ess", app.actuator)
+
+    await dispatch(clear)  # Initial connection or intentional remapping.
+    ha.disconnected = True
+    for kw in (-1., 1., .009):
+        await dispatch(replace(clear, ess_kw=kw))
+    await dispatch(replace(clear, required_stop=False))
+    await dispatch(replace(clear, generation=app.revision - 1))
+    app.actuator.enabled = False
+    await dispatch(clear)
+    app.actuator.enabled = True
+    async with app.actuator.ess_lock:
+        waiting = asyncio.create_task(dispatch(clear))
+        await asyncio.sleep(0)
+        ha.ready, ha.disconnected, ha.epoch = True, False, ha.epoch + 1
+        report("-1000")
+    await waiting
+    assert not calls
+
+    ha.ready, ha.disconnected = False, True
+    await dispatch(clear)
+    await dispatch(clear)
+    assert [call["value"] for call in calls] == [0]
+    assert app.actuator.ess_ack is None
+
+
+async def test_rejected_disconnect_clear_stays_visible_until_http_accepts(installation, ess_dispatch):
+    app, _, _, rows, calls = installation
+    ha = app.ha.subscription
+    ha.ready, ha.disconnected = False, True
+    clear = Command(app.revision, None, app.now(), 0, 0., 1, 0, 4., "SYNTHETIC loss", required_stop=True)
+    missing = next(row for row in rows if row["entity_id"] == "number.ess_setpoint")
+    rows.remove(missing)
+    app.dispatch_pending["ess"] = clear, app.observation
+    await app.dispatch("ess", app.actuator)
+    assert "HTTP 404" in app.actuator.errors["ess"]
+    assert app.actuator.ess_ack is None
+
+    rows.append(missing)
+    app.dispatch_pending["ess"] = clear, app.observation
+    await app.dispatch("ess", app.actuator)
+    assert "ess" not in app.actuator.errors and app.actuator.ess_ack is None
+    assert [call["value"] for call in calls] == [0, 0]
+
+
 async def test_ess_rechecks_the_current_setting_inside_the_writer_lock(ess_dispatch):
     app, report, dispatch, calls = ess_dispatch
     report("0")

@@ -22,7 +22,9 @@ Keep ordinary variation in the next planning inputs. Trigger a fresh request for
 
 Apply [automatic solar surplus charging](ESS.md#automatic-solar-surplus-charging) after sizing EV demand and before the final direct P1 override. Do not rely on an unconfirmed reduction in ESS charging to increase EV power or authorize an appliance start.
 
-Loss of an action's required input removes that action's authority. If the ESS command path still works, request the zero AC target for affected ESS dispatch. Complete subscription loss revokes prior-cache authority and leaves physical state unknown until fresh evidence. Reconcile on a validated new epoch. A valid independent meter may still protect the quarter when the combined household estimate has degraded. Local inverter fallback and command mapping are installation checks.
+Loss of an action's required input removes that action's authority. If the ESS command path still works, request the zero AC target for affected ESS dispatch. A valid independent meter may still protect the quarter when the combined household estimate has degraded.
+
+When an [established HA subscription](INPUTS.md#live-input-source) drops, discard cached authority. While hardware control remains enabled, allow only the protective 0 W ESS target through the normal HTTP writer. Check the current revision and connection under the write lock. A failed request remains visible and eligible on the next control update. After HTTP acceptance, suppress further automatic clears during that outage. Physical state remains unknown until fresh evidence arrives. Reconcile from the new subscription and retain the independent master-off and shutdown commands. Local inverter fallback and command mapping are installation checks.
 
 ## Quarter-hour protection
 

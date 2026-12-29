@@ -1505,7 +1505,9 @@ class Application:
                 self.dispatch_active[scope] = (command, observation)
                 try:
                     if scope == "ess":
-                        await actuator.apply_ess(command, self.revision)
+                        ha = self.live_ha
+                        await actuator.apply_ess(command, self.revision,
+                                                 subscription_lost=ha is not None and ha.subscription.disconnected)
                     else:
                         control = actuator.goe_control
                         wake = control.next_wake(command.at) if control else None

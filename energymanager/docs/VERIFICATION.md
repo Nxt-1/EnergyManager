@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.22
+
+The [local Home Assistant test](../tests/test_ha_subscription.py) interrupts the WebSocket heartbeat during active battery discharge. With HTTP still available, the protective 0 W request reaches the fake device before reconnection. Dispatch resumes from fresh measurements. [Writer tests](../tests/test_hardware_settings.py) cover rejected and accepted requests, duplicate suppression, reconnect under the lock, revoked control and blocked charge and discharge targets.
+
 ## 6.2.21
 
 The [synthetic P1 test](../tests/test_ess_surplus.py) keeps inverter output at 2 kW with 5 Wh left in the quarter. At 500 W export, 1.5 kW of local demand still requires protection. At 2.2 kW export, 6.2.20 requested 2.5 kW of discharge. The corrected controller requests zero, including when export exactly matches output. The EV import baseline stays at zero.

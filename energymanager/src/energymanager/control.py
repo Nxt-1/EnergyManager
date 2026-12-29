@@ -556,6 +556,7 @@ class GuardedActuator:
         self.ess_lock = asyncio.Lock()
         self.errors: dict[str, str] = {}
         self.ess_ack: tuple[int, int] | None = None
+        self.ess_disconnect_cleared = False
         self.ess_sent_at: datetime | None = None
         self.ess_requested_kw = 0.
         self.ev_sent_at: datetime | None = None
@@ -676,9 +677,9 @@ class GuardedActuator:
             return -self.ess_ack[1] / 1000
         return None
 
-    async def apply_ess(self, command: Command, generation: int) -> None:
+    async def apply_ess(self, command: Command, generation: int, *, subscription_lost: bool = False) -> None:
         epoch = self.connection_epoch() if self.connection_epoch else 0
-        if epoch is None:
+        if epoch is None and (not subscription_lost or not command.required_stop or command.ess_kw != 0.):
             return
         value = -ess_target_w(command.ess_kw)
         async with self.ess_lock:
@@ -686,6 +687,9 @@ class GuardedActuator:
                     or self.generation and self.generation() != generation
                     or self.connection_epoch and self.connection_epoch() != epoch):
                 return
+            if epoch is None and self.ess_disconnect_cleared:
+                return
+            self.ess_disconnect_cleared = False
             if value and command.valid_until is not None:
                 now = self.clock() if self.clock else datetime.now(UTC)
                 if now >= command.valid_until:
@@ -705,7 +709,11 @@ class GuardedActuator:
             self.ess_ack = None
             await self.send_setting("number", "set_value", "ess_setpoint", "value", value)
             self.errors.pop("ess", None)
-            self.ess_ack = (epoch, value)
+            if epoch is None:
+                # HTTP accepted the clear. Only a fresh subscription can supply readback.
+                self.ess_disconnect_cleared = True
+            else:
+                self.ess_ack = (epoch, value)
             if self.on_write:
                 self.on_write({"generation": generation, "plan_id": command.plan_id, "domain": "number",
                                "service": "set_value", "entity_id": entity, "value": value})

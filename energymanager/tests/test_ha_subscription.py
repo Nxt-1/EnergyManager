@@ -497,6 +497,25 @@ async def test_quiet_zero_removal_delayed_input_and_reconnect(installation):
     await eventual(lambda: app.observation.quality == "measured")
 
 
+async def test_subscription_loss_clears_active_ess_over_http(installation):
+    app, ha, _, _, events, calls, ignore_ping, push = installation
+    events["release"].set()
+    await eventual(lambda: ha.subscription.ready and app.observation.quality == "measured")
+    await push("grid_import_kw", 8)
+    await eventual(lambda: app.actuator.ess_ack and app.actuator.ess_ack[1] < 0)
+    ignore_ping.set()
+    await eventual(lambda: app.ha_lost_at and app.current_command.at >= instant(app.ha_lost_at)
+                   and "ess" not in app.dispatch_tasks)
+    assert not ha.subscription.ready and app.current_command.ess_kw == 0.
+    assert [body["value"] for at, body in calls
+            if at >= instant(app.ha_lost_at) and body["entity_id"] == "number.ess"] == [0]
+    assert app.actuator.ess_ack is None
+
+    ignore_ping.clear()
+    await eventual(lambda: ha.subscription.ready and app.actuator.ess_ack and app.actuator.ess_ack[1] < 0)
+    assert app.actuator.ess_ack[0] == ha.subscription.epoch
+
+
 async def test_remapping_an_established_subscription_is_not_a_connection_loss(installation):
     app, ha, _, _, events, _, _, _ = installation
     await eventual(lambda: ha.subscription.ready)
