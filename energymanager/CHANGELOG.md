@@ -1,3 +1,7 @@
+## 6.2.25 - Confirm a continuous stop before changing EV phases
+
+- The go-e phase selector and dashboard now use the same confirmed stop as the planner. If the charger or car contradicts the stop, the 60-second countdown starts over once the readings agree again. The two-second wait for a restart on the same phase stays unchanged.
+
 ## 6.2.24 - Check dishwasher starts and preserve recorded timing
 
 - Before starting a scheduled dishwasher cycle, EnergyManager checks the remaining quarter-hour allowance, connection limit and finish deadline again. This also applies when the car is idle.

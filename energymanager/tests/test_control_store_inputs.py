@@ -77,6 +77,9 @@ async def test_goe_stop_phase_readback_resume_and_stale_generation():
     assert f.calls == []
     await f.actuator.apply(command, 1, o)
     assert f.calls[0][2] == {"entity_id": f.actuators["ess_setpoint"], "value": 200}
+    assert f.actuator.goe_control.stopped_since is None  # Demo power cannot confirm a physical stop.
+    await f.tick(phases=3)
+    assert f.actuator.goe_control.stopped_since == f.at
 
     def selectors():
         return [d["option"] for _, _, d in f.calls if d["entity_id"] == f.actuators["phase"]]

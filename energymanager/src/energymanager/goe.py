@@ -228,13 +228,13 @@ class GoEControl:
 
     def lose_evidence(self) -> None:
         self.stopped_since = self.allowed_since = self.stop_observed_at = None
-        self.actuator.zero_since = self.actuator.resume_after = None
+        self.actuator.resume_after = None
 
     def next_wake(self, at: datetime) -> datetime | None:
         times = [self.actuator.resume_after]
         for origin, seconds in ((self.allowed_since, PERMISSION_HOLD_SECONDS),
                                 (self.last_downward_at, CURRENT_STEP_SECONDS),
-                                (self.actuator.zero_since, PHASE_STOP_SECONDS)):
+                                (self.stopped_since, PHASE_STOP_SECONDS)):
             if origin:
                 times.append(origin + timedelta(seconds=seconds))
         return min((time for time in times if time and time > at), default=None)
@@ -246,20 +246,34 @@ class GoEControl:
             return self.issued_current_a
         return int(self.readings.number("current"))
 
+    def stop_evidence(self, at: datetime, observation: Observation) -> tuple[bool, datetime | None]:
+        """Check the current stop and any continuous time earned by the controller."""
+        if (not observation.connected or self.connection != self.actuator.ev_epoch
+                or "force" in self.pending or not self.measured_stop(at, observation)):
+            return False, None
+        r = self.readings
+        if (self.stop_observed_at is None or observation.at < self.stop_observed_at
+                or (at - self.stop_observed_at).total_seconds() > r.maximum_age
+                or r.stop_lost and self.stopped_since and r.stop_lost > self.stopped_since):
+            return True, None
+        return True, self.stopped_since
+
+    def check_queued_stop(self, at: datetime, observation: Observation) -> None:
+        """A sample replaced before dispatch can break a stop, never earn time."""
+        if self.stopped_since and self.stop_evidence(at, observation)[1] is None:
+            self.stopped_since = self.stop_observed_at = self.actuator.resume_after = None
+
+    def phase_ready_at(self, at: datetime, observation: Observation) -> datetime | None:
+        _, since = self.stop_evidence(at, observation)
+        return since + timedelta(seconds=PHASE_STOP_SECONDS) if since else None
+
     def planning_state(self, at: datetime, observation: Observation) -> dict[str, Any]:
         """Keep measured settings separate from current commands and pending selectors."""
         a, r = self.actuator, self.readings
         fresh = r.issue(at) is None and self.connection == a.ev_epoch
         force = r.code("force") if fresh else None
         pending_force = self.pending.get("force")
-        power_fresh = -5 <= (at - observation.at).total_seconds() <= r.maximum_age
-        stopped = bool(fresh and r.stopped() and power_fresh and abs(observation.ev_power_kw) < .1
-                       and pending_force is None and observation.connected)
-        contiguous = bool(stopped and self.stop_observed_at is not None
-                          and 0 <= (at - self.stop_observed_at).total_seconds() <= r.maximum_age)
-        stopped_since = self.stopped_since if contiguous else None
-        if stopped_since and r.stop_lost and stopped_since < r.stop_lost:
-            stopped_since = None
+        stopped, stopped_since = self.stop_evidence(at, observation)
         allowed_since = self.allowed_since if fresh and force == 2 and r.allowed() and not pending_force else None
         if allowed_since and r.permission_lost and allowed_since < r.permission_lost:
             allowed_since = None
@@ -348,9 +362,11 @@ class GoEControl:
                 return activity("settings", f"Selecting {target}-phase mode", "Waiting for charger confirmation.")
             if a.awaiting_phase is not None:
                 return activity("settings", "Waiting for charger phase transition", "Waiting for device readiness.")
-            if observation.ev_power_kw >= .1:
+            if abs(observation.ev_power_kw) >= .1:
                 return activity("stopping", "Waiting for EV power to stop", "Charging must stop before changing phases.")
-            ready = a.zero_since + timedelta(seconds=PHASE_STOP_SECONDS) if a.zero_since else None
+            ready = self.phase_ready_at(at, observation)
+            if ready is None:
+                return activity("stopping", "Confirming stop", "Waiting for the charger and car to confirm the stop.")
             return activity("stopping", "Preparing phase change", "Holding the charger stopped before switching phases.",
                             until=ready, seconds=PHASE_STOP_SECONDS, timer="Confirmed stop")
         if self.stopping_since is not None:
@@ -574,22 +590,11 @@ class GoEControl:
         pending_force = self.pending.get("force")
         if self.stop_sent and not pending_force and self.measured_stop(command.at, observation):
             self.stop_sent = self.stop_retry_at = None
-        stopped = not pending_force and r.code("force") == 1 and abs(observation.ev_power_kw) < .1
-        fresh_power = -5 <= (command.at - observation.at).total_seconds() <= r.maximum_age
-        contiguous = (self.stop_observed_at is not None
-                      and 0 <= (observation.at - self.stop_observed_at).total_seconds() <= r.maximum_age)
-        if stopped and fresh_power and observation.connected:
-            if not contiguous:
-                a.zero_since = None
-            a.zero_since = a.zero_since or command.at
-            self.stop_observed_at = observation.at
-        else:
-            a.zero_since = self.stop_observed_at = None
-        if (not contiguous or not a.zero_since or not r.stopped()
-                or r.stop_lost and self.stopped_since and r.stop_lost > self.stopped_since):
-            self.stopped_since = None
-        if a.zero_since and r.stopped():
-            self.stopped_since = self.stopped_since or command.at
+        stopped, since = self.stop_evidence(command.at, observation)
+        self.stopped_since = (since or command.at) if stopped else None
+        self.stop_observed_at = observation.at if stopped else None
+        # A low-power OFF setting allows current preparation but earns no time by itself.
+        power_off = not pending_force and r.code("force") == 1 and abs(observation.ev_power_kw) < .1
         if (pending_force or not observation.connected or r.code("force") != 2 or not r.allowed()
                 or r.permission_lost and self.allowed_since and r.permission_lost > self.allowed_since):
             self.allowed_since = None
@@ -650,7 +655,7 @@ class GoEControl:
                 return
             if not await self.confirm("force", 1, command, observation):
                 return
-            if not stopped or not fresh_power:
+            if not power_off:
                 self.status = "Waiting for EV power to stop"
                 return
             self.observe_stopped(command, observation, True)
@@ -659,7 +664,10 @@ class GoEControl:
                 return
             await self.set_current(6)
             if command.phases != phase:
-                if a.zero_since is None or (command.at - a.zero_since).total_seconds() < PHASE_STOP_SECONDS:
+                # Feedback may have changed while setting 6 A.
+                now = a.clock() if a.clock else command.at
+                ready = self.phase_ready_at(now, observation)
+                if ready is None or now < ready:
                     return
                 if not await self.confirm("phase", 2 if command.phases == 3 else 1, command, observation):
                     return
@@ -709,7 +717,7 @@ class GoEControl:
                 target_current = 6
         current = self.current_limit
         reduced_at = None
-        if target_current < current and not (stopped and fresh_power):
+        if target_current < current and not power_off:
             if self.last_downward_at is not None and (command.at - self.last_downward_at).total_seconds() < CURRENT_STEP_SECONDS:
                 self.status = "Waiting for next live 1 A reduction"
                 return

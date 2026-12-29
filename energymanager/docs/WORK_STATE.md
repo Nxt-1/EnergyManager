@@ -6,15 +6,13 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 29 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.22** - [ae29a52](https://github.com/Nxt-1/EnergyManager/commit/ae29a5223a2fd85e5735a043d4d15722e72d3d48) | [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52533656086) passed. See [battery clear](VERIFICATION.md#6222) and `checkpoints/ess-disconnect-6222.md`. |
-| Last independently verified image | **6.2.22** - ae29a52 | GHCR tag, linux/amd64 labels and attested source verified. Index `sha256:f6af601ac6fe31c6498a848ab171d1ab83c10e50a42c3eccdeeb866d7571310c`. |
+| Last confirmed publication | **6.2.24** - [62f01ee](https://github.com/Nxt-1/EnergyManager/commit/62f01ee9226f232d9ac5b30044e33c7440dd7ec9) | [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52592557260) passed. Includes [reserve scheduling](VERIFICATION.md#6223) and [appliance corrections](VERIFICATION.md#6224). |
+| Last independently verified image | **6.2.24** - 62f01ee | Both attestations identify the same linux/amd64 image and source. Version and entry point verified. See `checkpoints/dishwasher-6224.md`. |
 | Last operator-reported installation | **6.2.15** | Arne confirmed the PostgreSQL release to Review Main. See `checkpoints/postgres-6215.md`. |
 
 ## Active implementations
 
-**[Dishwasher starts and recorded profiles](specifications/APPLIANCES.md#guarded-bosch-execution) · 6.2.24.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to fix R10-1 and R10-2 on `codex/dishwasher-6224` from [0444e12](https://github.com/Nxt-1/EnergyManager/commit/0444e12d8030df2ab7cf92c04f751b4be5c8413d) and release to main. Check every scheduled start against remaining capacity and the deadline. Build profiles with integer microseconds. Verify the offline application, CI, publication and image. See `checkpoints/dishwasher-6224.md`. No installation.
-
-**[Reserve scheduling](VERIFICATION.md#6223) · 6.2.23.** The [6.2.23 retry](https://github.com/Nxt-1/EnergyManager/actions/runs/52580787870/attempts/2) failed the same EV energy assertion. Publication was skipped. Review Main pushed the [test correction](https://github.com/Nxt-1/EnergyManager/commit/0444e12d8030df2ab7cf92c04f751b4be5c8413d) separately. [Test CI](https://github.com/Nxt-1/EnergyManager/actions/runs/52585886291) was pending at last check. Both changes carry into 6.2.24. See `checkpoints/ess-planned-floor-6223.md` and `checkpoints/ci-reserve-replay.md`.
+**[EV phase changes](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.2.25.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to fix R03-1 on `codex/ev-phase-stop-6225` from 62f01ee and release to main. Use the same confirmed stop for phase selection, planning and the countdown. Keep the 2 s and 60 s waits. Check interrupted evidence in both directions, offline regressions, CI, publication and the registry image. See `checkpoints/ev-phase-stop-6225.md`. No installation.
 
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.
 

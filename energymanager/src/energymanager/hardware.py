@@ -73,7 +73,7 @@ class HardwareControl:
                         actuator = app.actuator
                         actuator.ev_epoch += 1
                         actuator.target_phase = actuator.awaiting_phase = None
-                        actuator.zero_since = actuator.resume_after = None
+                        actuator.resume_after = None
                         actuator.charging_since = None
                         if actuator.goe_control:
                             actuator.goe_control.reset()

@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.25
+
+The [synthetic go-e tests](../tests/test_goe.py) interrupt the confirmed stop after 55 s in both directions. Permission, car or charger feedback clears the countdown and planning credit. The selector stays put at 59.999 s after recovery and changes once at 60 s. Tests also cover feedback during the 6 A command, a queued 100 W reading replaced by zero, and transition states 22 and 23 before and after the selector command. The [same-phase tests](../tests/test_ev_same_phase.py) retain the 2 s restart limit.
+
 ## 6.2.24
 
 The [scheduled start tests](../tests/test_v6_application.py) leave 5 Wh for a 33 Wh load with the EV idle, both with and without a peak grant. They check a valid start, a missed deadline, explicit ASAP and the connection limit. The [fake Bosch tests](../tests/test_appliance_runs.py) change import, input freshness and elapsed time during the final read. They also restart a queued request with an old fractional curve.

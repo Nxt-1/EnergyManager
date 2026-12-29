@@ -1486,6 +1486,8 @@ class Application:
     def queue_dispatch(self, command: Command) -> None:
         if not isinstance(self.actuator, GuardedActuator):
             return
+        if self.actuator.goe_control:
+            self.actuator.goe_control.check_queued_stop(command.at, self.observation)
         for scope in ("ess", "ev"):
             active = self.dispatch_active.get(scope)
             if scope == "ev" and active:

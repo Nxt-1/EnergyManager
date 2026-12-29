@@ -562,7 +562,6 @@ class GuardedActuator:
         self.ev_sent_at: datetime | None = None
         self.target_phase: int | None = None
         self.awaiting_phase: int | None = None
-        self.zero_since: datetime | None = None
         self.resume_after: datetime | None = None
         self.charging_since: datetime | None = None
         self.delivery_fault = False
@@ -651,7 +650,6 @@ class GuardedActuator:
         )
         self.ess_ack = None
         self.charging_since = self.target_phase = self.awaiting_phase = None
-        self.zero_since = None
         self.resume_after = None
         errors = [str(result) if isinstance(result, HAServiceError) else f"{device} stop command failed."
                   for device, result in zip(("EV", "ESS"), results, strict=True)

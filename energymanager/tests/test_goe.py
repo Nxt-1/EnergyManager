@@ -501,12 +501,13 @@ async def test_phase_write_timeout_alerts_and_ess_keeps_receiving_commands():
 async def test_phase_readback_does_not_bypass_active_transition_and_it_eventually_times_out():
     f = ChargerFixture()
     f.auto_model = False
+    await f.tick(phases=3)
+    await f.advance(60, phases=3)
+    assert "phase" in f.actuator.goe_control.pending
     f.set("charger_status", 23)
     f.refresh()
     await f.tick(phases=3)
-    await f.advance(60, phases=3)
-    f.refresh()
-    await f.tick(phases=3)
+    assert f.actuator.awaiting_phase == 3
     assert f.rows[f.actuators["force"]]["state"] == "1"
     f.refresh(780)
     await f.tick(phases=3)
@@ -679,16 +680,18 @@ async def test_cancelled_phase_request_can_restart_without_a_cooldown_or_stale_t
     assert not f.actuator.delivery_fault
 
 
-async def test_finished_charger_transition_resumes_without_waiting_another_dwell():
+@pytest.mark.parametrize("transition", [22, 23])
+async def test_finished_charger_transition_resumes_without_waiting_another_dwell(transition):
     f = ChargerFixture()
     f.auto_model = False
-    f.set("charger_status", 23)
-    f.refresh()
     await f.tick(phases=3)
     await f.advance(60, phases=3)
+    assert "phase" in f.actuator.goe_control.pending
+    f.set("charger_status", transition)
     f.refresh()
     await f.tick(phases=3)
-    assert f.actuator.target_phase == 3
+    assert f.actuator.target_phase == f.actuator.awaiting_phase == 3
+    assert f.rows[f.actuators["force"]]["state"] == "1"
     f.set("charger_status", 4)
     f.refresh()
     await f.tick(phases=3)
@@ -916,7 +919,7 @@ async def test_fault_stop_after_unplug_reacts_to_neutral_then_leaves_confirmed_s
     f.set("charge_allowed", "off")
     f.set("charger_status", 4)
     await f.advance(35, amps=0, connected=False)
-    assert not f.actuator.goe_control.pending and f.actuator.zero_since is None
+    assert not f.actuator.goe_control.pending and f.actuator.goe_control.stopped_since is None
     assert [c[2]["option"] for c in f.calls if c[2]["entity_id"] == f.actuators["force"]] == ["1"]
 
 
@@ -1175,6 +1178,104 @@ async def test_each_phase_direction_stops_sixty_seconds_before_selector_and_rest
     await f.tick(amps=16, phases=target, power=6 * target * .23)
     assert f.rows[f.actuators["current"]]["state"] == "16"
     assert not f.incidents
+
+
+@pytest.mark.parametrize("target", [1, 3])
+@pytest.mark.parametrize("field,bad,good", [
+    ("charge_allowed", "on", "off"), ("charger_status", 3, 4), ("ev_status", 2, 4),
+    ("charger_status", 22, 4), ("charger_status", 23, 4),
+])
+async def test_phase_selection_requires_continuous_confirmed_stop(target, field, bad, good):
+    f = ChargerFixture()
+    control = f.actuator.goe_control
+    f.set("phase", 2 if target == 1 else 1)
+    f.refresh()
+    await f.tick(phases=target)
+    await f.advance(50, phases=target)
+    f.set(field, bad)
+    f.refresh(5)
+    command, observation = await f.tick(phases=target)
+    assert control.planning_state(f.at, observation)["stopped_since"] is None
+    assert control.view(f.at, observation, command)["until"] is None
+    assert control.next_wake(f.at) is None
+
+    f.set(field, good)
+    f.refresh(5)
+    command, observation = await f.tick(phases=target)
+    ready = f.at + timedelta(seconds=60)
+    assert control.planning_state(f.at, observation)["stopped_since"] == f.at.isoformat()
+    assert control.view(f.at, observation, command)["until"] == ready.isoformat()
+    assert control.next_wake(f.at + timedelta(seconds=2)) == ready
+    await f.advance(55, phases=target)
+    f.refresh(4.999)
+    await f.tick(phases=target)
+    assert not any(d["entity_id"] == f.actuators["phase"] for _, _, d in f.calls)
+    f.refresh(.001)
+    await f.tick(phases=target)
+    assert f.at == ready
+    assert [d["option"] for _, _, d in f.calls if d["entity_id"] == f.actuators["phase"]] == [
+        "1" if target == 1 else "2"
+    ]
+
+
+async def test_phase_selection_rechecks_stop_after_setting_six_amps():
+    f = ChargerFixture()
+    f.set("current", 16)
+    f.refresh()
+    await f.tick(amps=0)
+    await f.advance(60, amps=0)
+    original = f.service
+
+    async def interrupt(domain, service, data):
+        await original(domain, service, data)
+        if data["entity_id"] == f.actuators["current"]:
+            f.set("charge_allowed", "on")
+            f.refresh(.1)
+            f.set("charge_allowed", "off")
+            f.refresh(.1)
+
+    f.service = interrupt
+    f.actuator.clock = lambda: f.at
+    command, observation = await f.tick(phases=3)
+    assert f.actuator.goe_control.issued_current_a == 6
+    assert not any(d["entity_id"] == f.actuators["phase"] for _, _, d in f.calls)
+    assert f.actuator.goe_control.view(f.at, observation, command)["until"] is None
+    await f.tick(phases=3)
+    await f.advance(60, phases=3)
+    assert f.actuator.goe_control.pending == {"phase": (2, f.at)}
+
+
+@pytest.mark.parametrize("power_kw,expected", [(.099, ["2"]), (.100, []), (-.100, [])])
+async def test_phase_change_remembers_power_sample_replaced_before_dispatch(power_kw, expected):
+    from types import SimpleNamespace
+    from energymanager.service import Application
+
+    f = ChargerFixture()
+    f.set("current", 16)
+    f.refresh()
+    await f.tick(amps=0)
+    await f.advance(60, amps=0)
+    command, observation = await f.tick(amps=0)
+    command = replace(command, phases=3, prepare_phase=True)
+    app = SimpleNamespace(actuator=f.actuator, observation=observation, revision=1, live_ha=None,
+                          dispatch_active={}, dispatch_tasks={}, dispatch_pending={}, control_changed=asyncio.Event())
+    app.dispatch = Application.dispatch.__get__(app)
+    original = f.service
+
+    async def sample_during_setting(domain, service, data):
+        await original(domain, service, data)
+        if data["entity_id"] == f.actuators["current"]:
+            for power in (power_kw, 0.):
+                f.refresh(.1)
+                app.observation = replace(observation, at=f.at, ev_power_kw=power)
+                Application.queue_dispatch(app, replace(command, at=f.at))
+
+    f.service = sample_during_setting
+    f.actuator.clock = lambda: f.at
+    Application.queue_dispatch(app, command)
+    await asyncio.gather(*app.dispatch_tasks.values())
+    assert f.actuator.goe_control.issued_current_a == 6
+    assert [d["option"] for _, _, d in f.calls if d["entity_id"] == f.actuators["phase"]] == expected
 
 
 @pytest.mark.parametrize("amps", [6, 12])
