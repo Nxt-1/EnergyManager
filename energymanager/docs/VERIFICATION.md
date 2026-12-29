@@ -6,6 +6,8 @@
 
 The [reserve tests](../tests/test_v6_service.py) start a 10 kWh battery at 19% with a 20% automatic minimum and recovery inactive. At the test prices, no solar or insufficient surplus leaves it idle. A 1.7 kW surplus for 15 minutes stores 0.39525 kWh after losses. The planner uses 0.29525 kWh and keeps 2 kWh. With slower charging, an early high price cannot justify discharge below reserve. After two hours of sun the plan can serve a 3.1 kW household and appliance load on a 2.4 kW connection without a new peak grant. These fixtures use [independent replay](../src/energymanager/v6/replay.py).
 
+The [joint recovery test](../tests/test_v6_service.py) checks that all three EV goals are met with 4 kWh credited. Recovery moves the queued appliance from minute 5 to minute 10 and delays EV charging despite the higher bill. Two verified EV stops nine microseconds apart met the same goals. Fixed commands test their distinct energy totals and the recovery case within 10⁻⁹ kWh, independently of which schedule a timed search retains.
+
 ## 6.2.22
 
 The [local Home Assistant test](../tests/test_ha_subscription.py) interrupts the WebSocket heartbeat during active battery discharge. With HTTP still available, the protective 0 W request reaches the fake device before reconnection. Dispatch resumes from fresh measurements. [Writer tests](../tests/test_hardware_settings.py) cover rejected and accepted requests, duplicate suppression, reconnect under the lock, revoked control and blocked charge and discharge targets.

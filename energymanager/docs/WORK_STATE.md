@@ -12,6 +12,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
+**[EV and appliance scheduling checks](specifications/ESS.md#reserve-recovery-and-refill).** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to fix the intermittent reserve placement test on `codex/ci-reserve-replay` from `c9401a5` and push to main. Check generated service and recovery separately from exact energy on fixed commands. No runtime, budget or release changes. Confirm push CI. See `checkpoints/ci-reserve-replay.md`.
+
 **[Planned ESS discharge after refill](specifications/ESS.md#stock-and-operating-limits) · 6.2.23.** Arne authorized Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) to fix R06-2 and release to main from 6.2.22 (`ae29a52`) on `codex/ess-planned-floor-6223`. [Reserve tests](VERIFICATION.md#6223) and paired replays cover the change. Active recovery, live protection and search budgets stay unchanged. Confirm CI, publication and the registry image. See `checkpoints/ess-planned-floor-6223.md`. No installation.
 
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.

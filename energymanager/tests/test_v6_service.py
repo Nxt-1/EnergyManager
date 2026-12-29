@@ -492,23 +492,58 @@ def test_05_17_permuted_walkthrough_preserves_service():
     assert s.best.audit.charged == pytest.approx(4.0, abs=1e-9)
 
 
+def reserve_placement(active):
+    a = concurrent()
+    deadline = a["start"] + 15 * MIN
+    a["appliances"] = (*a["appliances"][:2], replace(a["appliances"][2], deadline=deadline))
+    if not active:
+        a["reserve"].used_at = None
+    a["caps"] = replace(a["caps"], ac_charge_kw=4.0, battery_charge_kw=4.0, ess_min_kwh=3.0)
+    return split(a, {"purchase": (0.05, 0.5)}, 10)
+
+
+@pytest.mark.parametrize(
+    "active, amps, stop_seconds, expected_kwh",
+    [
+        (False, 11, 6964.110672, 4.00000000004),
+        (False, 11, 6964.110681, 4.0000000057325),
+        (True, 15, 5577.681161, 4.0000000013625),
+    ],
+)
+def test_05_17_fixed_commands_replay_ev_energy(active, amps, stop_seconds, expected_kwh):
+    # The two ordinary stops are nine microseconds apart. Each has its own exact energy.
+    req = Request.capture(**reserve_placement(active))
+    at = req.start
+    charge = at + (15 if active else 10) * MIN
+    order = Order(
+        (
+            Command("idle", at, 0, 0),
+            Command("charge", charge, 1, amps),
+            Command("stop", at + stop_seconds * SEC, 0, 0),
+        ),
+        (("running", at - MIN), ("fixed", at), ("move", charge - 5 * MIN)),
+    )
+    result = evaluate(Joint(req, order=order, scope=Scope.capture(req)), req.deadline)
+    assert result.candidate.commands == order.commands
+    assert result.audit.charged == pytest.approx(expected_kwh, abs=1e-9)
+
+
 def test_05_17_reserve_reconsiders_costlier_placement():
     results = []
     for active in (False, True):
-        a = concurrent()
-        at = a["start"]
-        a["appliances"] = (*a["appliances"][:2], replace(a["appliances"][2], deadline=at + 15 * MIN))
-        if not active:
-            a["reserve"].used_at = None
-        a["caps"] = replace(a["caps"], ac_charge_kw=4.0, battery_charge_kw=4.0, ess_min_kwh=3.0)
-        split(a, {"purchase": (0.05, 0.5)}, 10)
-        s = search(a)
+        s = search(reserve_placement(active))
         assert s.disposition() == "verified"
-        # Frozen 6.2.3 automatic dispatch at microsecond command resolution.
-        expected = 4.0000000013625 if active else 4.00000000004
-        assert s.best.audit.charged == pytest.approx(expected, abs=1e-9)
+        at = s.request.start
+        audit = s.best.audit
+        assert [g.status for g in audit.goals] == ["met", "met", "met"]
+        assert sum(g.credited for g in audit.goals) == pytest.approx(4.0, abs=1e-9)
+        # Alternate stop times must preserve delivery at the binding goal (v6.continuity).
+        required = audit.goals[0]
+        assert abs(required.stock - required.target) < 1e-8
+        assert audit.charged == pytest.approx(required.stock - s.request.observation.ev_kwh, abs=1e-9)
         results.append(s.best)
     ordinary, priority = results
+    assert ordinary.audit.priority is None
     assert dict(ordinary.candidate.starts)["move"] == at + 5 * MIN
     assert dict(priority.candidate.starts)["move"] == at + 10 * MIN
     assert priority.candidate.commands[1].at > ordinary.candidate.commands[1].at
