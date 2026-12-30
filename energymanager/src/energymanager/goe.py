@@ -61,6 +61,9 @@ class GoEReadings:
         return (self.code("force") == 1 and not self.allowed() and self.code("charger_status") == 4
                 and (car in (3, 4) or allow_no_car and car == 1))
 
+    def selector_transitioning(self) -> bool:
+        return self.code("charger_status") in (22, 23)
+
     def number(self, key: str) -> float:
         row = self.rows.get(key, {})
         try:
@@ -278,7 +281,7 @@ class GoEControl:
         if allowed_since and r.permission_lost and allowed_since < r.permission_lost:
             allowed_since = None
         acknowledged = {1: 1, 2: 3}[r.code("phase")] if fresh else observation.ev_phases
-        selector_transitioning = fresh and r.code("charger_status") in (22, 23)
+        selector_transitioning = fresh and r.selector_transitioning()
         phase = acknowledged
         committed = "phase" in self.pending or a.awaiting_phase is not None or self.phase_started is not None
         if committed:
@@ -671,7 +674,7 @@ class GoEControl:
                     return
                 if not await self.confirm("phase", 2 if command.phases == 3 else 1, command, observation):
                     return
-            if r.code("charger_status") in (22, 23):
+            if r.selector_transitioning():
                 a.awaiting_phase = command.phases
                 self.status = "Waiting for charger phase transition"
                 return
@@ -709,12 +712,11 @@ class GoEControl:
             if self.restart_phase is None and not self.stopped_since:
                 self.status = "Waiting for confirmed stopped charger, car and withdrawn permission"
                 return
+        # Keep the phase commitment until delivery, even though the requested limit applies at restart.
+        if (self.restart_phase is not None and observation.ev_power_kw >= .1
+                and r.code("force") == 2 and "force" not in self.pending):
+            self.restart_phase = None
         target_current = command.current_a
-        if self.restart_phase is not None:
-            if observation.ev_power_kw >= .1 and r.code("force") == 2 and "force" not in self.pending:
-                self.restart_phase = None
-            else:
-                target_current = 6
         current = self.current_limit
         reduced_at = None
         if target_current < current and not power_off:

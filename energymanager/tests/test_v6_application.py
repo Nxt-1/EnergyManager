@@ -972,6 +972,46 @@ async def test_start_guard_uses_issued_stopped_limit_and_rechecks_coverage(app):
 
 
 @pytest.mark.asyncio
+async def test_phase_restart_rechecks_readiness_and_full_exposure_after_current_write(app):
+    from test_goe import ChargerFixture
+
+    f = ChargerFixture()
+    app.actuator = f.actuator
+    app.now = lambda: f.at
+    plan = dict(id="SYNTHETIC", grants=[], intervals=[dict(start=f.at, end=f.at + timedelta(minutes=5))])
+    app.control_plan = lambda at: plan
+    app.live_peak_inputs = lambda at: (None, False)
+    app.control_permissions = lambda at: (True, True, True)
+    covered = []
+    app.controller.covered = lambda o, at, plan, index, kw, grants, direct: covered.append(kw) or len(covered) > 1
+    f.actuator.start_guard = app.ev_start_covered
+    await f.tick(phases=3, amps=10)
+    await f.advance(60, phases=3, amps=10)
+    f.refresh()
+    original = f.service
+
+    async def transition_during_write(domain, service, data):
+        await original(domain, service, data)
+        if data["entity_id"] == f.actuators["current"]:
+            app.observation = f.actuator.active_observation
+            f.set("charger_status", 22)
+            f.refresh(.1)
+
+    f.service = transition_during_write
+    command, app.observation = await f.tick(phases=3, amps=10)
+    assert f.actuator.goe_control.current_limit == 10
+    assert not covered and f.rows[f.actuators["force"]]["state"] == "1"
+    f.set("charger_status", 4)
+    f.refresh()
+    await f.tick(phases=3, amps=10)
+    assert f.rows[f.actuators["force"]]["state"] == "1"
+    await f.tick(phases=3, amps=10)
+    assert command.ev_kw == pytest.approx(6.9)
+    assert covered == [command.ev_kw, command.ev_kw]
+    assert f.rows[f.actuators["force"]]["state"] == "2"
+
+
+@pytest.mark.asyncio
 async def test_08_issued_ramp_legacy_pending_write_and_phase_readback(app):
     from test_goe import ChargerFixture
     from test_first_slice import tiny, week
@@ -1027,15 +1067,16 @@ async def test_08_issued_ramp_legacy_pending_write_and_phase_readback(app):
     phase = app.charger_at(f.at)
     assert phase["pending"]["phase"]["value"] == 2
     f.refresh()
-    _, app.observation = await f.tick(phases=3, generation=2)
+    _, app.observation = await f.tick(phases=3, amps=9, generation=2)
     restart = app.charger_at(f.at)
+    assert restart["issued_current_a"] == 9
     assert acknowledged(phase, restart, f.at)
     assert not acknowledged(phase, dict(restart, phase_restart=None), f.at)
     assert restart["pending"]["force"]["value"] == 2
     f.refresh(30)
-    await f.tick(phases=3, generation=2)
+    await f.tick(phases=3, amps=9, generation=2)
     f.refresh()
-    _, o = await f.tick(phases=3, generation=2, power=4.14)
+    _, o = await f.tick(phases=3, amps=9, generation=2, power=5.8)
     assert not f.actuator.delivery_fault and o.ev_phases == 3 and f.actuator.target_phase is None
 
 

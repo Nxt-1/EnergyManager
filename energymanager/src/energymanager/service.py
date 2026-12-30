@@ -1405,7 +1405,7 @@ class Application:
         control = self.actuator.goe_control
         if (control.connection != self.actuator.ev_epoch or control.readings.issue(at)
                 or control.readings.allowed() or abs(self.observation.ev_power_kw) >= .1
-                or control.readings.code("force") != 1
+                or control.readings.code("force") != 1 or control.readings.selector_transitioning()
                 or control.readings.code("phase") != (2 if command.phases == 3 else 1)
                 or control.current_limit > command.current_a):
             return False

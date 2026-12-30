@@ -1,3 +1,7 @@
+## 6.2.26 - Restart EV charging at the requested current
+
+- After a phase change, EnergyManager sets the permitted current before enabling charging. The 60-second confirmed stop, 6 A preparation before switching, charger readiness checks and delivery monitoring stay in place.
+
 ## 6.2.25 - Confirm a continuous stop before changing EV phases
 
 - The go-e phase selector and dashboard now use the same confirmed stop as the planner. If the charger or car contradicts the stop, the 60-second countdown starts over once the readings agree again. The two-second wait for a restart on the same phase stays unchanged.

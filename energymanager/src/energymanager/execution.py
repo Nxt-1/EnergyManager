@@ -179,7 +179,6 @@ def transition_trace(snapshot: Snapshot | ExecutionTimeline, one: list[float], t
             if on and readback_at is not None:
                 until = min(interval.end, readback_at)
             elif not on:
-                # The phase-restart delivery boundary includes verification at 6 A.
                 current = target
                 until = interval.end
             else:

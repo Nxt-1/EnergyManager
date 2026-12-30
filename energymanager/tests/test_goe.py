@@ -667,16 +667,23 @@ async def test_stop_supersedes_an_unconfirmed_start_even_if_old_frame_shows_stop
 
 async def test_cancelled_phase_request_can_restart_without_a_cooldown_or_stale_timeout():
     f = ChargerFixture()
-    await f.tick(phases=3)
-    await f.advance(60, phases=3)
+    await f.tick(phases=3, amps=16)
+    await f.advance(60, phases=3, amps=16)
     assert "phase" in f.actuator.goe_control.pending
     f.refresh()
     await f.tick(amps=0)
     assert f.actuator.goe_control.phase_started is None
+    assert f.rows[f.actuators["force"]]["state"] == "1"
     f.refresh(60)
-    await f.tick(phases=3)
+    await f.tick(phases=3, amps=9)
+    assert f.rows[f.actuators["current"]]["state"] == "9"
+    # After the gap, the ordinary same-phase restart needs two fresh stopped seconds.
+    assert f.rows[f.actuators["force"]]["state"] == "1"
+    f.refresh(2)
+    await f.tick(phases=3, amps=9)
+    assert f.rows[f.actuators["force"]]["state"] == "2"
     f.refresh()
-    await f.tick(phases=3, power=4.14)
+    await f.tick(phases=3, amps=9, power=5.8)
     assert not f.actuator.delivery_fault
 
 
@@ -684,21 +691,23 @@ async def test_cancelled_phase_request_can_restart_without_a_cooldown_or_stale_t
 async def test_finished_charger_transition_resumes_without_waiting_another_dwell(transition):
     f = ChargerFixture()
     f.auto_model = False
-    await f.tick(phases=3)
-    await f.advance(60, phases=3)
+    await f.tick(phases=3, amps=16)
+    await f.advance(60, phases=3, amps=16)
     assert "phase" in f.actuator.goe_control.pending
     f.set("charger_status", transition)
     f.refresh()
-    await f.tick(phases=3)
+    await f.tick(phases=3, amps=16)
     assert f.actuator.target_phase == f.actuator.awaiting_phase == 3
+    assert f.rows[f.actuators["current"]]["state"] == "6"
     assert f.rows[f.actuators["force"]]["state"] == "1"
     f.set("charger_status", 4)
     f.refresh()
-    await f.tick(phases=3)
+    await f.tick(phases=3, amps=9)
     assert f.actuator.target_phase is None
+    assert f.rows[f.actuators["current"]]["state"] == "9"
     assert f.rows[f.actuators["force"]]["state"] == "2"
     f.refresh(25)
-    await f.tick(phases=3)
+    await f.tick(phases=3, amps=9)
     assert f.rows[f.actuators["force"]]["state"] == "2"
 
 
@@ -1147,7 +1156,7 @@ async def test_short_stop_waits_remaining_time_but_a_long_stop_does_not_add_anot
 
 
 @pytest.mark.parametrize("initial,target", [(1, 3), (3, 1)])
-async def test_each_phase_direction_stops_sixty_seconds_before_selector_and_restarts_at_six(initial, target):
+async def test_phase_change_prepares_six_then_restarts_at_requested_current(initial, target):
     f = ChargerFixture()
     for key in ("phase", "force", "current", "charge_allowed"):
         f.rows[(f.actuators | f.diagnostics)[key]].update(last_updated=f.at, state_received_at=f.at)
@@ -1167,16 +1176,22 @@ async def test_each_phase_direction_stops_sixty_seconds_before_selector_and_rest
     await f.tick(amps=16, phases=target)
     assert f.at - stopped == timedelta(seconds=60)
     assert "phase" in f.actuator.goe_control.pending
+    assert f.rows[f.actuators["current"]]["state"] == "6"
+    assert f.rows[f.actuators["force"]]["state"] == "1"
+    f.calls.clear()
     f.refresh()
     await f.tick(amps=16, phases=target)
-    assert f.rows[f.actuators["force"]]["state"] == "2"
-    assert f.rows[f.actuators["current"]]["state"] == "6"
+    assert [d for _, _, d in f.calls if d["entity_id"] != f.actuators["ess_setpoint"]] == [
+        {"entity_id": f.actuators["current"], "value": 16},
+        {"entity_id": f.actuators["force"], "option": "2"},
+    ]
     f.refresh()
     await f.tick(amps=16, phases=target, power=-.02)
-    assert f.rows[f.actuators["current"]]["state"] == "6"
-    f.refresh()
-    await f.tick(amps=16, phases=target, power=6 * target * .23)
     assert f.rows[f.actuators["current"]]["state"] == "16"
+    assert f.actuator.goe_control.restart_phase == target
+    f.refresh()
+    await f.tick(amps=16, phases=target, power=3.3 * target)
+    assert f.actuator.goe_control.restart_phase is None
     assert not f.incidents
 
 
@@ -1324,7 +1339,8 @@ async def test_phase_preparation_never_enables_energy_and_preserves_the_restart_
     assert f.rows[f.actuators["phase"]]["state"] == "2"
     assert not any(c[2].get("option") == "2" and c[2].get("entity_id") == f.actuators["force"] for c in f.calls)
     assert not f.incidents
-    await f.tick(phases=3)
+    await f.tick(phases=3, amps=8)
+    assert f.rows[f.actuators["current"]]["state"] == "8"
     assert f.rows[f.actuators["force"]]["state"] == "2"
 
 
@@ -1494,7 +1510,7 @@ async def test_current_ramp_reseeds_from_charger_on_handoff(handoff):
     assert control.issued_current_a == 15 and not f.incidents
 
 
-async def test_phase_change_at_six_amps_without_current_echo_still_requires_stop_and_delivery():
+async def test_phase_restart_uses_issued_current_without_waiting_for_echo():
     f = ChargerFixture()
     await f.start(amps=16)
     f.refresh(5)  # Routine OFF is permitted five seconds after confirmed START.
@@ -1509,11 +1525,36 @@ async def test_phase_change_at_six_amps_without_current_echo_still_requires_stop
     assert f.actuator.goe_control.pending == {"phase": (2, f.at)}
     await f.advance(5, phases=3, amps=10)
     assert f.actuator.goe_control.pending == {"force": (2, f.at)}
+    assert f.actuator.goe_control.issued_current_a == 10
     await f.advance(5, phases=3, amps=10, power=-.02)
-    assert f.actuator.goe_control.issued_current_a == 6
+    assert f.actuator.goe_control.issued_current_a == 10
     await f.advance(5, phases=3, amps=10, power=4.14)
     assert [d["value"] for _, _, d in f.calls if d["entity_id"] == f.actuators["current"]] == [6, 10]
     assert not f.incidents
+
+
+async def test_failed_phase_restart_current_write_keeps_charging_off():
+    f = ChargerFixture()
+    await f.tick(phases=3, amps=12)
+    await f.advance(60, phases=3, amps=12)
+    f.refresh()
+    original = f.service
+
+    async def reject(domain, service, data):
+        if data["entity_id"] == f.actuators["current"]:
+            raise OSError("Synthetic current write failure")
+        await original(domain, service, data)
+
+    f.service = reject
+    with pytest.raises(OSError, match="Synthetic current write failure"):
+        await f.tick(phases=3, amps=12)
+    assert f.actuator.goe_control.current_limit == 6
+    assert f.rows[f.actuators["force"]]["state"] == "1"
+    f.service = original
+    f.refresh()
+    await f.tick(phases=3, amps=8)
+    assert f.rows[f.actuators["current"]]["state"] == "8"
+    assert f.rows[f.actuators["force"]]["state"] == "2"
 
 
 async def test_stale_stop_evidence_restarts_sixty_second_clock():
@@ -1575,10 +1616,16 @@ async def test_expiry_during_setting_await_never_sends_start_and_keeps_dispatche
     assert not any(c[2].get("option") == "2" and c[2]["entity_id"] == f.actuators["force"] for c in f.calls)
 
 
-async def test_newer_off_during_inflight_setting_cancels_old_start():
+@pytest.mark.parametrize("phases", [1, 3])
+async def test_newer_off_during_inflight_setting_cancels_old_start(phases):
     f = ChargerFixture()
-    await f.tick(amps=0)
-    f.refresh(30)
+    if phases == 3:
+        await f.tick(phases=3, amps=8)
+        await f.advance(60, phases=3, amps=8)
+        f.refresh()
+    else:
+        await f.tick(amps=0)
+        f.refresh(30)
     entered, release = asyncio.Event(), asyncio.Event()
     original = f.service
 
@@ -1589,8 +1636,8 @@ async def test_newer_off_during_inflight_setting_cancels_old_start():
             await release.wait()
 
     f.service = delayed
-    old = asyncio.create_task(f.tick(amps=8))
-    await entered.wait()
+    old = asyncio.create_task(f.tick(phases=phases, amps=8))
+    await asyncio.wait_for(entered.wait(), 2)
     off = asyncio.create_task(f.tick(amps=0))
     await asyncio.sleep(0)
     release.set()

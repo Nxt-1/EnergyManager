@@ -2,6 +2,12 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## 6.2.26
+
+The 1–8 November backup records 20 starts with a 16 A limit after a selector change. The go-e reported at least 100 W on 15 one-phase and three three-phase starts. The other two stopped after 8 and 32 seconds without observed delivery. The earlier controller waited at least 31 seconds between selector and start requests. These observations and the [later 6 A trials](#ford-puma-and-go-e-evidence) do not compare reliability at today's timing.
+
+[Synthetic controller tests](../tests/test_goe.py) check both directions, 6 A before selection, a requested 16 A setting before start, updated targets, failed writes and OFF during a write. [Application tests](../tests/test_v6_application.py) check phase readiness after the setting changes, full rated power at the start guard and the pending restart during plan handover. No installation test.
+
 ## 6.2.25
 
 The [synthetic go-e tests](../tests/test_goe.py) interrupt the confirmed stop after 55 s in both directions. Permission, car or charger feedback clears the countdown and planning credit. The selector stays put at 59.999 s after recovery and changes once at 60 s. Tests also cover feedback during the 6 A command, a queued 100 W reading replaced by zero, and transition states 22 and 23 before and after the selector command. The [same-phase tests](../tests/test_ev_same_phase.py) retain the 2 s restart limit.
