@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import ctypes
 import json
 import os
@@ -43,19 +44,21 @@ def peak_memory() -> int:
     return result.peak
 
 
-def seed(store: Store, dsn: str, events: int) -> tuple[int, float, float]:
+def seed(store: Store, dsn: str, events: int, decisions: int, candidate: str) -> tuple[int, float, float]:
     snapshot = demo_snapshot()
     at = datetime(2026, 10, 20, tzinfo=UTC)
     # A full seven-day forecast and sizeable result archive, repeated over stored dispositions.
     snapshot = replace(snapshot, provenance='SYNTHETIC Diagnostics benchmark')
-    for index in range(60):
+    evidence = {'candidate': {'@': 'bytes', 'v': candidate}} if candidate else {}
+    for index in range(decisions):
         identity = f'synthetic-decision-{index}'
-        store.record(snapshot, {'id': identity, 'flows': [json_data(interval) for interval in snapshot.intervals],
+        store.record(snapshot, {'id': identity, 'evidence': evidence,
+                                'flows': [json_data(interval) for interval in snapshot.intervals],
                                 'status': 'SYNTHETIC benchmark; no solve'}, 'rejected' if index % 3 == 0 else 'accepted')
     with store.connection:
         store.connection.execute("ALTER TABLE decisions DISABLE TRIGGER immutable_decision")
         store.connection.executemany("UPDATE decisions SET at=%s WHERE id=%s",
-                                     [(at + timedelta(hours=i), f"synthetic-decision-{i}") for i in range(60)])
+                                     [(at + timedelta(hours=i), f"synthetic-decision-{i}") for i in range(decisions)])
         store.connection.execute("ALTER TABLE decisions ENABLE TRIGGER immutable_decision")
     body = json.dumps({'at': '2026-10-23T00:00:00+00:00', 'house_kw': .4, 'ev_kwh': 24.,
                        'ess_kwh': 7., 'quality': 'SYNTHETIC', 'source': 'offline fixture'})
@@ -83,11 +86,15 @@ class TimedActuator(FakeActuator):
         await super().apply(command, generation, observation)
 
 
-async def run(dsn: str, events: int, output: Path | None) -> None:
+async def run(dsn: str, events: int, output: Path | None, large_candidates: bool = False) -> None:
     directory = create_run('diagnostics-stress', output)
     print(f'SYNTHETIC output: {directory}', flush=True)
     store = Store(dsn, directory)
-    decoded, start, end = await asyncio.to_thread(seed, store, dsn, events)
+    decisions = 77 if large_candidates else 60
+    # Aligned JSON objects reproduce the repeated eyJ prefixes of the January incident.
+    synthetic = b'[  ' + b','.join([b'{"item":"' + b'a' * 795 + b'"}'] * 975) + b']'
+    candidate = base64.b64encode(synthetic).decode() if large_candidates else ''
+    decoded, start, end = await asyncio.to_thread(seed, store, dsn, events, decisions, candidate)
     source_bytes = store.connection.execute("SELECT pg_database_size(current_database())").fetchone()[0]
     snapshot = demo_snapshot()
     application = Application(store, snapshot=snapshot, policy=replace(snapshot.policy, control_period_seconds=1.0))
@@ -153,6 +160,11 @@ async def run(dsn: str, events: int, output: Path | None) -> None:
                 manifest = json.loads(archive.read('manifest.json'))
                 count = sum(1 for line in archive.open('events.jsonl') if json.loads(line)['sequence'] <= events)
                 assert count == events
+                assert sum(1 for _ in archive.open('decisions.jsonl')) == decisions
+                if candidate:
+                    results = [name for name in archive.namelist() if name.endswith('-result.json')]
+                    assert len(results) == decisions
+                    assert all(json.loads(archive.read(name))['evidence']['candidate']['v'] == candidate for name in results)
                 assert manifest['capture']['backup_started_at'] <= manifest['capture']['backup_completed_at']
                 assert all(info.filename.endswith(('.json', '.jsonl')) for info in archive.infolist())
             def max_tick(ticks: list[float]) -> float:
@@ -161,7 +173,8 @@ async def run(dsn: str, events: int, output: Path | None) -> None:
             assert len(actuator.ticks) >= 2, 'Control did not continue during export'
             baseline_delay, export_delay = max_tick(baseline_ticks), max_tick(actuator.ticks)
             report = {'synthetic': True, 'events': events, 'source_database_bytes': source_bytes,
-                      'decision_count': 60, 'decoded_snapshot_bytes': decoded, 'archive_bytes': job['bytes'],
+                      'decision_count': decisions, 'candidate_bytes': len(candidate),
+                      'decoded_snapshot_bytes': decoded, 'archive_bytes': job['bytes'],
                       'duration_seconds': elapsed, 'peak_process_memory_bytes': peak_memory(),
                       'concurrent_commits': writes[0], 'baseline_api_max_seconds': max(latencies['baseline']),
                       'export_api_max_seconds': max(latencies['export']), 'baseline_control_ticks': len(baseline_ticks), 'export_control_ticks': len(actuator.ticks),
@@ -181,7 +194,8 @@ async def run(dsn: str, events: int, output: Path | None) -> None:
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--events', type=int, default=2_000_000)
+    parser.add_argument('--large-candidates', action='store_true')
     parser.add_argument('--artifacts-dir', type=Path)
     args = parser.parse_args()
     with server() as admin, database(admin) as dsn:
-        asyncio.run(run(dsn, args.events, args.artifacts_dir))
+        asyncio.run(run(dsn, args.events, args.artifacts_dir, args.large_candidates))

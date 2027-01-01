@@ -333,6 +333,12 @@ Linux CI runs `bash energymanager/tools/verify_image.sh` on the release Dockerfi
 
 ## Backup, recovery and rollback
 
+**EM credentials.** On upgrade, let EM migrate Google credentials on startup. Keep the existing HA PostgreSQL options. Open Settings, choose **Show recovery key**, save it separately in a password manager and confirm **I saved the key**. No acknowledgement is needed to continue normal operation.
+
+Back up `credentials.enc`, the matching settings and PostgreSQL state together. For standalone installations exclude `credential-keys/` manually. HA app backups exclude it through the manifest. Secure full machine backups separately, since they can contain both keys and ciphertext. Older configuration backups, database dumps and retained database history may still contain plaintext credentials. Keep them private and rotate exposed keys or grants. Restoring a pre-migration version requires matching pre-migration configuration and database backups.
+
+On a new host, supply the existing HA database settings and enter the recovery key when prompted. If unavailable, **Set up credentials again** explicitly discards the locked store. Re-enter Maps and OAuth settings, reconnect Google and save the new recovery key. Database records remain intact. Check readiness and manually re-enable hardware control after recovery.
+
 Installation access requires its own authorization. Record the exact image, app
 options, JSON configuration (normally `/config/energymanager.json`), data directory
 (`/data` in the add-on), database name, roles, grants and schema versions. Keep

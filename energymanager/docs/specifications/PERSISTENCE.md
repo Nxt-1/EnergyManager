@@ -4,6 +4,14 @@
 
 Read [Planning](PLANNING.md) and [Live control](LIVE_CONTROL.md#startup-shutdown-and-recovery) for the use of saved authority. Consult [Diagnostics](DIAGNOSTICS.md) for export and [RUNBOOK.md](../RUNBOOK.md#backup-recovery-and-rollback) for operations.
 
+## Credential ownership
+
+Home Assistant retains the PostgreSQL connection options and supplies the Supervisor token. Standalone installations retain environment-based connections. Never copy those credentials into the EM credential store. Protect HA options and host backups accordingly.
+
+EM keeps Google OAuth setup, grants, pending authorization, the Google Maps key and active webhook token in the encrypted application data file `credentials.enc`. Only the database-specific binding and channel metadata are needed in PostgreSQL. Retired channels need no token. The settings file refers to a Maps key by opaque identity. First use migrates active settings and legacy calendar state automatically. Persist and verify the encrypted values before replacing the source. Existing backup files remain untouched. Measurements, calendar contents and planning records remain ordinary application data.
+
+Use independent random 256-bit local and recovery keys. AES-GCM authenticates both the stored values and the recovery-wrapped local key. Exclude the entire private `credential-keys/` directory from application backups. Normal restarts use the local key. Until the operator acknowledges the recovery key, keep it in that directory and remind them in Settings. Never include it in ordinary API responses. Losing both keys requires confirmed reset and manual re-entry. See [backup and recovery](../RUNBOOK.md#backup-recovery-and-rollback).
+
 ## Backend selection and ownership
 
 PostgreSQL is the sole database. Configured installations use the app login in the database shared with HA Recorder under separate schema ownership. The masked HA app option `postgres_dsn` takes precedence over `ENERGYMANAGER_POSTGRES_DSN` when nonempty. Demo uses only `demo_postgres_dsn` or `ENERGYMANAGER_DEMO_POSTGRES_DSN` with the same precedence. Reserve the name `energymanager_demo` and names beginning with `energymanager_demo_` for separate synthetic databases. Check the actual database name before schema creation. Keep exports separate by mode. The offline solver requires no database.

@@ -20,6 +20,7 @@ from uuid import uuid4
 import aiohttp
 
 from .connections import HomeAssistantConnection
+from .credentials import Credentials
 from .notifications import NotificationTarget
 from .domain import Capabilities, Policy
 from .measurements import installation_configuration
@@ -188,10 +189,38 @@ def field_value(document: dict[str, Any], path: str) -> Any:
 class ConfigurationFile:
     """Own versioned file edits; credentials and running control stay outside the editor."""
 
-    def __init__(self, path: Path, *, addon: bool = False, mode: str = "demo") -> None:
+    def __init__(self, path: Path, *, addon: bool = False, mode: str = "demo",
+                 credentials: Credentials | None = None) -> None:
         self.path, self.addon, self.mode = path, addon, mode
         self.lock = Lock()
+        self.credentials = credentials or Credentials(path.parent, defer_creation=True)
+        if not self.credentials.locked:
+            original = path.read_bytes()
+            document = json.loads(original)
+            maps = document.get("maps") if isinstance(document, dict) else None
+            if isinstance(maps, dict) and maps.get("api_key"):
+                self._stage_maps(maps)
+                self._replace(document, original, None)
         self.started_values = self.values(json.loads(path.read_bytes()))
+
+    def _stage_maps(self, maps: dict[str, Any]) -> None:
+        # Publish the reference only after the encrypted value is durably readable.
+        key = maps.pop("api_key")
+        previous = maps.pop("credential_id", None)
+        if key:
+            identity = uuid4().hex
+            values = self.credentials.get("maps", {})
+            staged = {identity: key}
+            if previous in values:
+                staged[previous] = values[previous]
+            self.credentials.put("maps", staged)
+            maps["credential_id"] = identity
+
+    def _maps_key(self, document: dict[str, Any]) -> str:
+        maps = document.get("maps", {})
+        if not isinstance(maps, dict) or not maps.get("credential_id") or self.credentials.locked:
+            return ""
+        return str(self.credentials.get("maps", {}).get(maps.get("credential_id"), ""))
 
     @staticmethod
     def values(document: dict[str, Any]) -> dict[str, Any]:
@@ -202,8 +231,7 @@ class ConfigurationFile:
     def routing_settings(self) -> dict[str, Any]:
         """Read the server-side key without including it in the settings response."""
         document = json.loads(self.path.read_bytes())
-        value = document.get("maps", {})
-        return value if isinstance(value, dict) else {}
+        return {"api_key": self._maps_key(document)}
 
     def read(self) -> dict[str, Any]:
         original = self.path.read_bytes()
@@ -221,7 +249,8 @@ class ConfigurationFile:
                 value != self.started_values[key] for key, value in values.items()
                 if self.mode != "configured" or key not in LIVE_PLANNING_FIELDS
             ),
-            "secrets": {"maps.api_key": bool(field_value(prepared, "maps.api_key"))},
+            "secrets": {"maps.api_key": bool(self._maps_key(document))},
+            "recovery_pending": self.credentials.pending,
             "issues": self.issues(prepared),
         }
 
@@ -323,30 +352,43 @@ class ConfigurationFile:
                 parent[keys[-1]] = "" if path == "maps.api_key" and value is None else value
             document.pop("calendars", None)
             self.validate(document)
+            maps = document.get("maps", {})
+            if "api_key" in maps and (maps["api_key"] or changes.get("maps.api_key", "") is None):
+                self._stage_maps(maps)
             if document == json.loads(original):
                 return {**self.read(), "backup": None}
             backup = self.path.with_name(
                 f"{self.path.stem}.backup-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{uuid4().hex[:8]}.json")
-            permissions = stat.S_IMODE(self.path.stat().st_mode)
-            temporary_path = None
-            try:
-                with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as output:
-                    temporary_path = Path(output.name)
-                    json.dump(document, output, ensure_ascii=False, indent=2, allow_nan=False)
-                    output.write("\n")
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.chmod(temporary_path, permissions)
-                if self.path.read_bytes() != original:
-                    raise ConfigurationConflict("Settings changed elsewhere. Reload before saving changes.")
+            self._replace(document, original, backup)
+            if "maps.api_key" in changes and changes["maps.api_key"] != "":
+                identity = maps.get("credential_id")
+                self.credentials.put("maps", {identity: self._maps_key(document)} if identity else {})
+            return {**self.read(), "backup": backup.name}
+
+    def _replace(self, document: dict[str, Any], original: bytes, backup: Path | None) -> None:
+        permissions = stat.S_IMODE(self.path.stat().st_mode)
+        temporary_path = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as output:
+                temporary_path = Path(output.name)
+                json.dump(document, output, ensure_ascii=False, indent=2, allow_nan=False)
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temporary_path, permissions)
+            if self.path.read_bytes() != original:
+                raise ConfigurationConflict("Settings changed elsewhere. Reload before saving changes.")
+            if backup is not None:
+                prior = json.loads(original)
+                if isinstance(prior.get("maps"), dict) and prior["maps"].pop("api_key", ""):
+                    original = json.dumps(prior).encode()
                 with backup.open("xb") as output_backup:
                     output_backup.write(original)
                 os.chmod(backup, permissions)
-                os.replace(temporary_path, self.path)
-            finally:
-                if temporary_path is not None:
-                    temporary_path.unlink(missing_ok=True)
-            return {**self.read(), "backup": backup.name}
+            os.replace(temporary_path, self.path)
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)
 
     async def entities(self) -> dict[str, Any]:
         document = await asyncio.to_thread(lambda: json.loads(self.path.read_bytes()))

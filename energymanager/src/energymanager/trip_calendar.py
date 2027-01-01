@@ -57,6 +57,13 @@ class TripCalendar:
     def __init__(self, app: Application) -> None:
         self.app = app
         self.data: dict[str, Any] = app.store.get("trip_calendar_v1", {})
+        if channel := self.data.get("channel"):
+            saved = app.store.credentials.get(app.store.channel_key, {})
+            if saved.get("id") == channel.get("id") and saved.get("token"):
+                channel["token"] = saved["token"]
+            else:
+                # After manual credential re-entry an old channel cannot authenticate.
+                self.data.pop("channel")
         self.returned_through = app.store.get("trip_returned_through", self.data.get("returned_through"))
         # Keep the existing calendar selection and match history, never import an editable trip or queued edit.
         if "calendar" not in self.data:
@@ -118,7 +125,7 @@ class TripCalendar:
             self._maps_key = key
 
     def save(self) -> None:
-        self.app.store.put("trip_calendar_v1", self.data)
+        self.app.store.put("trip_calendar_v1", self.app.store.calendar_state(self.data))
 
     def start(self) -> None:
         self.session = aiohttp.ClientSession()
@@ -181,7 +188,7 @@ class TripCalendar:
                 "resolved": {key: resolved[key] for key in drives if key in resolved}}
 
     def install(self, data: dict[str, Any]) -> None:
-        self.app.store.put("trip_calendar_v1", data)
+        self.app.store.put("trip_calendar_v1", self.app.store.calendar_state(data))
         self.data = data
         self.sync_status = "synchronized" if self.calendar else "disconnected"
         self.last_sync = self.app.now()

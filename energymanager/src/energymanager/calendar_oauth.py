@@ -41,7 +41,7 @@ class CalendarOAuth:
         token_url: str = "https://oauth2.googleapis.com/token",
     ) -> None:
         self.store, self.session, self.token_url = store, session, token_url
-        self.data = store.get("calendar_oauth_private", {})
+        self.data = store.credentials.get(store.calendar_key, {})
         self.lock = asyncio.Lock()
 
     def configure(self, data: dict[str, Any]) -> None:
@@ -65,7 +65,7 @@ class CalendarOAuth:
         self.save()
 
     def save(self) -> None:
-        self.store.put("calendar_oauth_private", self.data)
+        self.store.credentials.put(self.store.calendar_key, self.data)
 
     def begin(self) -> str:
         if not self.data.get("client_id"):

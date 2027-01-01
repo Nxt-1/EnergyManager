@@ -475,6 +475,7 @@ export async function mountApplication(root, options = {}) {
     profilesPage.setVisible(page === 'profiles');
     $('ev-panel').hidden = page !== 'ev';
     $('settings-panel').hidden = page !== 'settings';
+    if (page !== 'settings') settingsPage.hideKey?.();
     $('native-setup').hidden = !!options.native || page !== 'settings';
     for (const name of ['overview', 'ev', 'profiles', 'market', 'settings', 'diagnostics']) {
       $(name === 'diagnostics' ? 'diagnostics-tab' : name).setAttribute('aria-selected', String(page === name));
@@ -660,6 +661,7 @@ export async function mountApplication(root, options = {}) {
     graphState = graphDisplay(state, graphState);
   }
   function display(next) {
+    $('recovery-reminder').hidden = !next.recovery_pending || page === 'settings';
     backendState = next;
     applyLiveState();
     if (options.cache) options.cache.graph = graphState;

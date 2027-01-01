@@ -6,13 +6,11 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 | Evidence as of 30 December 2026 | Version | Source |
 |---|---|---|
-| Last confirmed publication | **6.2.25** - [13063bc](https://github.com/Nxt-1/EnergyManager/commit/13063bcce928722b61c880232314e1e7eddad403) | [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52610743258) passed. Includes the [confirmed EV stop](VERIFICATION.md#6225). |
-| Last independently verified image | **6.2.25** - 13063bc | Registry tag, linux/amd64 image, launch command and source provenance verified. See `checkpoints/ev-phase-stop-6225.md`. |
+| Last confirmed publication | **6.2.26** - [b8d47c8](https://github.com/Nxt-1/EnergyManager/commit/b8d47c8721dabcb450a358a61465f400edd83519) | [CI and publication](https://github.com/Nxt-1/EnergyManager/actions/runs/52723605625) passed. See [EV restart current](VERIFICATION.md#6226). |
+| Last independently verified image | **6.2.26** - b8d47c8 | Registry tag, linux/amd64 image, launch command and source provenance verified. See `checkpoints/ev-phase-current-6226.md`. |
 | Last operator-reported installation | **6.2.15** | Arne confirmed the PostgreSQL release to Review Main. See `checkpoints/postgres-6215.md`. |
 
 ## Active implementations
-
-**[EV phase restart current](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.2.26.** Review Main (`01a2a864-59b2-7770-8d29-194e6bd62873`, local) owns `codex/ev-phase-current-6226` from 13063bc. Arne authorized restarting at the requested current when the new phase is ready. Keep stopped 6 A preparation, confirmed stop timing, live limits and delivery supervision. Verify both directions offline, release to main and check CI, publication and the registry image. See `checkpoints/ev-phase-current-6226.md`. No installation.
 
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.
 
@@ -44,6 +42,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 - **Calendar.** The installation owner controls [proxy and callback checks](RUNBOOK.md#calendar-callback-and-proxy-boundary). Live [synchronization](specifications/EV.md#trip-calendar-and-synchronization) and [reminder delivery](VERIFICATION.md#6015-referee-departure-reminders) need separate verification.
 
 ## Preserved local work
+
+**[Credentials and isolated exports](VERIFICATION.md#credential-migration-and-isolated-exports).** Local chat `01a2d0f4-d12f-7d91-93e6-3d2976c9c7ab` completed offline implementation on `codex/credential-export` from b8d47c8. Keep `checkpoints/credential-export.md` and `runs/credential-export` until integration. No release or installation.
 
 - **Project cleanup** (`01a28ea8-96cd-7933-9f8a-34b7b165eb83`). See `checkpoints/project-cleanup-20261219/README.md` for the cleanup report.
 - Keep `codex/dashboard-cleanup-agents` and `backup/dashboard-cleanup` pending a dashboard decision. Review remaining checkouts separately, including the independent `checkouts/v6-f7-p0` clone. Preserve external F7 qualification evidence. See the cleanup report for the retired V6-F7 folder and remaining EV-A002 and V4.7 files. Keep LP research and original datasets.

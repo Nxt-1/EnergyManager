@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from . import __version__
+from .credentials import Credentials
 from .domain import Snapshot, encode, instant, json_data
 from .load_forecast import LoadSample
 from .postgres import PostgresSession, StorageUnavailable as StorageUnavailable
@@ -50,7 +51,7 @@ class Store:
     )
 
     def __init__(self, dsn: str, directory: Path, *, demo: bool = False,
-                 on_disconnect: Callable[[], None] | None = None) -> None:
+                 on_disconnect: Callable[[], None] | None = None, credentials: Credentials | None = None) -> None:
         if not dsn.strip():
             raise StorageUnavailable("PostgreSQL connection has not been configured")
         self.directory = directory.resolve()
@@ -84,6 +85,8 @@ class Store:
                     raise StorageUnavailable("Unsupported EnergyManager PostgreSQL schema version")
                 # A read-only replica can return a saved On request. Require write access before loading it.
                 self.connection.execute("UPDATE energy_manager.state SET value=value WHERE FALSE")
+                self.credentials = credentials or Credentials(self.directory, defer_creation=True)
+                self._migrate_calendar()
         except BaseException:
             self.connection.close()
             raise
@@ -96,6 +99,36 @@ class Store:
         self._writer.start()
         # A first-time build on a large installation must not delay startup or block inserts.
         Thread(target=self._index_observations, daemon=True, name="EnergyManager history index").start()
+
+    def _migrate_calendar(self) -> None:
+        # A new database must not inherit another calendar's authorization.
+        binding = self.get("calendar_credential_id")
+        if not binding:
+            binding = uuid4().hex
+            self.connection.execute(STATE_UPSERT, ("calendar_credential_id", encode(binding)))
+        self.calendar_key = "oauth:" + binding
+        self.channel_key = "push:" + binding
+        oauth = self.get("calendar_oauth_private")
+        if oauth is not None:
+            self.credentials.put(self.calendar_key, oauth)
+            self.connection.execute("DELETE FROM state WHERE key='calendar_oauth_private'")
+        trips = self.get("trip_calendar_v1", {})
+        clean = self.calendar_state(trips)
+        if clean != trips:
+            self.connection.execute(STATE_UPSERT, ("trip_calendar_v1", encode(clean)))
+
+    def calendar_state(self, data: dict[str, Any]) -> dict[str, Any]:
+        """Only channel metadata is needed in PostgreSQL, including for retirement."""
+        clean = data.copy()
+        if channel := data.get("channel"):
+            if token := channel.get("token"):
+                self.credentials.put(self.channel_key, {"id": channel["id"], "token": token})
+            clean["channel"] = {k: v for k, v in channel.items() if k != "token"}
+        if retired := data.get("retired_channels"):
+            clean["retired_channels"] = {
+                identity: {k: v for k, v in old.items() if k != "token"} for identity, old in retired.items()
+            }
+        return clean
 
     def enable_market(self) -> None:
         from .market import Collector
@@ -115,12 +148,9 @@ class Store:
             connection.close()
 
     @contextmanager
-    def history(self, timeout: float, *, coverage: bool = False) -> Iterator[PostgresSession]:
+    def history(self, timeout: float) -> Iterator[PostgresSession]:
         connection = PostgresSession(self._dsn, timeout, readonly=True, on_disconnect=self._on_disconnect)
         try:
-            if coverage:
-                # Create the private work table before starting the read-only snapshot.
-                connection.execute("CREATE TEMP TABLE series (kind text, at double precision)")
             with connection:
                 yield connection
         finally:

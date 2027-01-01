@@ -1,5 +1,6 @@
 """Labelled synthetic Diagnostics export and lifecycle evidence."""
 import asyncio
+import base64
 import hashlib
 import json
 import time
@@ -15,6 +16,65 @@ from energymanager.service import Application
 from pg_fixture import open_store, alter_evidence, database_rows
 from energymanager.web import create_web
 from test_first_slice import tiny
+
+
+def test_typed_candidate_and_legacy_free_text_are_distinct():
+    from energymanager.diagnostics import safe_decision
+    data = b'[  ' + b','.join([b'{"item":"' + b'a' * 795 + b'"}'] * 975) + b']'
+    candidate = {'@': 'bytes', 'v': base64.b64encode(data).decode()}
+    result = {'evidence': {'candidate': candidate}}
+    before = encode(result)
+    assert safe_decision(result) and encode(result) == before
+    assert not safe_decision({**result, 'reason': 'Bearer synthetic'})
+    assert not safe_decision({**result, 'reason': 'prefix eyJ' + 'x' * 150 + '.synthetic'})
+    assert not safe_decision({'evidence': {'candidate': {**candidate, 'token': 'synthetic'}}})
+    candidate['v'] = 'api_key=SECRET'
+    assert not safe_decision(result)
+
+
+def test_export_login_failure_does_not_signal_controller(tmp_path, database_dsn, monkeypatch):
+    from psycopg.conninfo import make_conninfo
+    from energymanager.store import Store
+    lost = []
+    store = Store(database_dsn, tmp_path, on_disconnect=lambda: lost.append(True))
+    manager = Diagnostics(store, 'UTC')
+    manager.initialize()
+    try:
+        # A nonexistent database on this same disposable server fails before a snapshot.
+        bad = make_conninfo(database_dsn, dbname='missing_synthetic_export_database')
+        monkeypatch.setattr(store, '_dsn', bad)
+        manager.start('coverage', {})
+        job = wait(manager)
+        assert job['state'] == 'failed' and job['stage'] == 'StorageUnavailable'
+        assert not lost and not (manager.root / job['id']).exists()
+        store.put('synthetic_ping', 'available')
+        assert store.get('synthetic_ping') == 'available'
+    finally:
+        manager.executor.shutdown()
+        store.close()
+
+
+def test_real_worker_cancellation_while_reading(tmp_path, monkeypatch):
+    import os
+    store = fixture(tmp_path / 'synthetic')
+    manager = Diagnostics(store, 'UTC')
+    manager.initialize()
+    original = manager.update
+    children = []
+
+    def cancel(**progress):
+        original(**progress)
+        if progress.get('stage') == 'Reading events':
+            children.append(manager.process)
+            manager.action(manager.job['id'], 'cancel')
+
+    monkeypatch.setattr(manager, 'update', cancel)
+    manager.start('coverage', {})
+    job = wait(manager)
+    assert job['state'] == 'cancelled'
+    assert len(children) == 1 and children[0].pid != os.getpid() and children[0].poll() is not None
+    assert not (manager.root / job['id']).exists()
+    manager.executor.shutdown()
 
 
 def fixture(path):

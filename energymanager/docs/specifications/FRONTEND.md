@@ -6,6 +6,8 @@ This specification owns shared presentation and interaction. The feature owner d
 
 ## Native and standalone clients
 
+Both clients remind the operator to save the credential recovery key until confirmation in Settings. Reveal it only on an explicit protected action. When restored encrypted credentials cannot be opened, offer recovery or confirmed manual setup before starting the controller. See [credential ownership](PERSISTENCE.md#credential-ownership).
+
 The native HA dashboard strategy uses the installed loader and release-owned frontend assets. The loader discovers the app through the authenticated Supervisor API, establishes or renews standard ingress and reads `/api/dashboard` for bootstrap protocol, version, mode and active mappings. Serve dependent assets consistently under the release version. Keep credentials and unsaved installation data out of the response. The standalone dashboard shares implementation with native Overview, EV, Appliances, Market, Diagnostics and Settings. Follow the [native dashboard setup](https://github.com/Nxt-1/EnergyManager/blob/8fde9f46b0e19c047f6d3e852849e160665c943a/energymanager-dashboard/README.md) and preserve personal dashboards.
 
 When PostgreSQL is unavailable, both clients show a database error, **Retry connection** and the file settings editor. Keep secrets server-side. Disable live discovery, history, planning, hardware and external actions. Reject requests from an older dashboard with a prompt to reload. Successful recovery returns to the ordinary dashboard with master control off.

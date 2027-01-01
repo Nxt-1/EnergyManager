@@ -2,8 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import math
+import os
+import subprocess
+import sys
 import re
 import shutil
 import threading
@@ -87,7 +92,8 @@ SENSITIVE_TEXT = re.compile(
     r'(https?://|Bearer\s+|Basic\s+[A-Za-z0-9+/=]{12,}|[?&](?:key|token|code)=|'
     r'(?:password|secret|token|authorization|credential|cookie|api[_ -]?key)\s*[:=]|'
     r'ya29\.[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9]+|'
-    r'eyJ[A-Za-z0-9_-]{12,}\.|-----BEGIN .*PRIVATE KEY)', re.I)
+    r'-----BEGIN .*PRIVATE KEY)', re.I)
+TOKEN_SEGMENT = re.compile(r'eyJ[A-Za-z0-9_-]{12,}', re.I)
 
 
 def safe_content(value: Any, depth: int = 0) -> bool:
@@ -99,8 +105,28 @@ def safe_content(value: Any, depth: int = 0) -> bool:
     if isinstance(value, list):
         return all(safe_content(item, depth + 1) for item in value)
     if isinstance(value, str):
-        return not SENSITIVE_TEXT.search(value)
+        # Consume each possible JWT segment once, even with repeated embedded prefixes.
+        return not SENSITIVE_TEXT.search(value) and not (
+            '.' in value and any(value.startswith('.', match.end()) for match in TOKEN_SEGMENT.finditer(value))
+        )
     return value is None or isinstance(value, (bool, int)) or isinstance(value, float) and math.isfinite(value)
+
+
+def safe_decision(result: dict[str, Any]) -> bool:
+    """V6 pack() stores the candidate as typed base64. Validate its shape without a free-text scan."""
+    evidence = result.get("evidence")
+    if not isinstance(evidence, dict):
+        return safe_content(result)
+    candidate = evidence.get("candidate")
+    if not isinstance(candidate, dict) or candidate.get("@") != "bytes":
+        return safe_content(result)
+    if set(candidate) != {"@", "v"} or not isinstance(candidate["v"], str):
+        return False
+    try:
+        base64.b64decode(candidate["v"], validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    return safe_content({**result, "evidence": {**evidence, "candidate": None}})
 
 
 def timestamp(value: Any) -> float | None:
@@ -247,6 +273,7 @@ class Diagnostics:
         self.timezone = timezone
         self.lock = threading.RLock()
         self.cancelled = threading.Event()
+        self.process: subprocess.Popen[bytes] | None = None
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='diagnostics')
         self.future: Any = None
         self.job: dict[str, Any] | None = None
@@ -400,6 +427,7 @@ class Diagnostics:
             if action == 'cancel' and current and self.job:
                 if self.job['state'] == 'running':
                     self.cancelled.set()
+                    self._stop_worker()
             elif action == 'delete' and identity in self.artifacts:
                 if self.downloads[identity]:
                     raise ValueError('Wait for active downloads before removal')
@@ -433,25 +461,12 @@ class Diagnostics:
         self.deadline = time.monotonic() + MAX_SECONDS
         try:
             directory.mkdir(mode=0o700)
-            capture = {'id': identity, 'backup_started_at': iso(time.time())}
             self.update(stage='Capturing consistent history')
-            destination = directory if kind == 'dataset' else None
-            with self.store.history(15, coverage=True) as source:
-                inventory = self.postgres_inventory(source)
-                if destination is None and shutil.disk_usage(directory).free < inventory[0] * 3 + RESERVE_BYTES:
-                    raise OSError('Not enough space for this export. Free up space and try again.')
-                self.check(force=True)
-                capture['backup_completed_at'] = iso(time.time())
-                self.update(stage='Reading consistent PostgreSQL history')
-                coverage = self.scan(source, capture, start, end, destination, inventory)
-            (directory / 'coverage.json').write_text(json.dumps(coverage, ensure_ascii=False), encoding='utf-8')
-            if kind == 'dataset':
-                if not coverage['selected_records']:
-                    raise ValueError('No records in the requested period; select another period')
-                self.package(directory, coverage)
+            coverage = self.scan(directory, kind, start, end)
             self.check(force=True)
             size = (directory / ('dataset.zip' if kind == 'dataset' else 'coverage.json')).stat().st_size
             with self.lock:
+                self.check()
                 self.update(state='ready', stage='Ready', bytes=size, coverage=coverage,
                             expires_epoch=time.time() + RETENTION_SECONDS,
                             expires_at=iso(time.time() + RETENTION_SECONDS))
@@ -459,10 +474,121 @@ class Diagnostics:
                 (directory / 'ready.json').write_text(json.dumps(metadata), encoding='utf-8')
                 self.artifacts[identity] = metadata
         except Exception as exc:
-            shutil.rmtree(directory, ignore_errors=True)
             # Keep archived payloads and driver details out of the web response.
             message = str(exc) if isinstance(exc, (ValueError, OSError, TimeoutError)) and safe_content(str(exc)) else type(exc).__name__
+            # Windows can briefly retain file handles after a packaging process exits.
+            for delay in (0, .05, .2, .5):
+                if delay:
+                    time.sleep(delay)
+                try:
+                    shutil.rmtree(directory)
+                    break
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    continue
+            else:
+                message += " · Partial files remain. Restart to retry cleanup."
             self.update(state='cancelled' if self.cancelled.is_set() else 'failed', stage=message)
+
+    def _stop_worker(self) -> None:
+        with self.lock:
+            if self.process is not None:
+                self.process.kill()
+
+    def scan(self, directory: Path, kind: str, start: float | None, end: float | None) -> dict[str, Any]:
+        # A fresh interpreter has no controller objects, key material or live database sockets.
+        # Pass the application login only through a private pipe, never in argv or logs.
+        env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "HOME", "USERPROFILE", "APPDATA",
+                                               "LANG", "TEMP", "TMP", "TMPDIR", "PYTHONDONTWRITEBYTECODE")
+               if key in os.environ}
+        env["PYTHONPATH"] = os.pathsep.join([str(Path(__file__).resolve().parents[1]),
+                                            *filter(None, os.environ.get("PYTHONPATH", "").split(os.pathsep))])
+        request = dict(directory=str(directory), timezone=self.timezone, kind=kind, start=start, end=end,
+                       dsn=self.store._dsn, reserve=RESERVE_BYTES)
+        with subprocess.Popen([sys.executable, "-m", "energymanager.diagnostics"], env=env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+            timer = threading.Timer(max(0, self.deadline - time.monotonic()), process.kill)
+            try:
+                with self.lock:
+                    self.process = process
+                    if self.cancelled.is_set():
+                        raise InterruptedError("Cancelled")
+                    if self.deadline <= time.monotonic():
+                        raise TimeoutError("Diagnostics exceeded the 30-minute time limit")
+                    timer.start()
+                assert process.stdin and process.stdout
+                with process.stdin:
+                    process.stdin.write(json.dumps(request).encode())
+                finished = False
+                for line in process.stdout:
+                    progress = json.loads(line)
+                    if "failure" in progress:
+                        raise ValueError(progress["failure"])
+                    if progress.pop("complete", False):
+                        finished = True
+                    else:
+                        self.update(**progress)
+                    self.check()
+                code = process.wait()
+                self.check()
+                if code or not finished:
+                    raise ValueError("Diagnostics worker stopped unexpectedly")
+            finally:
+                timer.cancel()
+                if process.poll() is None:
+                    process.kill()
+                with self.lock:
+                    self.process = None
+        return json.loads((directory / 'coverage.json').read_bytes())
+
+    async def close(self) -> None:
+        self.cancelled.set()
+        self._stop_worker()
+        if self.future:
+            await asyncio.wrap_future(self.future)
+        self.executor.shutdown(wait=False, cancel_futures=True)
+
+
+class ExportWorker:
+    """One read-only PostgreSQL session per job. No application or recovery callbacks."""
+
+    def __init__(self, directory: Path, timezone: str, reserve: int) -> None:
+        self.directory = directory
+        self.timezone = timezone
+        self.reserve = reserve
+        self.last_check = 0.0
+
+    @staticmethod
+    def update(**values: Any) -> None:
+        print(json.dumps(values), flush=True)
+
+    def check(self) -> None:
+        if time.monotonic() - self.last_check > 0.2:
+            if shutil.disk_usage(self.directory).free < self.reserve:
+                raise OSError("Diagnostics stopped to preserve the 256 MiB disk reserve")
+            self.last_check = time.monotonic()
+
+    def capture(self, dsn: str, kind: str, start: float | None, end: float | None) -> None:
+        directory = self.directory
+        capture = {'id': directory.name, 'backup_started_at': iso(time.time())}
+        destination = directory if kind == 'dataset' else None
+        with closing(PostgresSession(dsn, 15, readonly=True)) as source:
+            source.execute("CREATE TEMP TABLE series (kind text, at double precision)")
+            with source:
+                inventory = self.postgres_inventory(source)
+                if destination is None and shutil.disk_usage(directory).free < inventory[0] * 3 + self.reserve:
+                    raise OSError('Not enough space for this export. Free up space and try again.')
+                self.check()
+                capture['backup_completed_at'] = iso(time.time())
+                self.update(stage='Reading consistent PostgreSQL history')
+                coverage = self.scan(source, capture, start, end, destination, inventory)
+        (directory / 'coverage.json').write_text(json.dumps(coverage, ensure_ascii=False), encoding='utf-8')
+        if kind == 'dataset':
+            if not coverage['selected_records']:
+                raise ValueError('No records in the requested period; select another period')
+            self.package(directory, coverage)
+        self.update(complete=True)
 
     @staticmethod
     def postgres_inventory(source: Any) -> tuple[int, str, dict[str, list[str]]]:
@@ -715,7 +841,7 @@ class Diagnostics:
                         data = {}
                     elif not supported_snapshot(data) or not isinstance(result_data, dict):
                         raise ValueError('schema')
-                    if not safe_content(data) or not safe_content(result_data):
+                    if not safe_content(data) or not safe_decision(result_data):
                         raise ValueError('sensitive')
                     # Known execution/hold references; full snapshot/result are otherwise byte-preserved.
                     references = {data.get('hold_plan_id'), (result_data.get('activation') or {}).get('candidate_id')}
@@ -841,8 +967,17 @@ class Diagnostics:
             if path.suffix == '.jsonl' or path.name.startswith('decision-'):
                 path.unlink()
 
-    async def close(self) -> None:
-        self.cancelled.set()
-        if self.future:
-            await asyncio.wrap_future(self.future)
-        self.executor.shutdown(wait=False, cancel_futures=True)
+
+def worker_main() -> None:
+    try:
+        job = json.load(sys.stdin.buffer)
+        worker = ExportWorker(Path(job["directory"]), job["timezone"], job["reserve"])
+        worker.capture(job["dsn"], job["kind"], job["start"], job["end"])
+    except Exception as exc:
+        # Keep driver details and archived payloads out of the parent and logs.
+        message = str(exc) if isinstance(exc, (ValueError, OSError, TimeoutError)) and safe_content(str(exc)) else type(exc).__name__
+        ExportWorker.update(failure=message)
+
+
+if __name__ == "__main__":
+    worker_main()

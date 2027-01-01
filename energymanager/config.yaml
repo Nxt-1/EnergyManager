@@ -18,6 +18,9 @@ ports:
   "8099/tcp": null
 panel_icon: mdi:chart-timeline-variant
 panel_admin: true
+backup_exclude:
+  - "credential-keys"
+  - "credential-keys/*"
 image: ghcr.io/nxt-1/energymanager
 map:
   - type: app_config

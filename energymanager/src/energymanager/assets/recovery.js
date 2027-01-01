@@ -67,6 +67,31 @@ export async function mountRecovery(root, api, signal) {
     status.textContent = 'Could not confirm the connection. Reload to check the current status.';
   };
   const result = await api('database');
+  if (result.credentials_locked) {
+    root.querySelector('h1').textContent = 'Restore encrypted credentials';
+    root.querySelector('h2').hidden = retry.hidden = true;
+    const form = root.querySelector('#settings-panel');
+    form.innerHTML = `<label>Recovery key <input type="password" autocomplete="off"></label>
+      <button data-restore>Restore credentials</button>
+      <p>Lost the key? You can start over and re-enter Google credentials. Saved measurements and calendars stay in PostgreSQL.</p>
+      <button data-reset>Set up credentials again</button>`;
+    const input = form.querySelector('input');
+    const restore = async reset => {
+      if (reset && !window.confirm('Discard the locked credentials and create a new key? This cannot be undone.')) return;
+      const body = reset ? {action: 'reset', discard: true} : {action: 'recover', key: input.value};
+      input.value = '';
+      try {
+        await api('settings/credentials', 'POST', body);
+        form.hidden = true;
+        status.textContent = 'Credentials updated. Reload EnergyManager to continue. Hardware control stays off.';
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    };
+    form.querySelector('[data-restore]').onclick = () => restore(false);
+    form.querySelector('[data-reset]').onclick = () => restore(true);
+    return;
+  }
   if (result.available) {
     status.textContent = 'PostgreSQL is connected. Reload EnergyManager to continue.';
     retry.disabled = true;

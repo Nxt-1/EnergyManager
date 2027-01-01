@@ -48,6 +48,10 @@ Export available [strategic ESS evidence](ESS.md#strategic-activity-evidence) un
 
 ## Capture, access and limits
 
+Run each dataset and full analysis in a fresh process. Send the PostgreSQL login over a private pipe, exclude HA tokens and do not load the controller or credential store. A worker connection failure fails that job alone. Keep controller database loss handling independent. The parent owns cancellation, the deadline, progress, artifact publication and partial cleanup.
+
+Validate the V6 encoded candidate as a typed binary field with strict base64. Preserve the original decision bytes. Keep field selection, sensitive-key detection and free-text checks on legacy and unstructured fields. Repeated token-like prefixes must not cause repeated scans of the same encoded text.
+
 Use an independent read-only repeatable-read PostgreSQL transaction for every capture. Create a session-local temporary table before the transaction for coverage timestamps and gap calculations. Closing the connection drops the table. Record capture bounds. Keep scans, compression and hashing off the control connection and event loop. PostgreSQL exports the application dataset, with selected original Recorder series available separately from its analysis interface. Export does not change operational state, request planning or control hardware.
 
 Keep job/status/download/cancel/delete within local or authenticated same-origin ingress authorization. Use opaque IDs, fixed managed paths and no-store attachments. A field allowlist excludes credentials, setup files, raw provider payloads and unrelated notification data. Omit sensitive legacy content without rewriting a valid digest. State that filtered output can still contain household operation data. The catalog can count excluded kinds without dumping them.

@@ -1,3 +1,8 @@
+## Unreleased
+
+- Google credentials migrate to encrypted local storage. Save the recovery key in Settings. Existing HA database settings and older backups stay unchanged.
+- Dataset preparation and history analysis run separately from the controller. Large decisions no longer trigger repeated token scans of encoded planning data.
+
 ## 6.2.26 - Restart EV charging at the requested current
 
 - After a phase change, EnergyManager sets the permitted current before enabling charging. The 60-second confirmed stop, 6 A preparation before switching, charger readiness checks and delivery monitoring stay in place.

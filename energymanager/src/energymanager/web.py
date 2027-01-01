@@ -159,6 +159,33 @@ async def asset(request: web.Request, default: str = "index.html") -> web.Respon
     return await dashboard_response(request, response)
 
 
+async def credential_response(request: web.Request, configuration: ConfigurationFile | None) -> web.Response:
+    if configuration is None:
+        raise web.HTTPNotFound()
+    body = await request.json()
+    if not isinstance(body, dict) or not isinstance(body.get("key", ""), str):
+        raise web.HTTPBadRequest()
+    action = body.get("action")
+    credentials = configuration.credentials
+    private = {"Cache-Control": "no-store"}
+    try:
+        if action == "show":
+            return web.json_response({"key": credentials.recovery_key()}, headers=private)
+        if action == "acknowledge":
+            credentials.acknowledge(body.get("key", ""))
+        elif action == "recover":
+            credentials.recover(body.get("key", ""))
+        elif action == "reset" and body.get("discard") is True:
+            credentials.reset()
+        else:
+            raise web.HTTPBadRequest()
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400, headers=private)
+    except OSError:
+        return web.json_response({"error": "Cannot save credential keys."}, status=503, headers=private)
+    return web.json_response({"pending": credentials.pending}, headers=private)
+
+
 async def database_ready(request: web.Request) -> web.Response:
     return web.json_response({"available": True, "backend": "PostgreSQL"}, headers={"Cache-Control": "no-store"})
 
@@ -402,6 +429,9 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
 
     settings_lock = asyncio.Lock()
 
+    async def credentials(request: web.Request) -> web.Response:
+        return await credential_response(request, configuration)
+
     async def settings(request: web.Request) -> web.Response:
         # Keep file revisions and their in-memory planning settings in the same order.
         async with settings_lock:
@@ -418,6 +448,8 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
 
     async def state(request: web.Request) -> web.Response:
         result = application.state()
+        if configuration and configuration.credentials.pending:
+            result["recovery_pending"] = True
         if request.query.get("compact") == "1":
             # Archive graphs own older samples; publication/replay evidence stays in decisions.
             result["observed"] = result["observed"][-120:]
@@ -666,6 +698,7 @@ def create_web(application: Application, *, configuration: ConfigurationFile | N
             web.post("/api/ev/control", ev_control),
             web.post("/api/ev/control/phase", ev_phase),
             web.get("/api/settings", settings),
+        web.post("/api/settings/credentials", credentials),
             web.post("/api/settings", settings),
             web.get("/api/settings/entities", entities),
             web.post("/api/goals", goals),

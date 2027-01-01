@@ -2,6 +2,10 @@
 
 [Scope](ARCHITECTURE.md) · [Storage](RUNBOOK.md#local-development-workspace-and-completion-based-cleanup) · `checkpoints/storage-migration-2026-11-13/migration.json`
 
+## Credential migration and isolated exports
+
+[Credential fixtures](../tests/test_credentials.py) exercise migration, failed writes, backup recovery, tampering, acknowledgement and reset. [Diagnostics tests](../tests/test_diagnostics.py) exercise login failure, cancellation and legacy data protection. Run [the contention benchmark](../tools/diagnostics_benchmark.py) with `--events 41040 --large-candidates` on a disposable cluster. A local Windows run exported 77 synthetic decisions with 1,049,104 encoded bytes each in 6.02 s, preserving all candidate bytes. The longest fake actuator interval was 1.015 s against a 1 s period. No replans were attributed to the export. This does not establish the failure mechanism or timing on a live installation.
+
 ## 6.2.26
 
 The 1–8 November backup records 20 starts with a 16 A limit after a selector change. The go-e reported at least 100 W on 15 one-phase and three three-phase starts. The other two stopped after 8 and 32 seconds without observed delivery. The earlier controller waited at least 31 seconds between selector and start requests. These observations and the [later 6 A trials](#ford-puma-and-go-e-evidence) do not compare reliability at today's timing.

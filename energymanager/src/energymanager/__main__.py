@@ -21,6 +21,7 @@ from .service import Application
 from .store import StorageUnavailable, Store
 from .web import create_web
 from .settings import ConfigurationFile
+from .credentials import Credentials
 
 
 def connection_string(*, addon: bool, demo: bool) -> str:
@@ -76,16 +77,21 @@ async def serve(host: str, port: int, directory: Path, configuration_path: Path,
     marker = directory / "hardware-off"
     recovering = marker.exists()
     while True:
-        configuration = ConfigurationFile(configuration_path, addon=addon, mode="demo" if demo else "configured")
+        credentials = Credentials(directory.parent if demo else directory, defer_creation=True)
+        configuration = ConfigurationFile(configuration_path, addon=addon, mode="demo" if demo else "configured",
+                                          credentials=credentials)
         lost = asyncio.Event()
 
         def disconnected(event: asyncio.Event = lost) -> None:
             loop.call_soon_threadsafe(event.set)
 
         try:
+            if credentials.locked:
+                raise StorageUnavailable("Restore the credential key or set up integrations again.")
             dsn = connection_string(addon=addon, demo=demo)
-            store = Store(dsn, directory, demo=demo, on_disconnect=disconnected)
+            store = Store(dsn, directory, demo=demo, on_disconnect=disconnected, credentials=credentials)
             try:
+                credentials.initialize()
                 if recovering and not demo:
                     store.put("hardware_control_enabled", False)
                     try:

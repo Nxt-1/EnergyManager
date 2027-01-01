@@ -220,6 +220,59 @@ export class SettingsPage {
     }
   }
 
+  recoveryNotice() {
+    const panel = element('section', 'notice');
+    const show = element('button', '', 'Show recovery key');
+    const saved = element('button', '', 'I saved the key');
+    const hide = element('button', '', 'Hide');
+    const secret = element('input');
+    secret.readOnly = true;
+    secret.autocomplete = 'off';
+    secret.setAttribute('aria-label', 'Credential recovery key');
+    secret.onclick = () => secret.select();
+    const message = element('p', 'error');
+    const clear = () => {
+      secret.value = '';
+      secret.hidden = saved.hidden = hide.hidden = true;
+      show.hidden = false;
+    };
+    clear();
+    hide.onclick = clear;
+    show.onclick = async () => {
+      show.disabled = true;
+      try {
+        const result = await this.api('settings/credentials', 'POST', {action: 'show'});
+        if (!panel.isConnected || this.container.hidden) return;
+        secret.value = result.key;
+        secret.hidden = saved.hidden = hide.hidden = false;
+        show.hidden = true;
+        secret.select();
+        message.textContent = '';
+      } catch (error) {
+        message.textContent = error.message;
+      } finally {
+        show.disabled = false;
+      }
+    };
+    saved.onclick = async () => {
+      saved.disabled = true;
+      try {
+        await this.api('settings/credentials', 'POST', {action: 'acknowledge', key: secret.value});
+        clear();
+        panel.replaceChildren(element('p', '', 'Recovery key saved. Keep it separate from backups.'));
+      } catch (error) {
+        message.textContent = error.message;
+      } finally {
+        saved.disabled = false;
+      }
+    };
+    panel.append(element('strong', '', 'Save your credential recovery key'),
+      element('p', '', 'Keep this key in your password manager, separate from backups. After confirmation you cannot display it again. Without it, you can reconnect integrations manually.'),
+      show, secret, saved, hide, message);
+    this.hideKey = clear;
+    return panel;
+  }
+
   render() {
     this.controls.clear();
     this.container.replaceChildren();
@@ -229,6 +282,7 @@ export class SettingsPage {
       'Settings are kept across updates.'));
     heading.append(title);
     this.container.append(heading);
+    if (this.document.recovery_pending) this.container.append(this.recoveryNotice());
     const info = element('div', 'notice');
     info.append(element('strong', '', this.offline ? 'You can edit saved settings. Entity discovery is unavailable until PostgreSQL reconnects.' :
       'In configured mode, planning budget and worker processes apply to the next calculation. Google Maps key changes apply immediately. Other changes need a restart.'), element('p', '',
