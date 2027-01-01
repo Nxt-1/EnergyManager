@@ -97,6 +97,12 @@ def copy_archive(store: Store, recovered: Store) -> None:
     """Copy one consistent synthetic archive while its source app continues to run."""
     with store.history(30) as source, recovered.connection as target:
         with source.connect().cursor() as reader, target.connect().cursor() as writer:
+            # The disposable destination has just initialized its own calendar binding.
+            # Replace only that seed, in the same transaction as the complete state copy.
+            writer.execute("SELECT key FROM state")
+            if writer.fetchall() != [("calendar_credential_id",)]:
+                raise RuntimeError("Expected a fresh synthetic recovery database")
+            writer.execute("DELETE FROM state WHERE key = 'calendar_credential_id'")
             for table in ("state", "events", "decisions", "forecasts", "accepted_decision", "ev_incidents",
                           "appliance_recordings", "appliance_samples", "load_samples", "background_samples"):
                 with reader.copy(f"COPY {table} TO STDOUT") as outgoing, writer.copy(f"COPY {table} FROM STDIN") as incoming:
@@ -544,6 +550,11 @@ async def run(admin: str, dsn: str, recovery_dsn: str, *, serve: bool = False, p
                 recovery_store = Store(recovery_dsn, run_directory / "recovery")
                 try:
                     await asyncio.to_thread(copy_archive, store, recovery_store)
+                finally:
+                    recovery_store.close()
+                recovery_store = Store(recovery_dsn, run_directory / "recovery")
+                try:
+                    assert recovery_store.calendar_key == store.calendar_key
                     recovery_store.put("hardware_control_enabled", True)
                     recovered = configured_application(path, recovery_store, addon=True, weather_url=str(endpoint.make_url("/weather")))
                     recovered.hardware = HardwareControl(recovered, ConfigurationFile(path, addon=True, mode="configured"))

@@ -12,6 +12,8 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 
 ## Active implementations
 
+**[Credentials and isolated exports](VERIFICATION.md#credential-migration-and-isolated-exports) · 6.2.27.** Local chat `01a2d0f4-d12f-7d91-93e6-3d2976c9c7ab` owns `codex/credential-export` from b8d47c8. Arne authorized full verification, integration to main and publication. Verify CI, publication and registry provenance before recording a new baseline. See `checkpoints/credential-export.md` and `runs/credential-export/release-6227`. No installation.
+
 **[P1 rollover](specifications/INPUTS.md#meter-boundaries) and [EV current](specifications/LIVE_CONTROL.md#quarter-hour-protection) · 6.2.17.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc` owns `codex/p1-quarter-ev` from a059d85. Arne authorized both fixes and release directly to main. Check early counter resets and same-phase continuity against the December observations and independent peak limits. See `p1617/checkpoints/p1.md` under the chat workspace. No installation.
 
 **[Quarter rollover](specifications/PLANNING.md#requests-and-prior-authority) and [EV waiting reasons](specifications/EV.md#ev-a015-setpoint-driven-ev-actuator) · 6.1.24.** Local architecture chat `01a1b5ee-a26d-7481-8cfe-f160c58f7efc`. [Main push CI passed](https://github.com/Nxt-1/EnergyManager/commit/199f2c3b74efb0a6275321062f67bfd3ce246841/checks). Separate publication job and registry verification remain unrecorded. See `checkpoints/ev-quarter-status.md`.
@@ -42,8 +44,6 @@ Use the [maintenance procedure](RUNBOOK.md#maintaining-work-state) when ownershi
 - **Calendar.** The installation owner controls [proxy and callback checks](RUNBOOK.md#calendar-callback-and-proxy-boundary). Live [synchronization](specifications/EV.md#trip-calendar-and-synchronization) and [reminder delivery](VERIFICATION.md#6015-referee-departure-reminders) need separate verification.
 
 ## Preserved local work
-
-**[Credentials and isolated exports](VERIFICATION.md#credential-migration-and-isolated-exports).** Local chat `01a2d0f4-d12f-7d91-93e6-3d2976c9c7ab` completed offline implementation on `codex/credential-export` from b8d47c8. Keep `checkpoints/credential-export.md` and `runs/credential-export` until integration. No release or installation.
 
 - **Project cleanup** (`01a28ea8-96cd-7933-9f8a-34b7b165eb83`). See `checkpoints/project-cleanup-20261219/README.md` for the cleanup report.
 - Keep `codex/dashboard-cleanup-agents` and `backup/dashboard-cleanup` pending a dashboard decision. Review remaining checkouts separately, including the independent `checkouts/v6-f7-p0` clone. Preserve external F7 qualification evidence. See the cleanup report for the retired V6-F7 folder and remaining EV-A002 and V4.7 files. Keep LP research and original datasets.

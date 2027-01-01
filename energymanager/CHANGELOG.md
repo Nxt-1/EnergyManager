@@ -1,4 +1,4 @@
-## Unreleased
+## 6.2.27 - Protect Google credentials and isolate diagnostics exports
 
 - Google credentials migrate to encrypted local storage. Save the recovery key in Settings. Existing HA database settings and older backups stay unchanged.
 - Dataset preparation and history analysis run separately from the controller. Large decisions no longer trigger repeated token scans of encoded planning data.
